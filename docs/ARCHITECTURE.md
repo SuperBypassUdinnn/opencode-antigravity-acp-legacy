@@ -22,9 +22,12 @@ no `ctx.tool.transform`, no native model transforms, and no Google SDK hook.
 Every model request flows through `ProfileRequestRouter`, which reads the
 `x-opencode-session-id` header, binds an unmapped session to the current default
 profile, and dispatches to that profile's lazy ACP stack (`AcpTransport` +
-`AcpRuntime`). Each profile runs `agy acp` with its own `$HOME`, so two profiles
-never share credential state, runtime children, conversation mapping, health
-state, or auxiliary sessions.
+`AcpRuntime`). When `acp_tool_expose` is on with a non-empty allowlist,
+`resolvedMcpServers` appends a single `opencode-tools` bridge MCP server (the
+allowlist baked into its environment) to the resolved list before caching, so
+agy sessions see the bridged capabilities. Each profile runs `agy acp` with its
+own `$HOME`, so two profiles never share credential state, runtime children,
+conversation mapping, health state, or auxiliary sessions.
 
 ## Module Structure
 

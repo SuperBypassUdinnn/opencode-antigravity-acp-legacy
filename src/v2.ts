@@ -269,6 +269,10 @@ export const AntigravityV2Plugin = Plugin.define({
       auxRequests: acpConfig.acp_aux_requests,
       acpDeidIntegration: acpConfig.acp_deid_integration,
       acpDeidMode: acpConfig.acp_deid_mode,
+      toolExposure: {
+        enabled: acpConfig.acp_tool_expose,
+        allowlist: acpConfig.acp_tool_expose_allowlist,
+      },
       ...(toolParts ? { toolParts } : {}),
       formsAvailable,
       onDiagnostic,

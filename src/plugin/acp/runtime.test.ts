@@ -134,6 +134,34 @@ function emptyCatalog(): McpCatalog {
   return { list: async () => [], signature: () => "" }
 }
 
+function userCatalog(servers: AcpMcpServer[]): McpCatalog {
+  return { list: async () => [...servers], signature: () => "" }
+}
+
+/** The MCP list the fake agy received on session/new for the established
+ *  session. Each test drives a single turn on a fresh runtime, so exactly one
+ *  session/new carries the resolved list. */
+function resolvedFromWrites(writes: string[]): AcpMcpServer[] {
+  for (const line of writes) {
+    let msg: unknown
+    try {
+      msg = JSON.parse(line)
+    } catch {
+      continue
+    }
+    const m = msg as { method?: unknown; params?: unknown }
+    if (m.method === "session/new" && m.params !== null && typeof m.params === "object") {
+      const mcpServers = (m.params as { mcpServers?: unknown }).mcpServers
+      return Array.isArray(mcpServers) ? (mcpServers as AcpMcpServer[]) : []
+    }
+  }
+  return []
+}
+
+function bridgeEntry(servers: AcpMcpServer[]): AcpMcpServer | undefined {
+  return servers.find((server) => server.name === "opencode-tools")
+}
+
 function buildRuntime(
   fake: ReturnType<typeof createFakeAgy>,
   overrides: Partial<{
@@ -150,6 +178,7 @@ function buildRuntime(
     auxiliaryTools?: { prepare(input: { conn: unknown; sessionId: string; profile: unknown }): Promise<void> } | undefined
     auxGeminiDir?: string
     deid?: (systemPrompt: string | undefined, contents: GeminiContent[]) => { systemPrompt: string | undefined; contents: GeminiContent[] }
+    toolExposure?: { enabled: boolean; allowlist: string[] }
   }> = {},
 ): AcpRuntime {
   return new AcpRuntime({
@@ -170,6 +199,7 @@ function buildRuntime(
     auxiliaryTools: overrides.auxiliaryTools,
     auxGeminiDir: overrides.auxGeminiDir,
     deid: overrides.deid,
+    toolExposure: overrides.toolExposure,
   })
 }
 
@@ -2380,6 +2410,86 @@ describe("Deid outbound wiring", () => {
     } finally {
       await runtime.dispose()
     }
+  })
+})
+
+describe("Tool exposure wiring", () => {
+  const userServers: AcpMcpServer[] = [{ name: "user-mcp", command: "node", args: ["user.js"] }]
+
+  it("exposes no bridge entry with default settings (I3)", async () => {
+    const { fake, writeSpy } = spawnSpy("pong")
+    const runtime = buildRuntime(fake, { mcp: userCatalog(userServers) })
+    try {
+      await runtime.startTurn({ key, modelId, contents }, { onUpdate: () => undefined })
+      await runtime.dispose()
+    } catch {
+      await runtime.dispose().catch(() => undefined)
+    }
+    const servers = resolvedFromWrites(writeSpy.mock.calls.map((call) => String(call[0])))
+    expect(servers).toEqual(userServers)
+    expect(bridgeEntry(servers)).toBeUndefined()
+  })
+
+  it("exposes no bridge entry when the allowlist is empty (I3)", async () => {
+    const { fake, writeSpy } = spawnSpy("pong")
+    const diagnostics: string[] = []
+    const runtime = buildRuntime(fake, {
+      mcp: userCatalog(userServers),
+      toolExposure: { enabled: true, allowlist: [] },
+      onDiagnostic: (_level, message) => diagnostics.push(message),
+    })
+    try {
+      await runtime.startTurn({ key, modelId, contents }, { onUpdate: () => undefined })
+      await runtime.dispose()
+    } catch {
+      await runtime.dispose().catch(() => undefined)
+    }
+    const servers = resolvedFromWrites(writeSpy.mock.calls.map((call) => String(call[0])))
+    expect(servers).toEqual(userServers)
+    expect(bridgeEntry(servers)).toBeUndefined()
+    expect(diagnostics.some((message) => message.includes("bridge"))).toBe(false)
+  })
+
+  it("injects exactly one opencode-tools entry with the allowlist baked when exposure is on", async () => {
+    const { fake, writeSpy } = spawnSpy("pong")
+    const diagnostics: string[] = []
+    const runtime = buildRuntime(fake, {
+      mcp: emptyCatalog(),
+      toolExposure: { enabled: true, allowlist: ["gamepad-list"] },
+      onDiagnostic: (_level, message) => diagnostics.push(message),
+    })
+    try {
+      await runtime.startTurn({ key, modelId, contents }, { onUpdate: () => undefined })
+      await runtime.dispose()
+    } catch {
+      await runtime.dispose().catch(() => undefined)
+    }
+    const servers = resolvedFromWrites(writeSpy.mock.calls.map((call) => String(call[0])))
+    expect(servers).toHaveLength(1)
+    const bridge = bridgeEntry(servers)
+    expect(bridge).toBeDefined()
+    expect(bridge!.command).toBe("node")
+    expect(Array.isArray(bridge!.args) && bridge!.args.length === 1).toBe(true)
+    expect(bridge!.env).toEqual([{ name: "ACP_TOOL_EXPOSE_ALLOWLIST", value: "gamepad-list" }])
+    expect(diagnostics.some((message) => message.includes("bridge injected"))).toBe(true)
+  })
+
+  it("keeps the catalog servers unchanged when the bridge is injected", async () => {
+    const { fake, writeSpy } = spawnSpy("pong")
+    const runtime = buildRuntime(fake, {
+      mcp: userCatalog(userServers),
+      toolExposure: { enabled: true, allowlist: ["gamepad-list"] },
+    })
+    try {
+      await runtime.startTurn({ key, modelId, contents }, { onUpdate: () => undefined })
+      await runtime.dispose()
+    } catch {
+      await runtime.dispose().catch(() => undefined)
+    }
+    const servers = resolvedFromWrites(writeSpy.mock.calls.map((call) => String(call[0])))
+    expect(servers).toEqual([...userServers, bridgeEntry(servers)!])
+    expect(servers.filter((server) => server.name === "user-mcp")).toEqual(userServers)
+    expect(servers.filter((server) => server.name === "opencode-tools")).toHaveLength(1)
   })
 })
 
