@@ -349,6 +349,7 @@ export const AntigravityV2Plugin = Plugin.define({
       legacyArtifacts: [],
       compaction: { configured: acpConfig.acp_auto_compact_override, bounds: { percentMin: 50, percentMax: 95, tokenFloor: 131072 } },
       toolParts: { mode: "narration", narration: acpConfig.acp_tool_narration },
+      expose: { enabled: false, allowlist: [], bridgeInjected: false, capabilities: [] },
       staleSessionMappings: [],
       renameWarnings: [],
       incidents: [],

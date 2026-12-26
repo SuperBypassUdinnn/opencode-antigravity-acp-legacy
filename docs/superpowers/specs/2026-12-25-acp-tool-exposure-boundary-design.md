@@ -1,7 +1,7 @@
 # ACP OpenCode Tool Exposure Boundary Design
 
 - Date: 2026-12-25
-- Status: Approved policy; no implementation started; bridge feasibility spike required before implementation
+- Status: phase A delivered — MCP bridge route (`opencode-tools` aggregator), canary capability (`gamepad-list`), generic in-session execution still parked on #47541
 - Supersedes: the blanket tool-forwarding prohibition in `docs/superpowers/specs/2026-12-20-agy-only-implementation-design.md` (Section 1 non-goals, Section 3 component boundary, Section 7.1 loop invariants, and Section 7.1.1 tool display note)
 - Related: `docs/research/2026-12-20-agy-only-architecture.md` (Sections 3.2, 3.5, and 7.1), `docs/analysis/2026-12-15-agy-opencode-integration-feasibility.md`, and the local PR #68406 analysis
 
