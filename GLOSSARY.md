@@ -39,3 +39,21 @@ when the host lacks display-only tool parts. _Avoid_ "logging" for it.
 **MCP mirror**: The copy of OpenCode MCP server configuration passed into agy
 sessions. _Avoid_ "bridge" for the mirror; bridge is reserved for a future
 tool-exposure path.
+
+**Capability adapter**: An object exposing one read-only capability
+(`id`, `toolName`, `description`, `inputSchema`, `execute`) to the tool-exposure
+aggregator. _Avoid_ "tool" for the adapter itself; the tool is the MCP surface
+the adapter is registered as.
+
+**Aggregator**: The stdio MCP server (`runAggregator`) that registers the
+allowlisted capability adapters as MCP tools and answers `tools/call` over
+newline-delimited JSON-RPC, converting adapter failures into protocol error
+results.
+
+**Bridge entry**: The `AcpMcpServer` descriptor (`buildBridgeEntry`) that points
+OpenCode's MCP catalog at the aggregator over stdio with
+`ACP_TOOL_EXPOSE_ALLOWLIST` baked into the server environment.
+
+**Tool exposure**: The opt-in MCP-tool bridge (`acp_tool_expose` /
+`acp_tool_expose_allowlist`) surfacing plugin capabilities as MCP tools;
+default off, empty allowlist exposes nothing.

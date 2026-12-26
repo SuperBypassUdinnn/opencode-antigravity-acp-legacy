@@ -334,6 +334,59 @@ describe("collectDoctorReport coverage", () => {
   })
 })
 
+describe("collectDoctorReport expose", () => {
+  it("reports exposure off with an empty allowlist and no injected bridge", async () => {
+    const home = makeRoot()
+    const directory = makeRoot()
+    const configDir = join(home, ".config", "opencode")
+    mkdirSync(configDir, { recursive: true })
+    writeJson(join(configDir, "antigravity.json"), {})
+
+    const report = await collectDoctorReport(baseInput(home, directory))
+
+    expect(report.expose).toEqual({
+      enabled: false,
+      allowlist: [],
+      bridgeInjected: false,
+      capabilities: [],
+    })
+  })
+
+  it("reports exposure on with an empty allowlist and no injected bridge", async () => {
+    const home = makeRoot()
+    const directory = makeRoot()
+    const configDir = join(home, ".config", "opencode")
+    mkdirSync(configDir, { recursive: true })
+    writeJson(join(configDir, "antigravity.json"), { acp_tool_expose: true, acp_tool_expose_allowlist: [] })
+
+    const report = await collectDoctorReport(baseInput(home, directory))
+
+    expect(report.expose).toEqual({
+      enabled: true,
+      allowlist: [],
+      bridgeInjected: false,
+      capabilities: [],
+    })
+  })
+
+  it("reports exposure on with an allowlist: bridge injected and registry capabilities listed", async () => {
+    const home = makeRoot()
+    const directory = makeRoot()
+    const configDir = join(home, ".config", "opencode")
+    mkdirSync(configDir, { recursive: true })
+    writeJson(join(configDir, "antigravity.json"), { acp_tool_expose: true, acp_tool_expose_allowlist: ["gamepad-list"] })
+
+    const report = await collectDoctorReport(baseInput(home, directory))
+
+    expect(report.expose).toEqual({
+      enabled: true,
+      allowlist: ["gamepad-list"],
+      bridgeInjected: true,
+      capabilities: ["gamepad-list"],
+    })
+  })
+})
+
 describe("collectDoctorReport deid", () => {
   let savedVaultPath: string | undefined
   let savedXdgDataHome: string | undefined

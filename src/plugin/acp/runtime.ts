@@ -75,6 +75,8 @@ import type { AuxiliaryToolGuard } from "./aux-guard"
 import type { VerifiedWindow } from "./verified-window"
 import type { ProfileInfo } from "../profiles/service"
 import { managedGeminiDir } from "../config/schema"
+import { buildBridgeEntry } from "../expose/bridge"
+import { normalizeAllowlist } from "../expose/aggregator"
 
 /**
  * Maximum time the runtime waits for a permission decision before answering
@@ -146,6 +148,11 @@ export interface AcpRuntimeOptions {
   // Inbound deid transform (display restore) applied to every emitted session
   // update inside emitUpdate. Undefined when deid is not active.
   inboundTransform?: (update: AcpUpdate) => AcpUpdate
+  // Tool exposure resolved from acp_tool_expose / acp_tool_expose_allowlist.
+  // When enabled with a non-empty allowlist, a single opencode-tools bridge
+  // server is appended to every resolved MCP list (primary and auxiliary
+  // sessions alike). Undefined when off: zero behavior change.
+  toolExposure?: { enabled: boolean; allowlist: string[] }
 }
 
 export interface AcpTurnInput {
@@ -296,6 +303,8 @@ export class AcpRuntime {
   // Inbound deid transform applied to every emitted session update; undefined
   // when deid is off.
   private readonly inboundTransform?: (update: AcpUpdate) => AcpUpdate
+  // Tool exposure resolved from acp_tool_expose / acp_tool_expose_allowlist.
+  private readonly toolExposure?: { enabled: boolean; allowlist: string[] }
   // Permission requests currently awaiting a gateway decision, keyed by agy
   // session id and then by JSON-RPC request id so concurrent requests from
   // parallel tool calls stay independent. While a request is pending, a tool
@@ -324,6 +333,7 @@ export class AcpRuntime {
     this.auxGeminiDir = opts.auxGeminiDir
     this.deid = opts.deid
     this.inboundTransform = opts.inboundTransform
+    this.toolExposure = opts.toolExposure
   }
 
   /**
@@ -1296,8 +1306,26 @@ export class AcpRuntime {
       })
       servers = []
     }
-    this.mcpServersCache = servers
-    return servers
+    this.mcpServersCache = this.maybeAppendBridge(servers)
+    return this.mcpServersCache
+  }
+
+  /**
+   * Append the opencode-tools bridge to the resolved MCP list when tool
+   * exposure is enabled with a non-empty allowlist, before the result is
+   * cached. A null bridge (empty allowlist after normalization) appends
+   * nothing and emits no diagnostic (I3 silence). The bridge is appended after
+   * whatever the catalog returned, so catalog servers are preserved.
+   */
+  private maybeAppendBridge(servers: AcpMcpServer[]): AcpMcpServer[] {
+    if (!this.toolExposure?.enabled) return servers
+    const bridge = buildBridgeEntry({ allowlist: this.toolExposure.allowlist })
+    if (bridge === null) return servers
+    this.onDiagnostic("debug", "ACP: tool exposure bridge injected into resolved MCP servers", {
+      allowlistSize: this.toolExposure.allowlist.length,
+      capabilityCount: normalizeAllowlist(this.toolExposure.allowlist).length,
+    })
+    return [...servers, bridge]
   }
 
   /**

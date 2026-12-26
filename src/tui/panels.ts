@@ -827,6 +827,11 @@ export function formatDoctorReport(report: DoctorReport, collectedAt?: number): 
   for (const incident of report.incidents) {
     lines.push(`Incident (${incident.scope}): ${incident.message}${incident.appealUrl ? ` appeal: ${incident.appealUrl}` : ""}`)
   }
+  const expose = report.expose
+  lines.push(`Tool exposure: ${expose.enabled ? "enabled" : "disabled"}${expose.bridgeInjected ? " (bridge injected)" : ""}${expose.capabilities.length > 0 ? ` capabilities: ${expose.capabilities.join(", ")}` : ""}`)
+  if (expose.allowlist.length > 0) {
+    lines.push(`Allowlist: ${expose.allowlist.join(", ")}`)
+  }
   lines.push("")
   lines.push("All commands above are copy-only: run them manually. Doctor never repairs state silently.")
   return lines.join("\n")

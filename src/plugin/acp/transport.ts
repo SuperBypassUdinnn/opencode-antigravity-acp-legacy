@@ -262,6 +262,8 @@ export interface AcpTransportConfig {
   // Deid integration gating, read from acp_deid_integration / acp_deid_mode.
   acpDeidIntegration?: boolean
   acpDeidMode?: "partial" | "strict"
+  // Tool exposure resolved from acp_tool_expose / acp_tool_expose_allowlist.
+  toolExposure?: { enabled: boolean; allowlist: string[] }
   onDiagnostic?: (level: "warn" | "debug", message: string, fields?: Record<string, unknown>) => void
 }
 
@@ -314,6 +316,7 @@ export class AcpTransport {
         spawnProcess: opts.spawnProcess,
         registry: opts.registry,
         onDiagnostic: opts.config.onDiagnostic,
+        toolExposure: opts.config.toolExposure,
         permission: opts.permission ?? createOpencodePermissionGateway({
           assert: async () => {
             throw new Error("ACP permission bridge is not wired to ctx.permission.assert")

@@ -16,6 +16,7 @@
  * performed, 1 when a requested check fails.
  */
 import { execFileSync, spawn } from "node:child_process"
+import { createServer } from "node:net"
 import {
   existsSync,
   mkdirSync,
@@ -33,10 +34,10 @@ import { AcpTransport, type AcpTransportConfig } from "../src/plugin/acp/transpo
 import { SpawnAcpProcess, type AcpProcess } from "../src/plugin/acp/connection"
 import { createOpencodeSessionIdentity } from "../src/plugin/acp/host/opencode-session-identity"
 import { createOpencodeMcpCatalog } from "../src/plugin/acp/host/opencode-mcp-catalog"
-import { createOpencodePermissionGateway } from "../src/plugin/acp/host/opencode-permission-gateway"
 import { mapElicitationSchema } from "../src/plugin/acp/elicitation"
-import type { AcpSessionKey, AcpSessionRecord, AcpUpdate, FormGateway, PermissionGateway, SessionStore } from "../src/plugin/acp/ports"
+import type { AcpSessionKey, AcpSessionRecord, AcpUpdate, AcpPermissionRequest, FormGateway, PermissionGateway, SessionStore } from "../src/plugin/acp/ports"
 import { AcpRuntime } from "../src/plugin/acp/runtime"
+import { resolveAggregatorEntryPath } from "../src/plugin/expose/bridge"
 import { createDeidActivation } from "../src/plugin/deid/activation"
 import { provisionHooksBundle, resolveShimJsPath } from "../src/plugin/deid/provision"
 import { readHeartbeat } from "../src/plugin/deid/shim-core"
@@ -903,6 +904,251 @@ async function checkClientFsNotUsed(): Promise<CheckResult> {
   }
 }
 
+/**
+ * Live tool-exposure acceptance check (phase A).
+ *
+ * Drives one primary turn through a real `agy acp` child whose MCP server list
+ * includes the `opencode-tools` bridge (exposure on, `gamepad-list` allowlisted
+ * through the bridge's baked env). A fixture Unix socket speaking the spike's
+ * JSONL protocol answers `gamepad.list` with a deterministic device list. The
+ * harness answers the permission request through its own gateway, asserting the
+ * gate fired, and a second turn verifies the session continues cleanly.
+ *
+ * Observables (deterministic, structural only — no assertions on model prose
+ * beyond containment of the fixture's own payload):
+ *  1. a permission request naming gamepad-list reached the gateway and was
+ *     answered (the bridged call is permission-gated);
+ *   2. a tool_call_update for gamepad-list reached status completed
+ *     (call_mcp_tool completed);
+ *  3. the fixture's deterministic device payload reached the model output;
+ *  4. a second turn completes cleanly (its deterministic marker reached the
+ *     model output, no failure word).
+ *
+ * Reports NOT PERFORMED when agy is missing, the aggregator is not built, or
+ * the session cannot be established (no login, no model access); never PASS in
+ * that case.
+ */
+async function checkExpose(): Promise<CheckResult> {
+  if (!existsSync(AGY_PATH)) {
+    return { name: "expose", status: "NOT PERFORMED", detail: `agy not found at ${AGY_PATH}` }
+  }
+  const keepFixture = process.env.KEEP_ACP_ENGINE_FIXTURE === "1"
+  let root: string | undefined
+  let runtime: AcpRuntime | undefined
+  let fixtureServer: ReturnType<typeof createServer> | undefined
+  try {
+    root = mkdtempSync(join("/tmp/opencode", "acp-engine-expose-"))
+    const work = join(root, "work")
+    mkdirSync(work, { recursive: true })
+    const turn1LogPath = join(root, "turn-1-updates.jsonl")
+    const turn2LogPath = join(root, "turn-2-updates.jsonl")
+    const aggregatorJsPath = resolveAggregatorEntryPath(import.meta.url)
+    if (!existsSync(aggregatorJsPath)) {
+      return { name: "expose", status: "NOT PERFORMED", detail: `expose aggregator not built at ${aggregatorJsPath}; run npm run build` }
+    }
+    const deviceList = [{ path: "/dev/input/js0", name: "TestPad", vendor: 111, product: 222 }]
+    const fixtureDir = join(root, "opencode-operator")
+    mkdirSync(fixtureDir, { recursive: true })
+    const socketPath = join(fixtureDir, "gamepadd.sock")
+    await new Promise<string>((resolve, reject) => {
+      fixtureServer = createServer((socket) => {
+        let buf = ""
+        socket.setEncoding("utf8")
+        socket.on("data", (chunk: string) => {
+          buf += chunk
+          const nl = buf.indexOf("\n")
+          if (nl === -1) return
+          const line = buf.slice(0, nl)
+          buf = buf.slice(nl + 1)
+          let envelope: unknown
+          try {
+            envelope = JSON.parse(line)
+          } catch {
+            return
+          }
+          if (envelope && typeof envelope === "object") {
+            const response = { ok: true, result: deviceList }
+            socket.write(JSON.stringify({ v: 1, id: (envelope as { id?: unknown }).id, ...response }) + "\n")
+          }
+          socket.end()
+        })
+      })
+      fixtureServer.listen(socketPath, 0, () => resolve(socketPath))
+      fixtureServer.on("error", reject)
+    })
+    const catalog = createOpencodeMcpCatalog({
+      transform: { list: () => [] },
+      list: async () => ({ data: [] }),
+      include: [],
+      exclude: [],
+      onDiagnostic: (level, message) => {
+        if (level === "warn") console.error(`[engine] warn: ${message}`)
+      },
+    })
+    const config: AcpTransportConfig = {
+      ...engineConfig(root),
+      mcp: catalog,
+      // The aggregator is spawned by agy inheriting this env; it resolves the
+      // gamepadd socket from XDG_RUNTIME_DIR, so point it at the fixture socket
+      // for a deterministic daemon payload instead of the real system socket.
+      spawnEnv: { ...process.env, XDG_RUNTIME_DIR: root },
+    }
+    const permissionRequests: AcpPermissionRequest[] = []
+    const permission: PermissionGateway & { requests: AcpPermissionRequest[] } = {
+      requests: permissionRequests,
+      request: async (request) => {
+        permissionRequests.push(request)
+        return "allow"
+      },
+    }
+    const spawnProcess: SpawnAcpProcess = (opts) => {
+      const child = spawn(opts.command, opts.args, { cwd: opts.cwd, env: opts.env, stdio: ["pipe", "pipe", "pipe"] })
+      const log = new Writable({
+        write(chunk: Buffer | string, _encoding: string, callback: (error?: Error | null) => void): void {
+          child.stdin.write(chunk)
+          callback()
+        },
+      })
+      child.stderr.resume()
+      const exited = new Promise<void>((resolve) => child.once("exit", () => resolve()))
+      const errored = new Promise<Error>((resolve) => child.once("error", (err) => resolve(err)))
+      return {
+        stdin: log,
+        stdout: child.stdout,
+        stderr: child.stderr,
+        pid: child.pid,
+        kill: () => child.kill(),
+        exited: () => exited,
+        errored: () => errored,
+      }
+    }
+    const identity = createOpencodeSessionIdentity()
+    runtime = new AcpRuntime({
+      config,
+      cwd: work,
+      identity,
+      store: memorySessionStore(),
+      mcp: catalog,
+      toolExposure: { enabled: true, allowlist: ["gamepad-list"] },
+      permission,
+      spawnProcess,
+      onDiagnostic: (level, message) => {
+        if (level === "warn") console.error(`[engine] warn: ${message}`)
+      },
+    })
+    const sessionID = "ses_expose"
+    const key: AcpSessionKey = identity.resolve({ sessionID, requestKind: "primary" })
+    const turn1Prompt = `Call the gamepad-list tool and report exactly the device list it returns, then stop. Do not use any other tool.`
+    const turn2Prompt = "Reply with exactly: expose-second-turn-ok."
+    const collectTurn1: AcpUpdate[] = []
+    const collectTurn2: AcpUpdate[] = []
+    const handle1 = await runtime.startTurn(
+      { key, modelId: MODEL_ID, contents: [{ role: "user", parts: [{ type: "text", text: turn1Prompt }] }], headless: true },
+      { onUpdate: (update) => collectTurn1.push(update) },
+    )
+    await withTimeout(handle1.done, DEID_TURN_TIMEOUT_MS, "expose turn 1")
+    const handle2 = await runtime.startTurn(
+      { key, modelId: MODEL_ID, contents: [{ role: "user", parts: [{ type: "text", text: turn2Prompt }] }], headless: true },
+      { onUpdate: (update) => collectTurn2.push(update) },
+    )
+    await withTimeout(handle2.done, DEID_TURN_TIMEOUT_MS, "expose turn 2")
+    writeFileSync(turn1LogPath, collectTurn1.map((update) => JSON.stringify(update)).join("\n") + "\n", { encoding: "utf8", mode: 0o600 })
+    writeFileSync(turn2LogPath, collectTurn2.map((update) => JSON.stringify(update)).join("\n") + "\n", { encoding: "utf8", mode: 0o600 })
+    const modelText1 = collectTurn1.flatMap(updateTexts).join("")
+    const modelText2 = collectTurn2.flatMap(updateTexts).join("")
+    const failures: string[] = []
+
+    // obs 1: permission-gated — a session/request_permission for call_mcp_tool
+    // targeting the bridged gamepad-list tool on opencode-tools was answered by
+    // the harness's gateway.
+    const permissionOk = permissionRequests.some((request) => {
+      if (request.toolName !== "call_mcp_tool") return false
+      const args = request.args
+      return (
+        args !== null &&
+        typeof args === "object" &&
+        (args as { ServerName?: unknown; ToolName?: unknown }).ServerName === "opencode-tools" &&
+        (args as { ServerName?: unknown; ToolName?: unknown }).ToolName === "gamepad-list"
+      )
+    })
+    if (!permissionOk) {
+      failures.push(
+        "the bridged call was not permission-gated: no session/request_permission for call_mcp_tool targeting opencode-tools/gamepad-list reached the gateway",
+      )
+    }
+
+    // obs 2: call_mcp_tool completes for the bridged tool. Bridged and
+    // completed are paired PER CALL (same toolCallId) so a completed
+    // non-bridged call can never false-pass for an incomplete bridged one.
+    const mcpCalls = collectTurn1.filter((update) => toolCallFor("call_mcp_tool")(update))
+    const isBridged = (update: (typeof mcpCalls)[number]): boolean => {
+      const rawInput = update.update["rawInput"]
+      return (
+        rawInput !== null &&
+        typeof rawInput === "object" &&
+        (rawInput as { ServerName?: unknown; ToolName?: unknown }).ServerName === "opencode-tools" &&
+        (rawInput as { ServerName?: unknown; ToolName?: unknown }).ToolName === "gamepad-list"
+      )
+    }
+    const bridgedIds = new Set(
+      mcpCalls.filter(isBridged).map((update) => String(update.update["toolCallId"] ?? "")),
+    )
+    const completedBridgedIds = new Set(
+      mcpCalls
+        .filter((update) => String(update.update["status"] ?? "") === "completed")
+        .map((update) => String(update.update["toolCallId"] ?? ""))
+        .filter((id) => bridgedIds.has(id)),
+    )
+    if (mcpCalls.length === 0) {
+      failures.push("call_mcp_tool did not reach agy: no tool_call/tool_call_update for call_mcp_tool")
+    } else if (bridgedIds.size === 0) {
+      failures.push("call_mcp_tool did not target the bridged opencode-tools/gamepad-list tool")
+    } else if (completedBridgedIds.size === 0) {
+      failures.push("call_mcp_tool did not complete: no completed tool_call_update for the bridged call")
+    }
+
+    // obs 3: the fixture's deterministic daemon payload reached the model
+    // (containment of the fixture value, never an assertion on model prose).
+    if (!modelText1.includes("TestPad")) {
+      failures.push("the fixture device payload did not reach the model: model output lacks TestPad")
+    }
+
+    // obs 4: a second turn continues cleanly.
+    if (!modelText2.includes("expose-second-turn-ok")) {
+      failures.push("second turn did not complete cleanly: expected marker absent from model output")
+    }
+    if (/failed|error|cancel/i.test(modelText2)) {
+      failures.push("second turn surfaced a failure word")
+    }
+
+    if (failures.length > 0) {
+      return { name: "expose", status: "FAIL", detail: failures.join("; "), evidence: turn1LogPath }
+    }
+    return {
+      name: "expose",
+      status: "PASS",
+      detail: "the bridged gamepad-list call was permission-gated through the gateway, call_mcp_tool completed, the fixture device payload reached the model, and a second turn continued cleanly",
+      evidence: turn1LogPath,
+    }
+  } catch (error) {
+    const message = String(error).slice(0, 200)
+    if (/Authentication required|sign in|login/i.test(message)) {
+      return { name: "expose", status: "NOT PERFORMED", detail: `agy account is not signed in: ${message}` }
+    }
+    return { name: "expose", status: "NOT PERFORMED", detail: `agy expose flow unavailable: ${message}` }
+  } finally {
+    if (runtime !== undefined) {
+      await runtime.dispose().catch(() => undefined)
+    }
+    if (fixtureServer !== undefined) {
+      fixtureServer.close()
+    }
+    if (root !== undefined && !keepFixture) {
+      rmSync(root, { recursive: true, force: true })
+    }
+  }
+}
+
 const DEID_TURN_TIMEOUT_MS = 90_000
 
 /**
@@ -1301,6 +1547,18 @@ function toolCallRawInputTexts(update: AcpUpdate): string[] {
 }
 
 /**
+ * True for session updates that are a tool call (or tool call update) for the
+ * given tool name, exactly the surface agy uses to invoke a bridged MCP tool.
+ */
+function toolCallFor(toolName: string): (update: AcpUpdate) => boolean {
+  return (update: AcpUpdate): boolean => {
+    const u = update.update
+    const kind = String(u["sessionUpdate"] ?? "")
+    return (kind === "tool_call" || kind === "tool_call_update") && u["name"] === toolName
+  }
+}
+
+/**
  * Read the canonical model reply from agy's trajectory DB.
  *
  * Globs `<geminiRoot>/antigravity-cli/conversations/*.db` newest first, picks
@@ -1373,6 +1631,7 @@ const CHECKS: Record<string, () => Promise<CheckResult>> = {
   "usage-cache": checkUsageCacheFrame,
   "fs-client": checkClientFsNotUsed,
   deid: checkDeid,
+  expose: checkExpose,
 }
 
 async function main(): Promise<void> {

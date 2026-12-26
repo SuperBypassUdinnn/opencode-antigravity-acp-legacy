@@ -88,6 +88,13 @@ and the configured narration value so operators can see which is active.
   switching; benches clear only through explicit `retry after review`.
 - Remote/headless server deployment is supported-but-unverified until spike S9
   evidence exists (see the remote row below).
+- Tool exposure is opt-in and default off: `acp_tool_expose` with a non-empty
+  `acp_tool_expose_allowlist` injects a single `opencode-tools` bridge MCP
+  server into agy sessions; every bridged call is permission-gated through
+  `session/request_permission`, auxiliary sessions never see bridged tools
+  (`mcp(*)` in the aux deny list), and an unavailable daemon fails closed as an
+  MCP error rather than hanging a turn. Generic in-session OpenCode tool
+  execution stays parked on #47541.
 - The npm package name `opencode-antigravity-acp` is taken by an unrelated
   plugin; any future publish uses a scoped name decided at Task 16, and the two
   plugins must not be installed together.

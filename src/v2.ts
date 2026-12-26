@@ -269,6 +269,10 @@ export const AntigravityV2Plugin = Plugin.define({
       auxRequests: acpConfig.acp_aux_requests,
       acpDeidIntegration: acpConfig.acp_deid_integration,
       acpDeidMode: acpConfig.acp_deid_mode,
+      toolExposure: {
+        enabled: acpConfig.acp_tool_expose,
+        allowlist: acpConfig.acp_tool_expose_allowlist,
+      },
       ...(toolParts ? { toolParts } : {}),
       formsAvailable,
       onDiagnostic,
@@ -345,6 +349,7 @@ export const AntigravityV2Plugin = Plugin.define({
       legacyArtifacts: [],
       compaction: { configured: acpConfig.acp_auto_compact_override, bounds: { percentMin: 50, percentMax: 95, tokenFloor: 131072 } },
       toolParts: { mode: "narration", narration: acpConfig.acp_tool_narration },
+      expose: { enabled: false, allowlist: [], bridgeInjected: false, capabilities: [] },
       staleSessionMappings: [],
       renameWarnings: [],
       incidents: [],

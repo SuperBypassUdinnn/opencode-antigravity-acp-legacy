@@ -28,6 +28,7 @@ import { readHeartbeat, type ShimHeartbeat } from "./deid/shim-core"
 import { detectVault } from "./deid/engine-host"
 import { deidAdapterPaths, resolveGeminiRoot } from "./deid/provision"
 import { parseCompactionOverride, type ParsedOverride } from "./compaction/override"
+import { normalizeAllowlist } from "./expose/aggregator"
 import { detectToolPartAPI } from "./acp/host/opencode-tool-part-gateway"
 import type { SessionProfileStore } from "./profiles/store"
 import type { ProfileHealthStore, BenchRecord } from "./profiles/health"
@@ -93,6 +94,12 @@ export interface DoctorReport {
   toolParts: {
     mode: "native" | "narration"
     narration: "summary" | "full" | "off"
+  }
+  expose: {
+    enabled: boolean
+    allowlist: string[]
+    bridgeInjected: boolean
+    capabilities: string[]
   }
   staleSessionMappings: Array<{ sessionID: string; profileID: string }>
   renameWarnings: string[]
@@ -295,6 +302,22 @@ async function collectDeid(loaded: LoadedConfig): Promise<DoctorReport["deid"]> 
 }
 
 /**
+ * Collect the expose section of the Doctor report. Every value is derived
+ * from the loaded configuration and the capability registry: nothing is
+ * probed, spawned, or read from the real environment, so the section is
+ * content-free and hermetic. `bridgeInjected` mirrors the runtime's injection
+ * rule (exposure on with a non-empty normalized allowlist); the off state and
+ * the empty allowlist both inject nothing. `capabilities` lists the
+ * registry-known capability ids that survived allowlist normalization.
+ */
+function collectExpose(loaded: LoadedConfig): DoctorReport["expose"] {
+  const enabled = Boolean(loaded.config.acp_tool_expose)
+  const allowlist: string[] = loaded.config.acp_tool_expose_allowlist ?? []
+  const capabilities = enabled ? normalizeAllowlist(allowlist) : []
+  return { enabled, allowlist, bridgeInjected: enabled && capabilities.length > 0, capabilities }
+}
+
+/**
  * Collect the full Doctor report. All sources are read-only: config is loaded
  * through `loadConfigState`, `probeAgy` is called exactly once, the tool-part
  * API is feature-detected from the host, and legacy/backup state is listed
@@ -385,6 +408,7 @@ export async function collectDoctorReport(input: CollectDoctorReportInput): Prom
       mode: toolPartAPI ? "native" : "narration",
       narration: narrationMode,
     },
+    expose: await collectExpose(loaded),
     staleSessionMappings: stale,
     renameWarnings: [],
     incidents,

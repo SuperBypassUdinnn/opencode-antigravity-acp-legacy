@@ -22,9 +22,12 @@ no `ctx.tool.transform`, no native model transforms, and no Google SDK hook.
 Every model request flows through `ProfileRequestRouter`, which reads the
 `x-opencode-session-id` header, binds an unmapped session to the current default
 profile, and dispatches to that profile's lazy ACP stack (`AcpTransport` +
-`AcpRuntime`). Each profile runs `agy acp` with its own `$HOME`, so two profiles
-never share credential state, runtime children, conversation mapping, health
-state, or auxiliary sessions.
+`AcpRuntime`). When `acp_tool_expose` is on with a non-empty allowlist,
+`resolvedMcpServers` appends a single `opencode-tools` bridge MCP server (the
+allowlist baked into its environment) to the resolved list before caching, so
+agy sessions see the bridged capabilities. Each profile runs `agy acp` with its
+own `$HOME`, so two profiles never share credential state, runtime children,
+conversation mapping, health state, or auxiliary sessions.
 
 ## Module Structure
 
@@ -111,6 +114,10 @@ src/
     │   ├── inbound.ts         # Inbound transform: display-side restore of masked session updates plus the cross-chunk placeholder restorer
     │   ├── shim-core.ts       # Pure PreToolUse/PostToolUse decisions plus heartbeat records
     │   └── shim.ts            # Executable shim entry: stdin JSON in, decision JSON out
+    ├── expose/                    # tool-exposure phase A: capability adapters, stdio MCP aggregator (entry-guarded, allowlist from env), bridge entry builder
+    │   ├── capabilities/          # CapabilityAdapter contract + gamepad-list JSONL client over the gamepadd socket; socket errors report "connect" pre-connect and "call" once connected
+    │   ├── aggregator.ts          # runAggregator: expose allowlisted capabilities as MCP tools over stdio
+    │   └── bridge.ts              # buildBridgeEntry: opencode-tools stdio descriptor with the allowlist baked into env
     ├── settings-service.ts          # SettingsService (list/save/migrate)
     └── startup.ts                   # runStartup
 ```
@@ -266,6 +273,10 @@ file at `<stateDir>/logs/diagnostics.log` (directory 0700, file 0600). Every
 are both disabled, so production incidents stay diagnosable; the sink never
 throws, and a failed append or an unusable directory is dropped silently.
 
+### 14. Invariant guardrails (tool exposure)
+
+`src/plugin/expose/**` performs no permission handling and registers no native inference surface (`ctx.tool.transform`, `ctx.aisdk`, provider-stream hooks); `session/request_permission` is handled only through the gateway in `src/plugin/acp/runtime.ts`, `AUX_PERMISSIONS_DENY` covers `mcp(*)` for auxiliary sessions, and the aggregator error path fails with a bounded CapabilityError instead of hanging (the I6 guardrail asserts a 9-14 s window under a 15 s vitest timeout).
+
 ## Request Flow
 
 ### 1. Interception and registration
@@ -412,10 +423,12 @@ when the dialog opens. Doctor states its snapshot timestamp and
 staleness, and follows it with a direct follow-up select offering
 "Open Settings", "Open Migrate", and "Close", plus a footer "Refresh" action
 bound to `ctrl+r` that re-collects diagnostics while letter keys stay available
-for select search. Dashboard toasts use explicit variants (`success` for
-verified RPC outcomes and `info` for progress and cancel notices), with progress
-toasts emitted before primary and auxiliary login starts, quota reads, and
-doctor collection.
+for select search. The report's tool exposure section (enabled, allowlist,
+bridge injected, capabilities) is rendered content-free from the loaded config
+only; nothing is probed or spawned. Dashboard toasts use explicit variants
+(`success` for verified RPC outcomes and `info` for progress and cancel
+notices), with progress toasts emitted before primary and auxiliary login
+starts, quota reads, and doctor collection.
 
 End-to-end coverage note: the packaged OpenCode harness
 (`script/test-opencode-package.mjs`) drives the real plugin entrypoint through
@@ -478,7 +491,7 @@ Keys: `config_version`, `profiles`, `default_profile`, `max_profiles`,
 `acp_aux_requests`, `acp_auto_compact_override`, `agy_path`, `acp_min_version`,
 `acp_sandbox`, `acp_idle_ms`, `acp_permission_fallback`, `acp_auto_approve`,
 `acp_mcp_scope`, `acp_gemini_dir`, `acp_mcp_include`, `acp_mcp_exclude`,
-`acp_max_concurrent_children`, `acp_thought_level`, `acp_tool_narration`, `acp_deid_integration`, `acp_deid_mode`, `debug`.
+`acp_max_concurrent_children`, `acp_thought_level`, `acp_tool_narration`, `acp_deid_integration`, `acp_deid_mode`, `acp_tool_expose`, `acp_tool_expose_allowlist`, `debug`.
 
 `profiles`, `default_profile`, and `max_profiles` are user-config only.
 `max_profiles` defaults to 5 (range 1-10) and counts named profiles only;
@@ -488,7 +501,7 @@ counted. `acp_aux_requests` is `agy` or `skip` (default `agy`).
 `summary`/`full`/`off` (default `summary`). `debug` defaults false.
 
 The generated schema (`assets/antigravity.schema.json`) and settings table
-(`docs/SETTINGS.md`) are produced from `SETTINGS` in `src/plugin/config/schema.ts`
+(`docs/SETTINGS.md`) are produced from `SETTINGS` in `src/plugin/config/registry.ts`
 by `npm run build:schema` and `npx tsx script/build-settings-docs.ts`.
 
 ## Migration, Doctor, and Startup
@@ -497,7 +510,7 @@ Legacy `antigravity-accounts.json` is deleted only after a verified `0600` backu
 and valid effective config; failures preserve the original and backups are never
 deleted automatically. `collectDoctorReport` reports config diagnostics,
 ignored keys, provenance, stale session mappings, benched profiles, legacy
-backups and artifacts, tool-part mode, rename warnings, and deid activation/vault/hook state, with no secrets. Deid hook entries carry an optional `geminiRoot` — omitted when no persistent root resolves (isolated/inherit scope, with the diagnostic reason retained) — plus `provisioned` and `heartbeat`; collection is read-only and never provisions or writes.
+backups and artifacts, tool-part mode, tool exposure (enabled, allowlist, bridge injected, capabilities), rename warnings, and deid activation/vault/hook state, with no secrets. Deid hook entries carry an optional `geminiRoot` — omitted when no persistent root resolves (isolated/inherit scope, with the diagnostic reason retained) — plus `provisioned` and `heartbeat`; collection is read-only and never provisions or writes.
 `runStartup` loads config, runs legacy cleanup once when usable, and starts the
 agy capability probe without awaiting it so startup never blocks on agy.
 Doctor builds a fresh report on demand through collectDoctorReport (spec 5.3:
