@@ -35,6 +35,8 @@ confirmation before saving in the settings editor.
 | `acp_tool_narration` | `"summary"` | acp-config | turn | verified | 1.6.0 | both | - | How agy tool calls are narrated into the transcript: summary (one line per call), full (per status change), or off. Fallback while native tool parts are unavailable. |
 | `acp_deid_integration` | `true` | acp-config | turn | verified | 1.6.3 | both | - | Deid integration: auto-activates when a deid vault is detected. Task 7 activation wiring reads this key; set false to skip deid activation entirely. |
 | `acp_deid_mode` | `"partial"` | acp-config | turn | verified | 1.6.3 | both | - | Deid delivery mode: partial (best-effort, default) or strict. strict requires the phase-2 delivery and currently fails activation with an explicit diagnostic; the hooks adapter requires a persistent gemini root (managed default via acp_mcp_scope managed, or custom acp_gemini_dir). |
+| `acp_tool_expose` | `false` | acp-config | turn | verified | 1.6.3 | both | - | Opt-in bridge of allowlisted OpenCode-owned capabilities as MCP tools for agy. Default off; empty allowlist exposes nothing. Calls are permission-gated through the existing gateway. Auxiliary sessions never see bridged tools. |
+| `acp_tool_expose_allowlist` | `[]` | acp-config | turn | verified | 1.6.3 | both | - | Allowlist of OpenCode-owned capability names bridged as MCP tools for agy when acp_tool_expose is on. Empty allowlist exposes nothing. Calls are permission-gated through the existing gateway. Auxiliary sessions never see bridged tools. |
 | `debug` | `false` | dashboard | dashboard | verified | 1.6.0 | both | - | Enable debug logging to plugin-owned state. No secrets are logged. |
 
 ## Obsolete keys

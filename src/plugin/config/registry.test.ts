@@ -34,6 +34,8 @@ const REGISTRY_KEYS = [
   "acp_tool_narration",
   "acp_deid_integration",
   "acp_deid_mode",
+  "acp_tool_expose",
+  "acp_tool_expose_allowlist",
   "debug",
 ] as const;
 
@@ -90,9 +92,9 @@ const schemaPath = new URL("../../../assets/antigravity.schema.json", import.met
 const docsPath = new URL("../../../docs/SETTINGS.md", import.meta.url);
 
 describe("setting registry key count and coverage", () => {
-  it("has exactly 22 verified v2 keys with unique names", () => {
-    expect(SETTINGS).toHaveLength(22);
-    expect(new Set(SETTINGS.map((def) => def.key)).size).toBe(22);
+  it("has exactly 24 verified v2 keys with unique names", () => {
+    expect(SETTINGS).toHaveLength(24);
+    expect(new Set(SETTINGS.map((def) => def.key)).size).toBe(24);
     for (const def of SETTINGS) {
       expect(def.status).toBe("verified");
     }
@@ -132,6 +134,8 @@ describe("setting defaults", () => {
     expect(DEFAULT_CONFIG.acp_tool_narration).toBe("summary");
     expect(DEFAULT_CONFIG.acp_deid_integration).toBe(true);
     expect(DEFAULT_CONFIG.acp_deid_mode).toBe("partial");
+    expect(DEFAULT_CONFIG.acp_tool_expose).toBe(false);
+    expect(DEFAULT_CONFIG.acp_tool_expose_allowlist).toEqual([]);
     expect(DEFAULT_CONFIG.acp_aux_requests).toBe("agy");
     expect(DEFAULT_CONFIG.acp_auto_compact_override).toBe("85%");
     expect(DEFAULT_CONFIG.profiles).toEqual({});
@@ -256,6 +260,30 @@ describe("acp_deid settings", () => {
     });
     expect(parsed.acp_deid_integration).toBe(false);
     expect(parsed.acp_deid_mode).toBe("strict");
+  });
+});
+
+describe("acp_tool_expose settings", () => {
+  it("defaults acp_tool_expose to false and acp_tool_expose_allowlist to []", () => {
+    const parsed = AntigravityConfigSchema.parse({});
+    expect(parsed.acp_tool_expose).toBe(false);
+    expect(parsed.acp_tool_expose_allowlist).toEqual([]);
+  });
+  it("rejects acp_tool_expose non-boolean values", () => {
+    expect(() => AntigravityConfigSchema.parse({ acp_tool_expose: "yes" as unknown as boolean })).toThrow();
+    expect(() => AntigravityConfigSchema.parse({ acp_tool_expose: 1 as unknown as boolean })).toThrow();
+  });
+  it("rejects acp_tool_expose_allowlist non-string-list values", () => {
+    expect(() => AntigravityConfigSchema.parse({ acp_tool_expose_allowlist: "read" as unknown as string[] })).toThrow();
+    expect(() => AntigravityConfigSchema.parse({ acp_tool_expose_allowlist: [1] as unknown as string[] })).toThrow();
+  });
+  it("accepts explicit acp_tool_expose=true and a non-empty allowlist", () => {
+    const parsed = AntigravityConfigSchema.parse({
+      acp_tool_expose: true,
+      acp_tool_expose_allowlist: ["read", "write"],
+    });
+    expect(parsed.acp_tool_expose).toBe(true);
+    expect(parsed.acp_tool_expose_allowlist).toEqual(["read", "write"]);
   });
 });
 

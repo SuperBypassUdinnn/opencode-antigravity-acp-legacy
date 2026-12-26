@@ -86,6 +86,8 @@ const acpThoughtLevelSchema = z.enum(["low", "medium", "high", "xhigh"]).optiona
 const acpToolNarrationSchema = z.enum(["summary", "full", "off"]).default("summary");
 const acpDeidIntegrationSchema = z.boolean().default(true);
 const acpDeidModeSchema = z.enum(["partial", "strict"]).default("partial");
+const acpToolExposeSchema = z.boolean().default(false);
+const acpToolExposeAllowlistSchema = z.array(z.string()).default([]);
 const debugSchema = z.boolean().default(false);
 
 // ---------------------------------------------------------------------------
@@ -114,6 +116,8 @@ export const AntigravityConfigSchema = z.object({
   acp_tool_narration: acpToolNarrationSchema,
   acp_deid_integration: acpDeidIntegrationSchema,
   acp_deid_mode: acpDeidModeSchema,
+  acp_tool_expose: acpToolExposeSchema,
+  acp_tool_expose_allowlist: acpToolExposeAllowlistSchema,
   debug: debugSchema,
 });
 
@@ -374,6 +378,28 @@ export const SETTINGS: readonly SettingDefinition[] = [
     since: "1.6.3",
     scope: "both",
     description: "Deid delivery mode: partial (best-effort, default) or strict. strict requires the phase-2 delivery and currently fails activation with an explicit diagnostic; the hooks adapter requires a persistent gemini root (managed default via acp_mcp_scope managed, or custom acp_gemini_dir).",
+  },
+  {
+    key: "acp_tool_expose",
+    schema: acpToolExposeSchema,
+    defaultValue: false,
+    channel: "acp-config",
+    applies: "turn",
+    status: "verified",
+    since: "1.6.3",
+    scope: "both",
+    description: "Opt-in bridge of allowlisted OpenCode-owned capabilities as MCP tools for agy. Default off; empty allowlist exposes nothing. Calls are permission-gated through the existing gateway. Auxiliary sessions never see bridged tools.",
+  },
+  {
+    key: "acp_tool_expose_allowlist",
+    schema: acpToolExposeAllowlistSchema,
+    defaultValue: [],
+    channel: "acp-config",
+    applies: "turn",
+    status: "verified",
+    since: "1.6.3",
+    scope: "both",
+    description: "Allowlist of OpenCode-owned capability names bridged as MCP tools for agy when acp_tool_expose is on. Empty allowlist exposes nothing. Calls are permission-gated through the existing gateway. Auxiliary sessions never see bridged tools.",
   },
   {
     key: "debug",
