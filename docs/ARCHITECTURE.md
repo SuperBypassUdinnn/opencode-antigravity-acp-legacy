@@ -111,6 +111,10 @@ src/
     │   ├── inbound.ts         # Inbound transform: display-side restore of masked session updates plus the cross-chunk placeholder restorer
     │   ├── shim-core.ts       # Pure PreToolUse/PostToolUse decisions plus heartbeat records
     │   └── shim.ts            # Executable shim entry: stdin JSON in, decision JSON out
+    ├── expose/                    # tool-exposure phase A: capability adapters, stdio MCP aggregator, bridge entry builder
+    │   ├── capabilities/          # CapabilityAdapter contract + gamepad-list JSONL client over the gamepadd socket
+    │   ├── aggregator.ts          # runAggregator: expose allowlisted capabilities as MCP tools over stdio
+    │   └── bridge.ts              # buildBridgeEntry: opencode-tools stdio descriptor with the allowlist baked into env
     ├── settings-service.ts          # SettingsService (list/save/migrate)
     └── startup.ts                   # runStartup
 ```
@@ -488,7 +492,7 @@ counted. `acp_aux_requests` is `agy` or `skip` (default `agy`).
 `summary`/`full`/`off` (default `summary`). `debug` defaults false.
 
 The generated schema (`assets/antigravity.schema.json`) and settings table
-(`docs/SETTINGS.md`) are produced from `SETTINGS` in `src/plugin/config/schema.ts`
+(`docs/SETTINGS.md`) are produced from `SETTINGS` in `src/plugin/config/registry.ts`
 by `npm run build:schema` and `npx tsx script/build-settings-docs.ts`.
 
 ## Migration, Doctor, and Startup
