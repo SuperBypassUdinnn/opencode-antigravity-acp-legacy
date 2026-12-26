@@ -1077,9 +1077,11 @@ async function checkExpose(): Promise<CheckResult> {
       )
     }
 
-    // obs 2: call_mcp_tool completes for the bridged tool.
+    // obs 2: call_mcp_tool completes for the bridged tool. Bridged and
+    // completed are paired PER CALL (same toolCallId) so a completed
+    // non-bridged call can never false-pass for an incomplete bridged one.
     const mcpCalls = collectTurn1.filter((update) => toolCallFor("call_mcp_tool")(update))
-    const bridged = mcpCalls.some((update) => {
+    const isBridged = (update: (typeof mcpCalls)[number]): boolean => {
       const rawInput = update.update["rawInput"]
       return (
         rawInput !== null &&
@@ -1087,14 +1089,22 @@ async function checkExpose(): Promise<CheckResult> {
         (rawInput as { ServerName?: unknown; ToolName?: unknown }).ServerName === "opencode-tools" &&
         (rawInput as { ServerName?: unknown; ToolName?: unknown }).ToolName === "gamepad-list"
       )
-    })
-    const completed = mcpCalls.some((update) => String(update.update["status"] ?? "") === "completed")
+    }
+    const bridgedIds = new Set(
+      mcpCalls.filter(isBridged).map((update) => String(update.update["toolCallId"] ?? "")),
+    )
+    const completedBridgedIds = new Set(
+      mcpCalls
+        .filter((update) => String(update.update["status"] ?? "") === "completed")
+        .map((update) => String(update.update["toolCallId"] ?? ""))
+        .filter((id) => bridgedIds.has(id)),
+    )
     if (mcpCalls.length === 0) {
       failures.push("call_mcp_tool did not reach agy: no tool_call/tool_call_update for call_mcp_tool")
-    } else if (!bridged) {
+    } else if (bridgedIds.size === 0) {
       failures.push("call_mcp_tool did not target the bridged opencode-tools/gamepad-list tool")
-    } else if (!completed) {
-      failures.push("call_mcp_tool did not complete: no tool_call_update reached status completed")
+    } else if (completedBridgedIds.size === 0) {
+      failures.push("call_mcp_tool did not complete: no completed tool_call_update for the bridged call")
     }
 
     // obs 3: the fixture's deterministic daemon payload reached the model
