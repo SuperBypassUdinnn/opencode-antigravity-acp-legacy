@@ -105,6 +105,7 @@ src/
     ├── config/              # registry, schema, loader, writer, models
     ├── dashboard-rpc.ts     # AntigravityDashboardRpc methods
     ├── doctor.ts            # collectDoctorReport
+    ├── expose/              # capability adapters, stdio MCP aggregator, bridge entry builder, invariant guardrails
     ├── logger.ts            # createLogger
     ├── migration/legacy-accounts.ts
     ├── paths.ts             # resolvePluginPaths

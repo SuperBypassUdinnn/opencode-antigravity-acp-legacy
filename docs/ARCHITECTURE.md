@@ -423,10 +423,12 @@ when the dialog opens. Doctor states its snapshot timestamp and
 staleness, and follows it with a direct follow-up select offering
 "Open Settings", "Open Migrate", and "Close", plus a footer "Refresh" action
 bound to `ctrl+r` that re-collects diagnostics while letter keys stay available
-for select search. Dashboard toasts use explicit variants (`success` for
-verified RPC outcomes and `info` for progress and cancel notices), with progress
-toasts emitted before primary and auxiliary login starts, quota reads, and
-doctor collection.
+for select search. The report's tool exposure section (enabled, allowlist,
+bridge injected, capabilities) is rendered content-free from the loaded config
+only; nothing is probed or spawned. Dashboard toasts use explicit variants
+(`success` for verified RPC outcomes and `info` for progress and cancel
+notices), with progress toasts emitted before primary and auxiliary login
+starts, quota reads, and doctor collection.
 
 End-to-end coverage note: the packaged OpenCode harness
 (`script/test-opencode-package.mjs`) drives the real plugin entrypoint through

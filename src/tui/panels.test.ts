@@ -388,6 +388,8 @@ describe("formatDoctorReport", () => {
     expect(output).toContain("Incident (runtime): spawn warning")
     expect(output).toContain("https://example.com/incident")
     expect(output).toContain("copy-only")
+    expect(output).toContain("Tool exposure: disabled")
+    expect(output).not.toContain("Capabilities:")
     expect(output).not.toContain("Use Settings or Migrate from the dashboard menu")
   })
 
@@ -420,5 +422,38 @@ describe("formatDoctorReport", () => {
     expect(output).toContain("static until refreshed")
     expect(output).toContain("not reachable")
     expect(output).toContain("copy-only")
+  })
+
+  it("renders the expose section when enabled with a bridge and an allowlist", () => {
+    const output = formatDoctorReport(
+      {
+        agy: { path: "/usr/bin/agy", reachable: true },
+        acp: { available: true, capabilities: [] },
+        activeProfile: undefined,
+        benches: [],
+        config: { usable: true, diagnostics: [], ignoredKeys: [], provenance: {} },
+        deid: {
+          integration: false,
+          mode: "partial",
+          active: false,
+          vaultDetected: false,
+          vaultReadable: false,
+          hooks: [],
+          diagnostics: [],
+        },
+        migrationBackups: [],
+        legacyArtifacts: [],
+        compaction: { configured: "85%", bounds: { percentMin: 50, percentMax: 95, tokenFloor: 131072 } },
+        toolParts: { mode: "narration", narration: "summary" },
+        expose: { enabled: true, allowlist: ["gamepad-list"], bridgeInjected: true, capabilities: ["gamepad-list"] },
+        staleSessionMappings: [],
+        renameWarnings: [],
+        incidents: [],
+      },
+      now,
+    )
+    expect(output).toContain("Tool exposure: enabled (bridge injected)")
+    expect(output).toContain("capabilities: gamepad-list")
+    expect(output).toContain("Allowlist: gamepad-list")
   })
 })
