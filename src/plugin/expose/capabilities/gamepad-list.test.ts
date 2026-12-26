@@ -1,14 +1,17 @@
-// Purpose: Unit tests for the gamepad-list capability adapter: a fixture JSONL
-// Unix socket returns the device list, connect timeout throws CapabilityError,
-// and the daemon-absent spawn path is attempted exactly once then errors
-// content-free. Hermetic: tmp fixture socket speaking the spike's JSONL
-// framing only, no real gamepadd socket, no real user environment.
+// Purpose: unit tests for gamepad-list adapter: fixture device list, connect-timeout, single-attempt spawn failure.
+// Data & Logic Flow: startFixtureSocket serves tmp JSONL socket; socketPath overridden; spawn mocked for single-attempt discovery.
+// Key Components: createGamepadListAdapter, CapabilityError, startFixtureSocket
+//
+// Full detail: unit tests for the gamepad-list capability adapter: a fixture
+// JSONL Unix socket returns the device list, connect timeout throws
+// CapabilityError, and the daemon-absent spawn path is attempted exactly once
+// then errors content-free. Hermetic: tmp fixture socket speaking the spike's
+// JSONL framing only, no real gamepadd socket, no real user environment.
 // Data & Logic Flow: startFixtureSocket serves a tmp Unix socket that answers
 // one JSONL request per connection ({v, id, method, params} in, {id, ok,
 // result|error} out); createGamepadListAdapter is given an overridden
 // socketPath; spawn from node:child_process is mocked to assert single-attempt
 // discovery and fast failure without spawning real processes.
-// Key Components: createGamepadListAdapter, CapabilityError, startFixtureSocket
 
 import { describe, expect, it, vi, beforeEach, afterEach } from "vitest"
 import { EventEmitter } from "node:events"

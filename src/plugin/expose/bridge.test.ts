@@ -1,4 +1,8 @@
-// Purpose: Unit tests for the bridge entry builder: empty allowlist yields
+// Purpose: unit tests for bridge builder: null on empty, stdio descriptor with baked env, unknown-id filtering.
+// Data & Logic Flow: buildBridgeEntry filters the allowlist; null when empty, else opencode-tools descriptor with env.
+// Key Components: buildBridgeEntry, resolveAggregatorEntryPath
+//
+// Full detail: unit tests for the bridge entry builder: empty allowlist yields
 // null, non-empty yields the opencode-tools stdio descriptor with the
 // allowlist baked into env, and unknown-id filtering matches the aggregator's.
 // Hermetic: no dist artifact required, no real gamepadd socket.
@@ -7,7 +11,6 @@
 // otherwise returns { name: "opencode-tools", command: "node",
 // args: [<resolved aggregator.js>], env: [{ name: "ACP_TOOL_EXPOSE_ALLOWLIST",
 // value: <joined ids> }] }.
-// Key Components: buildBridgeEntry, resolveAggregatorEntryPath
 
 import { describe, expect, it } from "vitest"
 

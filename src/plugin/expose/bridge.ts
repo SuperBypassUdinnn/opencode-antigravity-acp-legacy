@@ -1,15 +1,17 @@
-// Purpose: bridge entry builder: converts an allowlist into the AcpMcpServer
-// stdio descriptor that launches the aggregator with
-// ACP_TOOL_EXPOSE_ALLOWLIST baked into the server environment; null when the
-// allowlist is empty.
-// Data & Logic Flow: buildBridgeEntry filters the allowlist through the same
-// normalizeAllowlist as the aggregator (unknown ids dropped, duplicates
-// removed), returns null when nothing remains, otherwise returns
-// { name: "opencode-tools", command: "node", args: [<resolved aggregator.js>],
-// env: [{ name: "ACP_TOOL_EXPOSE_ALLOWLIST", value: <joined ids>} ]} where the
-// aggregator path is resolved like the deid shim: walking import.meta.url
-// ancestors to the nearest package.json and joining dist/src/plugin/expose/aggregator.js.
+// Purpose: bridge entry builder: allowlist -> aggregator stdio descriptor; null when empty.
+// Data & Logic Flow: buildBridgeEntry filters the allowlist; null when empty, else {name, command, args, env}.
 // Key Components: buildBridgeEntry, resolveAggregatorEntryPath
+//
+// Full detail: converts an allowlist into the AcpMcpServer stdio descriptor that
+// launches the aggregator with ACP_TOOL_EXPOSE_ALLOWLIST baked into the server
+// environment; null when the allowlist is empty. buildBridgeEntry filters the
+// allowlist through the same normalizeAllowlist as the aggregator (unknown ids
+// dropped, duplicates removed), returns null when nothing remains, otherwise
+// returns { name: "opencode-tools", command: "node", args: [<resolved
+// aggregator.js>], env: [{ name: "ACP_TOOL_EXPOSE_ALLOWLIST", value:
+// <joined ids>} ]} where the aggregator path is resolved like the deid shim:
+// walking import.meta.url ancestors to the nearest package.json and joining
+// dist/src/plugin/expose/aggregator.js.
 
 import { existsSync } from "node:fs"
 import { fileURLToPath } from "node:url"

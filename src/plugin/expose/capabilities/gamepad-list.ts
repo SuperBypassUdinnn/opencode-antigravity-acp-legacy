@@ -1,16 +1,17 @@
-// Purpose: gamepad-list capability adapter: a JSONL client over the gamepadd
+// Purpose: gamepad-list adapter: JSONL socket client; spawns daemon when missing; bounded timeouts.
+// Data & Logic Flow: execute ensures the socket, sends one JSONL request, returns device text; failures throw content-free CapabilityError.
+// Key Components: createGamepadListAdapter, defaultSocketPath, ensureSocket, callJsonl, CAPABILITIES
+//
+// Full detail: gamepad-list capability adapter: a JSONL client over the gamepadd
 // Unix socket that enumerates physical input devices (gamepad.list), spawning
 // the daemon when the socket is missing, with bounded connect/call timeouts
-// and a typed, payload-free error surface.
-// Data & Logic Flow: createGamepadListAdapter builds the CapabilityAdapter;
-// execute ensures the socket exists (spawning `python3 -m daemon.gamepadd`
-// from the gamepad plugin dir when missing, bounded by the connect timeout),
-// then sends one JSONL request per connection ({v, id, method, params}),
-// validates the response id, and returns the device list as text; any
-// socket/spawn/call failure throws CapabilityError(operation, phase) with a
-// content-free message.
-// Key Components: createGamepadListAdapter, defaultSocketPath, ensureSocket,
-// callJsonl, CAPABILITIES
+// and a typed, payload-free error surface. createGamepadListAdapter builds the
+// CapabilityAdapter; execute ensures the socket exists (spawning
+// `python3 -m daemon.gamepadd` from the gamepad plugin dir when missing,
+// bounded by the connect timeout), then sends one JSONL request per connection
+// ({v, id, method, params}), validates the response id, and returns the device
+// list as text; any socket/spawn/call failure throws CapabilityError(operation,
+// phase) with a content-free message.
 
 // SPIKE PROTOCOL REFERENCE (binding): script/spike-tool-exposure-canary.mjs on
 // branch spike/tool-exposure-canary (5573b37): JSONL-over-Unix-socket, one
@@ -58,7 +59,12 @@ function parseSpawnCommand(command: string): [string, string[]] {
 async function ensureSocket(socketPath: string, spawnCommand: string | undefined): Promise<void> {
   if (existsSync(socketPath)) return
   const [binary, args] = parseSpawnCommand(spawnCommand ?? defaultSpawnCommand())
-  const proc = spawn(binary, args, { cwd: defaultGamepadDir(), stdio: "ignore" })
+  let proc: ReturnType<typeof spawn>
+  try {
+    proc = spawn(binary, args, { cwd: defaultGamepadDir(), stdio: "ignore" })
+  } catch {
+    throw new CapabilityError(METHOD, "connect")
+  }
   proc.unref()
   let spawnFailed = false
   const onSpawnError = () => {
@@ -86,7 +92,9 @@ function callJsonl(socketPath: string, method: string, params: unknown, callTime
       reject(new CapabilityError(method, "call"))
     }, callTimeoutMs)
     const sock = createConnection(socketPath)
+    let connected = false
     sock.on("connect", () => {
+      connected = true
       sock.write(JSON.stringify({ v: 1, id, method, params }) + "\n")
     })
     let buf = ""
@@ -114,7 +122,7 @@ function callJsonl(socketPath: string, method: string, params: unknown, callTime
       if (settled) return
       settled = true
       clearTimeout(timer)
-      reject(new CapabilityError(method, "connect"))
+      reject(new CapabilityError(method, connected ? "call" : "connect"))
     })
   })
 }

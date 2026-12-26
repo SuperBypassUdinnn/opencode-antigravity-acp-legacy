@@ -112,7 +112,7 @@ src/
     │   ├── shim-core.ts       # Pure PreToolUse/PostToolUse decisions plus heartbeat records
     │   └── shim.ts            # Executable shim entry: stdin JSON in, decision JSON out
     ├── expose/                    # tool-exposure phase A: capability adapters, stdio MCP aggregator (entry-guarded, allowlist from env), bridge entry builder
-    │   ├── capabilities/          # CapabilityAdapter contract + gamepad-list JSONL client over the gamepadd socket
+    │   ├── capabilities/          # CapabilityAdapter contract + gamepad-list JSONL client over the gamepadd socket; socket errors report "connect" pre-connect and "call" once connected
     │   ├── aggregator.ts          # runAggregator: expose allowlisted capabilities as MCP tools over stdio
     │   └── bridge.ts              # buildBridgeEntry: opencode-tools stdio descriptor with the allowlist baked into env
     ├── settings-service.ts          # SettingsService (list/save/migrate)

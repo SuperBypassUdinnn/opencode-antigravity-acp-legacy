@@ -1,14 +1,17 @@
-// Purpose: Unit tests for the stdio MCP aggregator: registers only allowlisted
-// capabilities, ignores unknown allowlist ids, returns adapter text on
-// tools/call, converts adapter failures into MCP protocol error results,
-// rejects unknown tool names, and exits 0 on stdin end. Hermetic: the pure
-// router is driven directly (no stdio, no dist, no real gamepadd socket).
-// Data & Logic Flow: createAggregator builds an adapter map from the filtered
-// allowlist; handle parses one JSON-RPC line and returns a response string or
-// null; runAggregator wires stdin/stdout/stderr to the router and calls
+// Purpose: unit tests for stdio aggregator: allowlist filtering, unknown ids, adapter failure, unknown tool, stdin end exit 0.
+// Data & Logic Flow: createAggregator builds adapters; handle parses JSON-RPC lines; runAggregator exits 0 on stdin end.
+// Key Components: createAggregator, runAggregator, normalizeAllowlist, stubCapabilityAdapter
+//
+// Full detail: unit tests for the stdio MCP aggregator: registers only
+// allowlisted capabilities, ignores unknown allowlist ids, returns adapter
+// text on tools/call, converts adapter failures into MCP protocol error
+// results, rejects unknown tool names, and exits 0 on stdin end. Hermetic: the
+// pure router is driven directly (no stdio, no dist, no real gamepadd
+// socket). createAggregator builds an adapter map from the filtered allowlist;
+// handle parses one JSON-RPC line and returns a response string or null;
+// runAggregator wires stdin/stdout/stderr to the router and calls
 // process.exit(0) on stdin end. CAPABILITIES is stubbed per test so the real
 // gamepadd-backed adapter is never invoked here.
-// Key Components: createAggregator, runAggregator, normalizeAllowlist, stubCapabilityAdapter
 
 import { describe, expect, it, vi, beforeEach, afterEach } from "vitest"
 
