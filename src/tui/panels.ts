@@ -1,6 +1,6 @@
 // Purpose: Dashboard panel helpers and action flows for the /antigravity TUI that run pure logic over an injected context and call dashboard RPC methods only.
 // Data & Logic Flow: each panel action (status, profiles, quota, settings, doctor, migrate, login) reads rpc/ui/location from the context, invokes AntigravityDashboardRpc methods, and renders results through host dialogs and toasts.
-// Key Components: DashboardContext, DashboardArea, DASHBOARD_AREAS, showDashboard, showStatus, showProfiles, showLogin, showQuota, showSettings, showDoctor, showMigrate, quotaRows, formatSettingProvenance
+// Key Components: DashboardContext, DashboardArea, DASHBOARD_AREAS, showDashboard, showStatus, showProfiles, showLogin, showQuota, showSettings, showDoctor, showMigrate, quotaRows, formatSettingProvenance, paginateDoctorReport
 
 /**
  * Dashboard panel helpers and action flows for the `/antigravity` TUI.
@@ -837,53 +837,167 @@ export function formatDoctorReport(report: DoctorReport, collectedAt?: number): 
   return lines.join("\n")
 }
 
-/** Doctor: diagnostics shown through a custom `dialog.show` surface with a
- * snapshot/staleness line, followed by a direct follow-up select offering
- * Open Settings, Open Migrate, Close, and a footer Refresh action that loops
- * to re-collect diagnostics. */
-export async function showDoctor(ctx: DashboardContext): Promise<void> {
-  const { rpc, ui, now } = ctx
-  while (true) {
-    await ui.toast.show({
-      title: "Doctor",
-      message: "Collecting diagnostics...",
-      variant: "info",
-    })
-    let report: DoctorReport
-    try {
-      report = (await rpc.doctor({})) as DoctorReport
-    } catch (error) {
-      await alertFailure(ui, "Doctor failed", error)
-      return
+const DEFAULT_DOCTOR_PAGE_SIZE = 10
+
+export interface PaginatedDoctorReport {
+  readonly text: string
+  readonly page: number
+  readonly pageCount: number
+  readonly startLine: number
+  readonly endLine: number
+  readonly totalLines: number
+  readonly indicator?: string
+}
+
+/** Repository-local equivalent of the shared `paginateContent` helper
+ * (`~/.config/opencode/plugins/lib/tui-dashboard.ts` is outside this package
+ * and cannot be imported portably). Splits doctor report text into fixed-size
+ * pages while keeping the title and staleness header visible on every page.
+ * Single-page reports are returned unchanged without a page indicator. */
+export function paginateDoctorReport(
+  content: string,
+  page: number,
+  pageSize = DEFAULT_DOCTOR_PAGE_SIZE,
+): PaginatedDoctorReport {
+  const safePageSize = Math.max(1, Math.floor(pageSize))
+  const allLines = content.split("\n")
+  // formatDoctorReport always emits [title, staleness, "", ...body].
+  const hasHeader = allLines.length >= 3 && allLines[2] === ""
+  const header = hasHeader ? allLines.slice(0, 2) : []
+  const bodyLines = hasHeader ? allLines.slice(3) : allLines
+  const totalLines = bodyLines.length
+  const pageCount = Math.max(1, Math.ceil(totalLines / safePageSize))
+  const clampedPage = Math.max(0, Math.min(page, pageCount - 1))
+  if (pageCount === 1) {
+    return {
+      text: content,
+      page: 0,
+      pageCount: 1,
+      startLine: 1,
+      endLine: totalLines,
+      totalLines,
     }
-    const content = formatDoctorReport(report, now ? now() : Date.now())
+  }
+  const startIndex = clampedPage * safePageSize
+  const endIndex = Math.min(startIndex + safePageSize, totalLines)
+  const indicator = `Page ${clampedPage + 1} of ${pageCount} (lines ${startIndex + 1}-${endIndex} of ${totalLines})`
+  const slice = bodyLines.slice(startIndex, endIndex)
+  const sections = hasHeader
+    ? [...header, "", ...slice, "", indicator]
+    : [...slice, "", indicator]
+  return {
+    text: sections.join("\n"),
+    page: clampedPage,
+    pageCount,
+    startLine: startIndex + 1,
+    endLine: endIndex,
+    totalLines,
+    indicator,
+  }
+}
+
+/** Doctor: diagnostics shown through a custom `dialog.show` surface with a
+ * snapshot/staleness line, paginated into bounded pages so long reports stay
+ * above the terminal fold. Followed by a direct follow-up select offering
+ * Open Settings, Open Migrate, Close, a footer Refresh action (`ctrl+r`) that
+ * re-collects diagnostics, and non-letter Previous/Next actions (`ctrl+up`/
+ * `ctrl+down`) when the report spans multiple pages. Plain `pageup`/`pagedown`
+ * are swallowed by opencode v2.6.7's `dialog.select` before footer actions run. */
+export async function showDoctor(ctx: DashboardContext, options: { pageSize?: number } = {}): Promise<void> {
+  const { rpc, ui, now } = ctx
+  const pageSize = options.pageSize ?? DEFAULT_DOCTOR_PAGE_SIZE
+  let content = ""
+  let page = 0
+  let needsLoad = true
+
+  while (true) {
+    if (needsLoad) {
+      await ui.toast.show({
+        title: "Doctor",
+        message: "Collecting diagnostics...",
+        variant: "info",
+      })
+      let report: DoctorReport
+      try {
+        report = (await rpc.doctor({})) as DoctorReport
+      } catch (error) {
+        await alertFailure(ui, "Doctor failed", error)
+        return
+      }
+      content = formatDoctorReport(report, now ? now() : Date.now())
+      page = 0
+      needsLoad = false
+    }
+
+    const slice = paginateDoctorReport(content, page, pageSize)
+    page = slice.page
     // Load the OpenTUI JSX adapter only when the dialog opens; the host
     // runtime supplies @opentui/solid as an optional peer, so keeping this
     // dynamic leaves runtime consumers that never open the doctor free of it.
     const { renderWideContent } = await import("./view")
-    await showWideContent(ui.dialog, { render: () => renderWideContent(content) })
+    await showWideContent(ui.dialog, { render: () => renderWideContent(slice.text) })
 
     let refreshRequested = false
+    let nextPage: number | undefined
+    const actions: Array<{
+      bind: string
+      title: string
+      selection: "none"
+      onTrigger: () => void
+    }> = [
+      {
+        bind: "ctrl+r",
+        title: "Refresh",
+        selection: "none",
+        onTrigger: () => {
+          refreshRequested = true
+          ui.dialog.clear()
+        },
+      },
+    ]
+    if (slice.pageCount > 1) {
+      if (slice.page > 0) {
+        actions.push({
+          bind: "ctrl+up",
+          title: "Previous",
+          selection: "none",
+          onTrigger: () => {
+            nextPage = slice.page - 1
+            ui.dialog.clear()
+          },
+        })
+      }
+      if (slice.page < slice.pageCount - 1) {
+        actions.push({
+          bind: "ctrl+down",
+          title: "Next",
+          selection: "none",
+          onTrigger: () => {
+            nextPage = slice.page + 1
+            ui.dialog.clear()
+          },
+        })
+      }
+    }
+
+    const selectTitle = slice.pageCount > 1 ? `Doctor (${slice.page + 1}/${slice.pageCount})` : "Doctor"
     const choice = await ui.dialog.select({
-      title: "Doctor",
+      title: selectTitle,
       options: [
         { title: "Open Settings", value: "settings" },
         { title: "Open Migrate", value: "migrate" },
         { title: "Close", value: "close" },
       ],
-      actions: [
-        {
-          bind: "ctrl+r",
-          title: "Refresh",
-          selection: "none",
-          onTrigger: () => {
-            refreshRequested = true
-            ui.dialog.clear()
-          },
-        },
-      ],
+      actions,
     })
-    if (refreshRequested) continue
+    if (refreshRequested) {
+      needsLoad = true
+      continue
+    }
+    if (nextPage !== undefined) {
+      page = nextPage
+      continue
+    }
     if (choice === "settings") {
       await showSettings(ctx)
       return

@@ -28,6 +28,7 @@ import {
   formatQuotaCacheState,
   formatResetStamp,
   formatSettingProvenance,
+  paginateDoctorReport,
   quotaRows,
   statusDescription,
 } from "./panels"
@@ -455,5 +456,53 @@ describe("formatDoctorReport", () => {
     expect(output).toContain("Tool exposure: enabled (bridge injected)")
     expect(output).toContain("capabilities: gamepad-list")
     expect(output).toContain("Allowlist: gamepad-list")
+  })
+})
+
+describe("paginateDoctorReport", () => {
+  it("returns single-page reports unchanged with no page indicator", () => {
+    const content = [
+      "Antigravity doctor",
+      "Snapshot is static until refreshed.",
+      "",
+      "agy: agy — reachable",
+      "ACP: available",
+    ].join("\n")
+    const slice = paginateDoctorReport(content, 0, 14)
+    expect(slice.text).toBe(content)
+    expect(slice.page).toBe(0)
+    expect(slice.pageCount).toBe(1)
+    expect(slice.indicator).toBeUndefined()
+  })
+
+  it("splits long reports into pages while preserving title and staleness header on every page", () => {
+    const content = [
+      "Antigravity doctor",
+      `Snapshot collected at ${new Date(now).toISOString()}; static until refreshed.`,
+      "",
+      "line 1",
+      "line 2",
+      "line 3",
+      "line 4",
+      "line 5",
+    ].join("\n")
+
+    const page1 = paginateDoctorReport(content, 0, 2)
+    expect(page1.page).toBe(0)
+    expect(page1.pageCount).toBe(3)
+    expect(page1.indicator).toBe("Page 1 of 3 (lines 1-2 of 5)")
+    expect(page1.text).toContain("Antigravity doctor")
+    expect(page1.text).toContain("static until refreshed.")
+    expect(page1.text).toContain("line 1\nline 2")
+    expect(page1.text).not.toContain("line 5")
+    expect(page1.text).toContain("Page 1 of 3 (lines 1-2 of 5)")
+
+    const page3 = paginateDoctorReport(content, 99, 2)
+    expect(page3.page).toBe(2)
+    expect(page3.indicator).toBe("Page 3 of 3 (lines 5-5 of 5)")
+    expect(page3.text).toContain("Antigravity doctor")
+    expect(page3.text).toContain("static until refreshed.")
+    expect(page3.text).toContain("line 5")
+    expect(page3.text).not.toContain("line 1")
   })
 })
