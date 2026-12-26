@@ -111,7 +111,7 @@ src/
     │   ├── inbound.ts         # Inbound transform: display-side restore of masked session updates plus the cross-chunk placeholder restorer
     │   ├── shim-core.ts       # Pure PreToolUse/PostToolUse decisions plus heartbeat records
     │   └── shim.ts            # Executable shim entry: stdin JSON in, decision JSON out
-    ├── expose/                    # tool-exposure phase A: capability adapters, stdio MCP aggregator, bridge entry builder
+    ├── expose/                    # tool-exposure phase A: capability adapters, stdio MCP aggregator (entry-guarded, allowlist from env), bridge entry builder
     │   ├── capabilities/          # CapabilityAdapter contract + gamepad-list JSONL client over the gamepadd socket
     │   ├── aggregator.ts          # runAggregator: expose allowlisted capabilities as MCP tools over stdio
     │   └── bridge.ts              # buildBridgeEntry: opencode-tools stdio descriptor with the allowlist baked into env

@@ -1,14 +1,16 @@
-// Purpose: stdio MCP server exposing allowlisted capability adapters as MCP
-// tools; reads ACP_TOOL_EXPOSE_ALLOWLIST from env, answers
+// Purpose: stdio MCP server exposing allowlisted capability adapters as MCP tools.
+// Data & Logic Flow: allowlist env -> one tool per capability; JSON-RPC loop; errors become -32603 results.
+// Key Components: runAggregator, createAggregator, normalizeAllowlist, handle
+//
+// Full detail: reads ACP_TOOL_EXPOSE_ALLOWLIST from env, answers
 // initialize/tools/list/tools/call over newline-delimited JSON-RPC, converts
 // adapter failures into MCP protocol error results, and exits 0 on stdin end
-// so the process never hangs.
-// Data & Logic Flow: runAggregator parses the allowlist, builds one tool per
-// known capability via createAggregator, wires stdin/stdout/stderr to a JSON-
-// RPC line loop, and calls process.exit(0) when stdin closes; createAggregator
-// is the pure, directly testable router; adapter errors surface as -32603
-// results carrying only the capability id, tool name, and phase.
-// Key Components: runAggregator, createAggregator, normalizeAllowlist, handle
+// so the process never hangs. runAggregator parses the allowlist, builds one
+// tool per known capability via createAggregator, wires stdin/stdout/stderr to
+// a JSON-RPC line loop, and calls process.exit(0) when stdin closes;
+// createAggregator is the pure, directly testable router; adapter errors
+// surface as -32603 results carrying only the capability id, tool name, and
+// phase.
 
 import { pathToFileURL } from "node:url"
 
