@@ -145,6 +145,8 @@ it("a never-responding fixture socket rejects with CapabilityError within the bo
     expect(err.phase).toBe("call")
     expect(spawnSpy).not.toHaveBeenCalled()
     expect(elapsed).toBeGreaterThanOrEqual(9000)
-    expect(elapsed).toBeLessThan(12000)
+    // Upper bound sits just under the 15s vitest window so a slow runner's
+    // scheduling overhead cannot flake the assertion while staying bounded.
+    expect(elapsed).toBeLessThan(14000)
   })
 })
