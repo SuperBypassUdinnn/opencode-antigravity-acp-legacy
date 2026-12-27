@@ -6,7 +6,9 @@
  * upstream-style build, selected via OPENCODE_BIN) with the built antigravity
  * plugin installed through a loader package, against the real `agy` binary.
  * Each scenario runs a turn whose prompt makes agy execute one shell command,
- * then inspects the session transcript over the server API.
+ * then inspects the session transcript over the server API. The edit
+ * attribution scenario additionally proves the P-20261227-01 bridge records a
+ * path-only, per-session observation journal for agy write tool calls.
  *
  * Usage:
  *   node script/test-acp-tool-parts.mjs
@@ -441,6 +443,90 @@ async function scenarioWriteToolPartDisplayed() {
   })
 }
 
+function pluginStateDir() {
+  // The server runs with an isolated XDG_STATE_HOME under the run temp root,
+  // so the plugin's state dir (and the attribution journals) live there.
+  if (temporary) return join(temporary, "state", "opencode-antigravity-acp")
+  const home = process.env.ACP_INTEGRATION_PROFILE_HOME ?? process.env.HOME
+  if (!home) return null
+  const xdgState = process.env.XDG_STATE_HOME ?? join(home, ".local", "state")
+  return join(xdgState, "opencode-antigravity-acp")
+}
+
+function editAttributionJournal(sessionID) {
+  const dir = pluginStateDir()
+  return dir ? join(dir, "edit-attribution", `${sessionID}.jsonl`) : null
+}
+
+/** Polls the JSONL journal until a line satisfies the predicate; null on timeout. */
+async function untilJournalLine(file, predicate, timeoutMs) {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    if (existsSync(file)) {
+      const content = readFileSync(file, "utf8")
+      for (const line of content.trimEnd().split("\n")) {
+        if (line.length === 0) continue
+        try {
+          if (predicate(line)) return line
+        } catch {
+          // Partial line: keep polling.
+        }
+      }
+    }
+    await new Promise((accept) => setTimeout(accept, 250))
+  }
+  return null
+}
+
+async function scenarioEditAttributionRecorded() {
+  const name = "edit attribution: an agy write tool_call produces a path-only attribution record"
+  const sessionID = "ses_acp_tool_parts_attr"
+  const fileName = "scratch-attr.txt"
+  await withServer(undefined, async () => {
+    try {
+      const filePath = join(workspaceDir ?? "", fileName)
+      // The journal lives under the server's isolated state root, which only
+      // exists once the server is up.
+      const journal = editAttributionJournal(sessionID)
+      if (!journal) {
+        return recordFinding(name, "NOT PERFORMED", "plugin state dir could not be resolved (set HOME)")
+      }
+      rmSync(journal, { force: true })
+      await api("POST", "/api/session", { id: sessionID, location: { directory: workspaceDir } })
+      const turn = await runTurn(
+        sessionID,
+        `Use the write_file tool to create ${fileName} with the exact single line acp-attr-ok. Then reply with exactly: attr-ok.`,
+      )
+      if (turn.code !== 0) {
+        throw new Error(`turn exited ${turn.code}: ${(turn.errors + turn.output).slice(-500)}`)
+      }
+      const line = await untilJournalLine(
+        journal,
+        (candidate) => {
+          const parsed = JSON.parse(candidate)
+          return (
+            parsed.sessionID === sessionID &&
+            parsed.tool === "write" &&
+            Array.isArray(parsed.paths) &&
+            parsed.paths.some((path) => String(path).endsWith(fileName))
+          )
+        },
+        20_000,
+      )
+      if (!line) {
+        return recordFinding(name, "FAIL", `no attribution record appeared for ${sessionID} naming ${fileName}`, journal)
+      }
+      // Content-free: the written payload text never lands in the journal.
+      if (line.includes("acp-attr-ok")) {
+        return recordFinding(name, "FAIL", "attribution journal leaked file content", line.slice(-300))
+      }
+      return recordFinding(name, "PASS", "agy write tool_call produced a path-only attribution record bound to the OpenCode session")
+    } catch (error) {
+      return recordFinding(name, "NOT PERFORMED", `scenario aborted: ${String(error)}`)
+    }
+  })
+}
+
 async function main() {
   if (!existsSync(distEntry)) {
     recordFinding("@setup", "NOT PERFORMED", `plugin build missing: ${distEntry} (run npm run build first)`)
@@ -450,6 +536,7 @@ async function main() {
   await scenarioToolPartIndependentOfNarrationMode()
   await scenarioEditToolPartDisplayed()
   await scenarioWriteToolPartDisplayed()
+  await scenarioEditAttributionRecorded()
   return finish()
 }
 

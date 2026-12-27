@@ -10,7 +10,7 @@ import { AcpConnection } from "./connection"
 import type { AcpProcess } from "./connection"
 import { createFakeAgy } from "./testing/fake-agy"
 import type { AcpPermissionOption } from "./types"
-import type { PermissionGateway, ToolPartGateway } from "./ports"
+import type { AcpToolCallObservation, EditAttributionBridge, PermissionGateway, ToolPartGateway } from "./ports"
 import type { SpawnAcpProcess } from "./connection"
 import { AcpTransport, type AcpTransportConfig, composeAcpModelId, resolveAcpMode, resolveAcpThinkingTier, resolveAcpThoughtLevel, synthesizerDisplayMode, validateSystemPromptAppend } from "./transport"
 import type { AcpSessionInfo } from "./types"
@@ -624,6 +624,92 @@ describe("AcpTransport", () => {
     const toolLines = text.split("\n").filter((line) => line.includes("[tool]"))
     expect(toolLines).toHaveLength(1)
     await transport.dispose()
+  })
+
+  describe("edit attribution bridge (P-20261227-01)", () => {
+    function recordingBridge(): EditAttributionBridge & {
+      records: Array<{ observation: AcpToolCallObservation; openCodeSessionID: string }>
+    } {
+      const records: Array<{ observation: AcpToolCallObservation; openCodeSessionID: string }> = []
+      return {
+        records,
+        record(observation, meta) {
+          records.push({ observation, openCodeSessionID: meta.openCodeSessionID })
+        },
+      }
+    }
+
+    it("records tool observations under the turn's session while reflection still runs", async () => {
+      const bridge = recordingBridge()
+      const reflected: string[] = []
+      const toolParts: ToolPartGateway = {
+        reflect: async (observation) => {
+          reflected.push(observation.toolCallId)
+          return true
+        },
+      }
+      const transport = new AcpTransport({
+        config: { ...spawnOpts(), idleMs: 5000, permissionFallback: "deny", toolParts, editAttribution: bridge },
+        cwd: "/tmp/agy-acp-transport-test",
+        spawnProcess: () => createFakeAgy("tool-allow"),
+        permission: { request: vi.fn().mockResolvedValue("allow" as const) } as unknown as PermissionGateway,
+      })
+      const res = await post(
+        transport,
+        "gemini-4-neon-high",
+        { contents: contents("run echo") },
+        true,
+        { "x-opencode-session-id": "ses_parent" },
+      )
+      expect(res.status).toBe(200)
+      await res.text()
+      expect(bridge.records.length).toBeGreaterThan(0)
+      for (const entry of bridge.records) {
+        expect(entry.openCodeSessionID).toBe("ses_parent")
+      }
+      // Reflection still ran for the same observations.
+      expect(reflected.length).toBeGreaterThan(0)
+      expect(reflected).toEqual(bridge.records.map((entry) => entry.observation.toolCallId))
+      await transport.dispose()
+    })
+
+    it("records observations in narration mode when no tool-part gateway exists", async () => {
+      const bridge = recordingBridge()
+      const transport = new AcpTransport({
+        config: { ...spawnOpts(), idleMs: 5000, permissionFallback: "deny", editAttribution: bridge },
+        cwd: "/tmp/agy-acp-transport-test",
+        spawnProcess: () => createFakeAgy("tool-allow"),
+        permission: { request: vi.fn().mockResolvedValue("allow" as const) } as unknown as PermissionGateway,
+      })
+      const res = await post(
+        transport,
+        "gemini-4-neon-high",
+        { contents: contents("run echo") },
+        true,
+        { "x-opencode-session-id": "ses_parent" },
+      )
+      expect(res.status).toBe(200)
+      const text = await res.text()
+      // Narration fallback is intact: the tool line is still emitted.
+      expect(text.split("\n").some((line) => line.includes("[tool]"))).toBe(true)
+      expect(bridge.records.length).toBeGreaterThan(0)
+      await transport.dispose()
+    })
+
+    it("stays silent for turns without a session header", async () => {
+      const bridge = recordingBridge()
+      const transport = new AcpTransport({
+        config: { ...spawnOpts(), idleMs: 5000, permissionFallback: "deny", editAttribution: bridge },
+        cwd: "/tmp/agy-acp-transport-test",
+        spawnProcess: () => createFakeAgy("tool-allow"),
+        permission: { request: vi.fn().mockResolvedValue("allow" as const) } as unknown as PermissionGateway,
+      })
+      const res = await post(transport, "gemini-4-neon-high", { contents: contents("run echo") })
+      expect(res.status).toBe(200)
+      await res.text()
+      expect(bridge.records).toHaveLength(0)
+      await transport.dispose()
+    })
   })
 
   it("fork scenario: diverged history triggers forkSession and turn succeeds on new session id", async () => {

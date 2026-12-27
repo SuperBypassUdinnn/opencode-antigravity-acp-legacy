@@ -49,6 +49,8 @@ import { createOpencodeSessionIdentity, requestKindFromHeader } from "./host/ope
 import type {
   AcpRequestKind,
   AcpSessionRecord,
+  AcpToolCallObservation,
+  EditAttributionBridge,
   FormGateway,
   McpCatalog,
   PermissionGateway,
@@ -259,6 +261,11 @@ export interface AcpTransportConfig {
   // transcript as native tool parts on cores that expose ctx.session.toolPart.
   // Undefined on older cores; the synthesizer then narrates tool calls as text.
   toolParts?: ToolPartGateway
+  // Content-free edit attribution sink (P-20261227-01): records which OpenCode
+  // session's agy tool calls touched which paths. Observations are recorded
+  // even when tool parts are unavailable; turns without a session header are
+  // never recorded. Recording never affects display or narration.
+  editAttribution?: EditAttributionBridge
   // The `thought_level` applied when a turn carries no variant thinking tier;
   // unset leaves agy's own default in place and never sends `session/set_config_option`.
   acp_thought_level?: string
@@ -426,6 +433,7 @@ export class AcpTransport {
     const headless = headers.get("x-opencode-client") === null || this.config.formsAvailable === false
 
     const toolParts = this.config.toolParts
+    const editAttribution = this.config.editAttribution
     const promptEstimateTokens = estimatePromptTokens(systemPrompt, contents)
     const synthesizer = new SseSynthesizer({
       modelId,
@@ -433,11 +441,17 @@ export class AcpTransport {
       displayMode: synthesizerDisplayMode(toolParts),
       toolNarration: this.config.toolNarration ?? "summary",
       // Tool parts need the OpenCode session the turn belongs to; without the
-      // header (callers outside OpenCode) there is nothing to publish onto.
-      ...(toolParts && sessionID
+      // header (callers outside OpenCode) there is nothing to publish onto and
+      // nothing to attribute either, so the bridge stays silent (P-20261227-01
+      // scoping). With a session, the bridge records path-only observations
+      // alongside the reflection and never influences its narration result.
+      ...(sessionID && (toolParts || editAttribution)
         ? {
-            onToolObservation: (observation) =>
-              toolParts.reflect(observation, { openCodeSessionID: sessionID }),
+            onToolObservation: async (observation: AcpToolCallObservation) => {
+              if (editAttribution) editAttribution.record(observation, { openCodeSessionID: sessionID })
+              if (!toolParts) return false
+              return toolParts.reflect(observation, { openCodeSessionID: sessionID })
+            },
           }
         : {}),
       // Persist the verified per-model window (usage_update occupancy) under a

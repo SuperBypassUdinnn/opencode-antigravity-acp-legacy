@@ -9,6 +9,7 @@ import { Model, Plugin, Provider } from "@opencode/plugin"
 import { createOpencodeFormGateway } from "./plugin/acp/host/opencode-form-gateway"
 import { activeFetch, clearActiveRouter, DISPOSED_MESSAGE, setActiveRouter } from "./plugin/acp/active-router"
 import { createOpencodeToolPartGateway, detectToolPartAPI } from "./plugin/acp/host/opencode-tool-part-gateway"
+import { createOpencodeEditAttributionWriter } from "./plugin/acp/host/opencode-edit-attribution"
 import { selectToolDisplay } from "./plugin/acp/tool-display"
 import { createOpencodeMcpCatalog } from "./plugin/acp/host/opencode-mcp-catalog"
 import { createOpencodePermissionGateway } from "./plugin/acp/host/opencode-permission-gateway"
@@ -155,6 +156,15 @@ export const AntigravityV2Plugin = Plugin.define({
           workspaceRoot: ctx.location.directory,
         })
       : undefined
+    // Content-free ACP edit attribution (P-20261227-01): agy executes file
+    // tools itself, so those edits never reach OpenCode's tool.execute.before
+    // hooks and the attribution plugins see nothing. The plugin observes the
+    // tool_call notifications instead and records path-only, per-session
+    // observations under the plugin state dir for the attribution layer.
+    const editAttribution = createOpencodeEditAttributionWriter({
+      stateDir: paths.stateDir,
+      onDiagnostic,
+    })
     // Native tool parts are preferred automatically whenever the host
     // exposes the capability; text narration is the fallback. The display
     // mode is pure and never mutates requests or forwards tool definitions.
@@ -280,6 +290,7 @@ export const AntigravityV2Plugin = Plugin.define({
         allowlist: acpConfig.acp_tool_expose_allowlist,
       },
       ...(toolParts ? { toolParts } : {}),
+      editAttribution,
       formsAvailable,
       onDiagnostic,
     }

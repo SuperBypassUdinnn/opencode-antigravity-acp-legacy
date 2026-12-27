@@ -127,6 +127,18 @@ export interface ToolPartGateway {
   reflect(observation: AcpToolCallObservation, meta: { openCodeSessionID: string }): Promise<boolean>
 }
 
+/**
+ * Scoped, content-free attribution sink for tools agy executes itself
+ * (P-20261227-01): records which OpenCode session's tool calls touched which
+ * file paths, so the attribution layer can register claims for ACP-runtime
+ * edits that never pass through the host's tool hooks. Paths only, never file
+ * contents. Implementations must never throw, must stay silent for turns
+ * without a session header, and must not affect display or narration.
+ */
+export interface EditAttributionBridge {
+  record(observation: AcpToolCallObservation, meta: { openCodeSessionID: string }): void
+}
+
 export interface PromptPolicy {
   systemParts(parts: AcpSystemPart[]): AcpSystemPart[]
   filterContents(contents: GeminiContent[]): GeminiContent[]
