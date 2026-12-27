@@ -73,6 +73,7 @@ src/
     │   ├── transport.ts             # AcpTransport: SSE fetch to agy acp
     │   ├── testing/fake-agy.ts      # fake agy for integration tests
     │   │                             # test doubles are typed without loophole casts (no `| any` unions)
+    │   ├── turn-usage.ts            # prompt estimate and occupancy-derived turn usage resolution
     │   ├── types.ts
     │   └── verified-window.ts
     ├── compaction/
