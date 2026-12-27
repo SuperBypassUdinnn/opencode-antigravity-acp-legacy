@@ -17,7 +17,7 @@
 - Cumulative agy turn totals (`inputTokens`/`cachedReadTokens`/`totalTokens` across internal steps) never reach `usageMetadata`. `promptTokenCount` is attributed occupancy or outbound estimate, clamped to the base model window; cache read is scaled proportionally so `0 <= cachedContentTokenCount <= promptTokenCount`; `candidatesTokenCount`/`thoughtsTokenCount` stay turn-result totals; `totalTokenCount = promptTokenCount + candidatesTokenCount + thoughtsTokenCount`.
 - `freshCompaction` applies only when `contents[0]` is a compaction checkpoint (role `user`, first text part after leading whitespace starts with `<conversation-checkpoint>`) and is new or changed relative to the stored mapping. Its prompt sends all post-compaction blocks untrimmed; mapping and persisted record change only after prompt success; any establishment/prompt failure leaves them untouched and the next turn retries. Non-checkpoint `forkAndContinue`, `replayFresh`, and normal `delta` stay unchanged.
 - Strict TS/style: double quotes, no semicolons, 2-space indentation, trailing commas in multiline constructs, extensionless relative imports, `import type` for type-only imports, named exports only, no `as any`/`@ts-ignore`/`@ts-expect-error`; every new file carries the architecture header trio (`Purpose`, `Data & Logic Flow`, `Key Components`) within its first 300 characters.
-- Run vitest with `env -u AGY_CLI_AUTO_COMPACT_OVERRIDE` (the host exports `85%`, which breaks one pre-existing runtime-manager test).
+- Run vitest with `env -u AGY_CLI_AUTO_COMPACT_OVERRIDE` (the host exports `85%`, which breaks one pre-existing runtime-manager test); prefix any command that runs `npm test` (including `scripts/verify_pipeline.py` full mode) the same way.
 - Diagnostics stay content-free: no prompt text, contents, or secret values in logs, errors, or persisted records; only model ids, counts, session keys, and ids.
 - Doc co-evolution: each task that stages `src/**` co-stages its matching `docs/ARCHITECTURE.md` hunks; Task 4 co-stages the `AGENTS.md` check description with `script/test-acp-engine.ts`.
 - Conventional Commits (`<type>(<scope>): <subject>`), plain text, no Markdown. Commit only in this worktree/branch; no push or PR in this plan.
@@ -639,8 +639,8 @@ In the Helper Scripts bullet for `script/test-acp-engine.ts`, replace the `usage
 
 - [ ] **Step 3: Run the full verification pipeline**
 
-Run: `python3 scripts/verify_pipeline.py`
-Expected: PASS (typecheck, knip, doc drift, and `npm test` all pass). If the pre-commit cache is stale, rerun with `--no-cache`.
+Run: `env -u AGY_CLI_AUTO_COMPACT_OVERRIDE python3 scripts/verify_pipeline.py`
+Expected: PASS (typecheck, knip, doc drift, and `npm test` all pass). The `env -u` prefix is required because the pipeline runs `npm test` inheriting the host's `AGY_CLI_AUTO_COMPACT_OVERRIDE=85%`. If the pre-commit cache is stale, rerun with `--no-cache`.
 
 - [ ] **Step 4: Attempt the live `usage-cache` check**
 
