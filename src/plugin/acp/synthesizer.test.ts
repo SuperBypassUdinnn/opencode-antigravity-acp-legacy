@@ -342,6 +342,28 @@ describe("SseSynthesizer", () => {
     reader.releaseLock()
   })
 
+  it("drops updates after the consumer cancels the stream without throwing", async () => {
+    const s = synth()
+    const stream = s.stream()
+    const reader = stream.getReader()
+    s.onUpdate(messageChunk("first"))
+    expect((await reader.read()).done).toBe(false)
+    await reader.cancel()
+    const before = s.chunks().join("")
+    // agy keeps producing updates for a turn the host abandoned; none may
+    // reach the cancelled controller or throw.
+    expect(() => {
+      s.onUpdate(messageChunk("late"))
+      s.onTurnDone(result)
+      s.fail(new Error("late failure"))
+    }).not.toThrow()
+    expect(s.chunks().join("")).toBe(before)
+    // A stream created after cancellation stays closed and flushes nothing.
+    const again = s.stream()
+    const againReader = again.getReader()
+    expect((await againReader.read()).done).toBe(true)
+  })
+
   it("closes the stream with an error frame", async () => {
     const s = synth()
     const stream = s.stream()

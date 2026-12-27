@@ -15,7 +15,9 @@
  *     closes it. `fail(error)` delivers a mid-turn failure inside the stream
  *     as a final text part with finishReason "STOP" plus a warning log,
  *     because the @ai-sdk/google stream parser cannot surface a mid-stream
- *     error envelope.
+ *     error envelope. A consumer-cancelled stream detaches its controller
+ *     and drops later updates so an abandoned turn cannot enqueue onto a
+ *     closed controller.
  *
  * Data & Logic Flow:
  *     onUpdate() accumulates text/thought/narration/usage and enqueues one
@@ -123,6 +125,10 @@ export class SseSynthesizer {
   // Once true, onTurnDone() and fail() push their final frame and close the
   // stream. Guards against a double close.
   private finished = false
+  // Set when the consumer cancels the stream (host aborted the turn). The
+  // agy turn keeps running, but its updates must not touch the closed
+  // controller or grow the frame buffer.
+  private cancelled = false
   // Invoked in onTurnDone with the verified per-model window when at least one
   // usage_update was attributed to this turn; wired by the transport to the
   // runtime's per-model storage (spec 7.1.1).
@@ -171,6 +177,7 @@ export class SseSynthesizer {
     this.seenCallKeys.clear()
     this.reportedFailureKeys.clear()
     this.finished = false
+    this.cancelled = false
     this.controller = null
     // Turn attribution is per-turn: reset so a usage_update from a previous
     // turn is never attributed to this one.
@@ -185,6 +192,7 @@ export class SseSynthesizer {
   }
 
   onUpdate(u: AcpUpdate): void {
+    if (this.cancelled) return
     const kind = String(u.update["sessionUpdate"] ?? "")
 
     switch (kind) {
@@ -368,7 +376,7 @@ export class SseSynthesizer {
   }
 
   onTurnDone(result: AcpTurnResult): void {
-    if (this.finished) return
+    if (this.finished || this.cancelled) return
     this.finished = true
     // Report the verified per-model window to the runtime's per-model storage
     // when this turn attributed at least one usage_update (spec 7.1.1).
@@ -405,10 +413,12 @@ export class SseSynthesizer {
    * Deliver a mid-turn failure inside the stream and close it. The error is
    * emitted as a final text part with finishReason "STOP" because the
    * @ai-sdk/google stream parser cannot represent a mid-stream error payload.
-   * A warning is logged so the failure is observable outside the stream.
+   * A warning is logged so the failure is observable outside the stream. A
+   * failure arriving after the consumer cancelled the stream is dropped
+   * silently: the abandoned turn's outcome is intentionally not observable.
    */
   fail(error: Error): void {
-    if (this.finished) return
+    if (this.finished || this.cancelled) return
     this.finished = true
     const message = String(error.message ?? error)
     this.enqueue(
@@ -444,6 +454,12 @@ export class SseSynthesizer {
     const self = this
     return new ReadableStream<Uint8Array>({
       start(controller): void {
+        // A stream created after the consumer cancelled the turn stays closed:
+        // no buffered frame may reach a fresh controller for an abandoned turn.
+        if (self.cancelled) {
+          controller.close()
+          return
+        }
         self.controller = controller
         // Frames pushed before the stream was created are buffered; flush
         // them now. Frames pushed afterwards are enqueued directly by
@@ -456,10 +472,15 @@ export class SseSynthesizer {
           controller.close()
         }
       },
+      cancel(): void {
+        self.cancelled = true
+        self.controller = null
+      },
     })
   }
 
   private enqueue(frame: string): void {
+    if (this.cancelled) return
     this.frames.push(frame)
     if (this.controller !== null) {
       this.controller.enqueue(new TextEncoder().encode(frame))

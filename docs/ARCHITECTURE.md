@@ -305,7 +305,10 @@ account cleanup once when usable, non-blocking capability probe).
 
 A model request carries `x-opencode-session-id`. The router binds the session to
 a profile, resolves that profile's stack, and calls `AcpTransport.fetch` which
-POSTs to `agy acp` over SSE. `SseSynthesizer` delivers frames incrementally. The
+POSTs to `agy acp` over SSE. `SseSynthesizer` delivers frames incrementally; when
+the host cancels the stream, the synthesizer detaches its controller and drops
+later agy updates so an abandoned turn cannot enqueue onto a closed controller
+or abort the shared agy stdout message loop. The
 model is applied via `session/set_model` after every establishment: a base
 family id composes with the selected variant tier into agy's tiered wire id
 (`gemini-4-neon` + `high` becomes `gemini-4-neon-high`), falling back to the
