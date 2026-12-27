@@ -17,7 +17,8 @@
  *     session never interleave inside a single agy session.
  *
  * Data & Logic Flow:
- *     startTurn() -> establishAndDispatch() (ensureConnection, planTurn,
+ *     startTurn() -> establishAndDispatch() (ensureConnection, planTurn
+ *     including freshCompaction at leading compaction checkpoints,
  *     establishFreshSession/loadSession/forkSession, setModel,
  *     applyTurnConfig) -> beginActivity() -> conn.prompt()
  *     runs in the background with every update pushed to the sink ->
@@ -31,7 +32,8 @@
  * Key Components:
  *     AcpRuntime class, AcpTurnInput, AcpTurnSink, AcpTurnHandle,
  *     AcpTurnOutcome, sessionQueues (per-session serialisation),
- *     beginActivity()/endActivity() (idle accounting), AcpSessionMap planner.
+ *     beginActivity()/endActivity() (idle accounting), AcpSessionMap planner
+ *     (delta, forkAndContinue, replayFresh, freshCompaction).
  */
 import { mkdirSync, mkdtempSync, rmSync, statSync } from "node:fs"
 import { join } from "node:path"
@@ -911,6 +913,22 @@ export class AcpRuntime {
         // Commit only the delivered prefix (the replayed transcript). The
         // current message is committed in commitTurn once the prompt settles.
         this.sessionMap.commitFresh(key, info.sessionId, info.models.currentModelId, deidTurn.contents.slice(0, -1))
+      } else if (plan.kind === "freshCompaction") {
+        // Compaction checkpoint boundary: open a fresh agy session and send
+        // all post-compaction blocks untrimmed. Deliberately do not commit
+        // before the main prompt settles, so an establishment or prompt
+        // failure leaves the prior mapping untouched for retry.
+        const info = await this.establishFreshSession(
+          conn,
+          this.cwd,
+          deidTurn.systemPrompt,
+          systemPromptSupported,
+          mcpServers,
+        )
+        sessionId = info.sessionId
+        newDeltaModelId = info.models.currentModelId
+        await conn.setModel(sessionId, input.modelId, info.models.availableModels)
+        await this.applyTurnConfig(conn, sessionId, input)
       } else {
         const mapped = this.sessionMap.get(key)
         if (mapped && !wasRespawned) {
@@ -1187,12 +1205,13 @@ export class AcpRuntime {
         this.sessionMap.commitFresh(key, sessionId, newDeltaModelId, contents)
       }
     } else {
-      // Establishment paths (forkAndContinue, replayFresh) and the committed
-      // respawned-load replay committed only the delivered prefix before the
-      // prompt. The full contents are now in the agy session, so commit them
-      // on success. A prompt failure never reaches this branch, so the mapping
-      // is left unchanged or invalidated, never advanced with an undelivered
-      // message.
+      // Establishment paths (forkAndContinue, replayFresh, freshCompaction)
+      // and the committed respawned-load replay commit full contents only on
+      // success (forkAndContinue and freshCompaction commit nothing prior;
+      // replayFresh and respawned-load replay commit only the delivered prefix
+      // before the prompt). A prompt failure never reaches this branch, so the
+      // mapping is left unchanged or invalidated, never advanced with an
+      // undelivered message.
       this.sessionMap.commitFresh(key, sessionId, newDeltaModelId, contents)
     }
 

@@ -66,8 +66,8 @@ src/
     │   ├── permission-map.ts        # permission option selection (single-use only)
     │   ├── ports.ts                 # shared ACP types
     │   ├── prompt-policy.ts         # trims OpenCode-only guidance, appends agy overlay
-    │   ├── runtime.ts               # AcpRuntime: turn loop, session map, serialization queue
-    │   ├── session-map.ts           # AcpSessionMap: prefix-aware commit on success
+    │   ├── runtime.ts               # AcpRuntime: turn loop, session map, fresh compaction reset, serialization queue
+    │   ├── session-map.ts           # AcpSessionMap: checkpoint-aware fresh compaction and prefix-aware commit
     │   ├── synthesizer.ts           # AcpSynthesizer: SSE frames, occupancy-derived usage, tool observations
     │   ├── tool-display.ts          # native tool parts vs text narration mapping
     │   ├── transport.ts             # AcpTransport: SSE fetch to agy acp
@@ -176,6 +176,13 @@ send no `AGY_CLI_AUTO_COMPACT_OVERRIDE` env. `deriveCompactionPlan` guarantees
 respawned load). The current user message is committed only in post-prompt
 bookkeeping on success; any prompt failure leaves the mapping unchanged or
 invalidated, never advanced.
+
+A new or changed OpenCode compaction checkpoint at `contents[0]` produces
+`freshCompaction`: the runtime establishes a fresh agy session, sends the full
+post-compaction contents untrimmed, and commits and persists the new mapping
+only after prompt success. A failed fresh session or prompt leaves the prior
+mapping in place and the next turn retries. Continuation after a committed
+checkpoint is a normal delta, while non-checkpoint divergence still forks.
 
 ### 7. Single-use permission replies
 

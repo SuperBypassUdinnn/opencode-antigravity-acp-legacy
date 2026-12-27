@@ -1,6 +1,6 @@
-// Purpose: Tests AcpSessionMap turn planning plus bounded-handoff helpers: fingerprints, block mapping, the 32,000-byte prefix budget.
-// Data & Logic Flow: planTurn classifies delta, forkAndContinue, or replayFresh via longest-common-prefix; commits advance fingerprints; boundedPrefixBlocks keeps newest blocks within budget without splitting UTF-8 surrogates.
-// Key Components: AcpSessionMap, planTurn, commitFresh, commitDelta, contentFingerprint, geminiPartsToAcpBlocks, boundedPrefixBlocks, utf8TrimToBytes.
+// Purpose: Tests AcpSessionMap turn planning plus bounded-handoff helpers: fingerprints, block mapping, compaction checkpoint detection, the 32,000-byte prefix budget.
+// Data & Logic Flow: planTurn classifies delta, forkAndContinue, replayFresh, or freshCompaction via checkpoint detection and longest-common-prefix; commits advance fingerprints; boundedPrefixBlocks keeps newest blocks within budget without splitting UTF-8 surrogates.
+// Key Components: AcpSessionMap, COMPACTION_CHECKPOINT_TAG, isCompactionCheckpoint, planTurn, commitFresh, commitDelta, contentFingerprint, geminiPartsToAcpBlocks, boundedPrefixBlocks, utf8TrimToBytes.
 
 import { describe, expect, it } from "vitest"
 import {
@@ -9,8 +9,10 @@ import {
   blockBytes,
   BOUNDED_HANDOFF_BUDGET_BYTES,
   CHECKPOINT_CARVE_OUT_CHARS,
+  COMPACTION_CHECKPOINT_TAG,
   contentFingerprint,
   geminiPartsToAcpBlocks,
+  isCompactionCheckpoint,
   type GeminiContent,
   type GeminiPart,
   type TurnPlan,
@@ -128,6 +130,67 @@ describe("AcpSessionMap.planTurn", () => {
     const replay = expectPlanKind(plan, "replayFresh")
     expect(replay.prefixBlocks).toEqual([])
     expect(replay.promptBlocks).toEqual(blocks("u1"))
+  })
+
+  const checkpointText = "<conversation-checkpoint>\n<summary>old</summary>\n</conversation-checkpoint>"
+  const cp: GeminiContent = { role: "user", parts: [text(checkpointText)] }
+
+  it("detects a compaction checkpoint only as a leading user text tag", () => {
+    expect(COMPACTION_CHECKPOINT_TAG).toBe("<conversation-checkpoint>")
+    expect(isCompactionCheckpoint(u("  \n" + checkpointText))).toBe(true)
+    expect(isCompactionCheckpoint({ role: "model", parts: [text(checkpointText)] })).toBe(false)
+    expect(isCompactionCheckpoint(u("hello <conversation-checkpoint>"))).toBe(false)
+  })
+
+  it("new checkpoint on an unmapped session -> freshCompaction with all blocks untrimmed", () => {
+    const map = new AcpSessionMap()
+    const big = u("x".repeat(40_000))
+    const plan = map.planTurn("cp1", [cp, big, a1])
+    const fresh = expectPlanKind(plan, "freshCompaction")
+    expect(fresh.promptBlocks).toEqual([
+      { type: "text", text: checkpointText },
+      { type: "text", text: "x".repeat(40_000) },
+      { type: "text", text: "a1" },
+    ])
+  })
+
+  it("new checkpoint replacing committed history -> freshCompaction", () => {
+    const map = new AcpSessionMap()
+    map.commitFresh("cp2", "agy-old", "gemini-helium-high", [u1, a1])
+    const plan = map.planTurn("cp2", [cp, u2])
+    const fresh = expectPlanKind(plan, "freshCompaction")
+    expect(fresh.promptBlocks).toEqual([
+      { type: "text", text: checkpointText },
+      { type: "text", text: "u2" },
+    ])
+  })
+
+  it("unchanged checkpoint plus appended turn -> delta with only the new tail", () => {
+    const map = new AcpSessionMap()
+    map.commitFresh("cp3", "agy-fresh", "gemini-helium-high", [cp, a1])
+    const plan = map.planTurn("cp3", [cp, a1, u2])
+    const delta = expectPlanKind(plan, "delta")
+    expect(delta.sentCount).toBe(2)
+    expect(delta.promptBlocks).toEqual(blocks("u2"))
+  })
+
+  it("regenerate within post-compaction history -> replayFresh", () => {
+    const map = new AcpSessionMap()
+    map.commitFresh("cp4", "agy-fresh", "gemini-helium-high", [cp, a1])
+    const plan = map.planTurn("cp4", [cp])
+    const replay = expectPlanKind(plan, "replayFresh")
+    expect(replay.prefixBlocks).toEqual([])
+    expect(replay.promptBlocks).toEqual([{ type: "text", text: checkpointText }])
+  })
+
+  it("non-checkpoint divergence still forks and a checkpoint appended later is not a boundary", () => {
+    const map = new AcpSessionMap()
+    map.commitFresh("cp5", "agy-old", "gemini-helium-high", [u1, a1, u2])
+    const fork = expectPlanKind(map.planTurn("cp5", [u1, a1, u2b]), "forkAndContinue")
+    expect(fork.forkFrom).toBe("agy-old")
+    const appended = expectPlanKind(map.planTurn("cp5", [u1, cp]), "forkAndContinue")
+    expect(appended.forkFrom).toBe("agy-old")
+    expect(appended.promptBlocks).toEqual([{ type: "text", text: checkpointText }])
   })
 })
 
