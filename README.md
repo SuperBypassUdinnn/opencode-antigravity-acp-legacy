@@ -213,18 +213,35 @@ row (`custom: true`), so the free-text answer stays on the same question screen,
 and custom answers route back to `<base>_other` for agy. Declined or timed-out
 questions always close the elicitation so the agy turn never hangs.
 
-## Deid secret masking (partial mode)
+## Deid secret masking (partial and strict modes)
 
 When a deid vault is detected, the ACP middleware masks outbound prompts before
 dispatch and restores display text inbound; the provisioned agy hooks adapter
 restores tool arguments and masks text tool results inside agy
 (`PreToolUse`/`PostToolUse`). `acp_deid_integration` (default on) disables the
 integration entirely, and `acp_deid_mode` (`partial` | `strict`, default
-`partial`) selects the mode; `strict` is reserved for phase 2 and fails closed
-with a diagnostic today. agy hook failures are fail-open, so the adapter records
-a shim heartbeat for doctor, and media/binary content (delivered outside the
-result string) is a documented masking gap. The shim never logs payload
-contents.
+`partial`) selects the mode.
+
+In `partial` mode agy hook failures are fail-open, the adapter records a shim
+heartbeat for doctor, and media/binary content (delivered outside the result
+string) is a documented masking gap.
+
+In `strict` mode the hooks adapter additionally enforces static deny rules
+inside agy before tool execution: a tool call whose path argument ends with a
+configured media extension (`acp_deid_strict_media_extensions`, default
+images/binaries/archives such as `.png` and `.pdf`) is denied with a reason, and
+force-denied tool names (`acp_deid_strict_deny_tools`) and built-in exfil tools
+carrying vault values or unrestorable placeholder shapes are denied. The host
+adds a defense-in-depth inbound scanner after display restore: raw vault values,
+unrestorable placeholder shapes, built-in credential patterns, and custom
+`secret_prefixes` matches in model/tool display text are replaced with
+`[REDACTED:deid]` (restored display values stay readable, and marker prefixes
+split across stream chunks are buffered). The runtime watches the shim heartbeat
+per turn and emits once-per-occurrence diagnostics for hook errors or silent
+hooks; doctor reports the strict posture (`denyRulesArmed`, `mediaListSource`,
+`mediaExtensionCount`, `inboundScan`). Residual gap: shell commands that
+redirect into media paths bypass the path-argument deny rule. The shim never
+logs payload contents.
 
 ## Tool exposure bridge (Phase A)
 
