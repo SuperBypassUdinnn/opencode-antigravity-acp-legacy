@@ -544,6 +544,14 @@ every family meant for real traffic needs a row here.
 ## Key Functions Reference
 
 - `AntigravityV2Plugin.setup(ctx)` — provider registration and lifecycle.
+- `setActiveRouter(fetch)` / `activeFetch()` — process-wide aisdk fetch
+  indirection (`src/plugin/acp/active-router.ts`). Each plugin generation
+  registers its router fetch; the SDK hook resolves through `activeFetch`, so
+  stale closures captured before a plugin reload (reconciliation re-runs setup
+  while turns are in flight) delegate to the newest generation instead of
+  failing with "ProfileRuntimeManager has been disposed". A cleanup unregisters
+  only when it still owns the newest generation. Session continuity across a
+  reload comes from persisted session bindings and ACP session-map replay.
 - `loadConfigState(directory, env?)` — provenance-aware v2 config load.
 - `loadConfig(directory, env?)` — convenience wrapper returning `loadConfigState(directory, env).config`.
 - `writeUserConfig(input)` — atomic user-config write with backup.

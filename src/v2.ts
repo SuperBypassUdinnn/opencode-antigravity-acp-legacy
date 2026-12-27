@@ -7,6 +7,7 @@ import { createGoogleGenerativeAI } from "@ai-sdk/google"
 import { Model, Plugin, Provider } from "@opencode/plugin"
 
 import { createOpencodeFormGateway } from "./plugin/acp/host/opencode-form-gateway"
+import { activeFetch, clearActiveRouter, DISPOSED_MESSAGE, setActiveRouter } from "./plugin/acp/active-router"
 import { createOpencodeToolPartGateway, detectToolPartAPI } from "./plugin/acp/host/opencode-tool-part-gateway"
 import { selectToolDisplay } from "./plugin/acp/tool-display"
 import { createOpencodeMcpCatalog } from "./plugin/acp/host/opencode-mcp-catalog"
@@ -73,8 +74,6 @@ let doctorReport: DoctorReport | undefined
 export function getDoctorReport(): DoctorReport | undefined {
   return doctorReport
 }
-
-const DISPOSED_MESSAGE = "Antigravity plugin has been disposed"
 
 function transportClientFetch(): Fetch {
   return async (_input, _init) => {
@@ -319,6 +318,13 @@ export const AntigravityV2Plugin = Plugin.define({
       healthService,
       replaySupported: true,
     })
+    // Register this generation's router fetch for the process-wide aisdk
+    // indirection. Stale aisdk closures captured by an earlier plugin
+    // generation (a reload re-runs setup while turns are in flight) delegate
+    // to the newest registration through activeFetch instead of hitting the
+    // disposed manager, so the in-flight turn recovers via the persisted
+    // session bindings and ACP session-map replay.
+    const routerGeneration = setActiveRouter((input, init) => router.fetch(input, init))
 
     // Dashboard RPC services. `getProfile` resolves a profile id to its
     // ProfileInfo for the quota and auth subprocesses. The settings service is
@@ -504,7 +510,7 @@ export const AntigravityV2Plugin = Plugin.define({
       await ctx.aisdk.hook("sdk", async (event) => {
         event.sdk = createGoogleGenerativeAI({
           ...event.options,
-          fetch: (input, init) => router.fetch(input, init),
+          fetch: (input, init) => activeFetch()(input, init),
           apiKey: ACP_API_KEY,
           baseURL: event.options.baseURL ?? ACP_DUMMY_BASE_URL,
         })
@@ -526,6 +532,10 @@ export const AntigravityV2Plugin = Plugin.define({
     const cleanup = async () => {
       if (disposed) return
       disposed = true
+      // Unregister only when this generation is still the newest one; after a
+      // reload the newer setup owns the registration and this cleanup must not
+      // drop it.
+      clearActiveRouter(routerGeneration)
       lifetime.abort(new Error("Antigravity plugin disposed"))
       await router.dispose?.()
       await dashboardRpc.dispose()
