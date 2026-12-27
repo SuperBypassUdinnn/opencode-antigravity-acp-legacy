@@ -247,6 +247,14 @@ client that never rendered the created form previously hung the whole turn). An
 ordinary user cancellation still answers `cancel` so agy skips the question
 tool.
 
+Interactive questions map agy's `requestedSchema` to OpenCode form fields in
+`src/plugin/acp/elicitation.ts`: `oneOf` option lists and array `anyOf` lists
+become option fields, and a plain string companion property keyed
+`<question>_other` is folded into its options field as the inline custom row
+(`custom: true`) so the write-in answer stays on the same question screen.
+`mapFormAnswer` routes an option selection back under the question key and
+custom text back to `<question>_other`, matching agy's requested schema.
+
 ### 15. Deid outbound masking and inbound restore
 
 When `acp_deid_integration` is enabled and `detectVault` finds a deid vault,
