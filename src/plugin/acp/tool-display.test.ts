@@ -439,6 +439,42 @@ describe("buildDiffMetadata", () => {
     })
   })
 
+  it("relativizes an absolute diff path against the workspace root", () => {
+    const meta = buildDiffMetadata(
+      {
+        toolCallId: "call_abs",
+        name: "edit_file",
+        status: "completed",
+        content: [{ type: "diff", path: "/repo/src/a.ts", oldText: "old\n", newText: "new\n" }],
+      },
+      { workspaceRoot: "/repo" },
+    )
+    expect(meta?.files[0]).toMatchObject({
+      type: "update",
+      relativePath: "src/a.ts",
+      filePath: "src/a.ts",
+    })
+    expect(String(meta?.files[0]?.patch)).toContain("--- a/src/a.ts")
+    expect(String(meta?.files[0]?.patch)).not.toContain("/repo")
+  })
+
+  it("keeps a path outside the workspace root absolute", () => {
+    const meta = buildDiffMetadata(
+      {
+        toolCallId: "call_outside",
+        name: "edit_file",
+        status: "completed",
+        content: [{ type: "diff", path: "/elsewhere/src/a.ts", oldText: "old\n", newText: "new\n" }],
+      },
+      { workspaceRoot: "/repo" },
+    )
+    expect(meta?.files[0]).toMatchObject({
+      type: "update",
+      relativePath: "/elsewhere/src/a.ts",
+      filePath: "/elsewhere/src/a.ts",
+    })
+  })
+
   it("falls back to agy's PascalCase raw input Path when the diff block has none", () => {
     const meta = buildDiffMetadata({
       toolCallId: "call_7b",

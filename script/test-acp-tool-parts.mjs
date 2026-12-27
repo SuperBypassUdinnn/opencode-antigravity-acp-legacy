@@ -44,6 +44,7 @@ const SERVER_STARTUP_MS = 45_000
 const findings = []
 let failCount = 0
 let temporary = null
+let workspaceDir = null
 let serverProc = null
 let serverProcLog = null
 let serverUrl = null
@@ -67,12 +68,13 @@ function findFreePort() {
   })
 }
 
-function runCmd(args, timeoutMs = RUN_TIMEOUT_MS, envOverrides = {}) {
+function runCmd(args, timeoutMs = RUN_TIMEOUT_MS, envOverrides = {}, cwd) {
   return new Promise((accept) => {
     let output = ""
     let errors = ""
     let timedOut = false
     const child = spawn(binary, args, {
+      cwd: cwd ?? process.cwd(),
       env: { ...process.env, ...envOverrides },
       stdio: ["ignore", "pipe", "pipe"],
     })
@@ -148,6 +150,7 @@ async function startServer(extraConfig) {
   const workspace = join(temporary, "workspace")
   mkdirSync(config, { recursive: true })
   mkdirSync(workspace, { recursive: true })
+  workspaceDir = workspace
 
   const loaderPackage = join(temporary, "loader")
   mkdirSync(loaderPackage, { recursive: true })
@@ -204,6 +207,7 @@ function stopServer() {
   serverProc = null
   serverUrl = null
   serverPassword = null
+  workspaceDir = null
   if (temporary) {
     rmSync(temporary, { recursive: true, force: true })
     temporary = null
@@ -215,6 +219,7 @@ async function runTurn(sessionID, prompt, timeoutMs = RUN_TIMEOUT_MS) {
     ["run", "--server", serverUrl, "--session", sessionID, "--model", ACP_MODEL, "--format", "json", prompt],
     timeoutMs,
     apiEnv(),
+    workspaceDir ?? process.cwd(),
   )
   const events = []
   for (const line of result.output.trim().split("\n")) {
@@ -240,6 +245,19 @@ async function sessionParts(sessionID) {
 
 function toolParts(parts) {
   return parts.filter((part) => part?.type === "tool")
+}
+
+function toolPartText(part) {
+  const content = part?.state?.content
+  if (!Array.isArray(content)) return ""
+  return content
+    .filter((item) => item?.type === "text" && typeof item.text === "string")
+    .map((item) => item.text)
+    .join("\n")
+}
+
+function findToolPart(parts, name) {
+  return toolParts(parts).find((candidate) => candidate?.name === name) ?? null
 }
 
 function narrationLines(parts) {
@@ -350,6 +368,79 @@ async function scenarioToolPartIndependentOfNarrationMode() {
   })
 }
 
+async function scenarioEditToolPartDisplayed() {
+  const name = "tool parts: an agy edit becomes a native edit card with relative diff metadata"
+  const sessionID = "ses_acp_tool_parts_edit"
+  const fileName = "scratch-edit.txt"
+  const filePath = join(workspaceDir ?? "", fileName)
+  await withServer(undefined, async () => {
+    try {
+      await api("POST", "/api/session", { id: sessionID, location: { directory: workspaceDir } })
+      writeFileSync(filePath, "before\n")
+      const turn = await runTurn(
+        sessionID,
+        `Use the edit_file tool to replace the text "before" with "after" in ${fileName}. Then reply with exactly: edit-ok.`,
+      )
+      if (turn.code !== 0) {
+        throw new Error(`turn exited ${turn.code}: ${(turn.errors + turn.output).slice(-500)}`)
+      }
+      const parts = await sessionParts(sessionID)
+      const part = findToolPart(parts, "edit")
+      if (!part) {
+        const names = toolParts(parts).map((candidate) => candidate?.name)
+        return recordFinding(name, "FAIL", `no edit tool part was found: toolNames=${names.join(",")}`, JSON.stringify(toolParts(parts)).slice(-500))
+      }
+      const metadata = part?.metadata
+      const file = Array.isArray(metadata?.files) ? metadata.files[0] : undefined
+      const patch = String(file?.patch ?? "")
+      const relativeOk = file?.relativePath === fileName && file?.filePath === fileName
+      const patchOk = patch.includes(`--- a/${fileName}`) && patch.includes(`+++ b/${fileName}`) && !patch.includes("--- a//") && !patch.includes("+++ b//")
+      const editApplied = existsSync(filePath) && readFileSync(filePath, "utf8").includes("after")
+      if (!relativeOk || !patchOk || !editApplied) {
+        return recordFinding(name, "FAIL", `edit contract not met: relativeOk=${relativeOk}, patchOk=${patchOk}, editApplied=${editApplied}, metadata=${JSON.stringify(metadata)}`, JSON.stringify(part).slice(-500))
+      }
+      return recordFinding(name, "PASS", "agy edit rendered as a native edit card with relative diff metadata and no double-slash patch header")
+    } catch (error) {
+      return recordFinding(name, "NOT PERFORMED", `scenario aborted: ${String(error)}`)
+    }
+  })
+}
+
+async function scenarioWriteToolPartDisplayed() {
+  const name = "tool parts: an agy write becomes a native write card with path and content"
+  const sessionID = "ses_acp_tool_parts_write"
+  const fileName = "scratch-write.txt"
+  const filePath = join(workspaceDir ?? "", fileName)
+  await withServer(undefined, async () => {
+    try {
+      await api("POST", "/api/session", { id: sessionID, location: { directory: workspaceDir } })
+      const turn = await runTurn(
+        sessionID,
+        `Use the write_file tool to create ${fileName} with the exact single line acp-write-ok. Then reply with exactly: write-ok.`,
+      )
+      if (turn.code !== 0) {
+        throw new Error(`turn exited ${turn.code}: ${(turn.errors + turn.output).slice(-500)}`)
+      }
+      const parts = await sessionParts(sessionID)
+      const part = findToolPart(parts, "write")
+      if (!part) {
+        const names = toolParts(parts).map((candidate) => candidate?.name)
+        return recordFinding(name, "FAIL", `no write tool part was found: toolNames=${names.join(",")}`, JSON.stringify(toolParts(parts)).slice(-500))
+      }
+      const input = part?.state?.input
+      const pathOk = typeof input?.path === "string" && (input.path === filePath || input.path.endsWith(fileName))
+      const contentOk = typeof input?.content === "string" && input.content.includes("acp-write-ok")
+      const writeApplied = existsSync(filePath) && readFileSync(filePath, "utf8").includes("acp-write-ok")
+      if (!pathOk || !contentOk || !writeApplied) {
+        return recordFinding(name, "FAIL", `write contract not met: pathOk=${pathOk}, contentOk=${contentOk}, writeApplied=${writeApplied}, input=${JSON.stringify(input)}`, JSON.stringify(part).slice(-500))
+      }
+      return recordFinding(name, "PASS", "agy write rendered as a native write card carrying path and content")
+    } catch (error) {
+      return recordFinding(name, "NOT PERFORMED", `scenario aborted: ${String(error)}`)
+    }
+  })
+}
+
 async function main() {
   if (!existsSync(distEntry)) {
     recordFinding("@setup", "NOT PERFORMED", `plugin build missing: ${distEntry} (run npm run build first)`)
@@ -357,6 +448,8 @@ async function main() {
   }
   await scenarioToolPartDisplayed()
   await scenarioToolPartIndependentOfNarrationMode()
+  await scenarioEditToolPartDisplayed()
+  await scenarioWriteToolPartDisplayed()
   return finish()
 }
 

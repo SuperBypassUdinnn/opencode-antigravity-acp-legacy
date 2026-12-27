@@ -222,7 +222,9 @@ For completed edit-family tool calls (`diff: true` in `AGY_TO_NATIVE`), the
 tool-part gateway calls `buildDiffMetadata` to construct `metadata.files[]`
 (`type`, `relativePath`, `filePath`, `patch`, `additions`, `deletions`) from
 agy's `{ type: "diff", path, oldText?, newText? }` content blocks as a
-whole-file single-hunk unified diff. When agy sends no usable diff block (or the
+whole-file single-hunk unified diff. Paths inside the session workspace are
+relativized against that workspace for display, so patch headers do not carry
+the `a//home/...` double-slash form. When agy sends no usable diff block (or the
 tool is not in the edit family), `complete()` runs without `metadata` so
 nothing is fabricated. The narration fallback is unchanged.
 
