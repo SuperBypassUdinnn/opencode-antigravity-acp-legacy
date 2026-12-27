@@ -148,6 +148,9 @@ export interface AcpRuntimeOptions {
   // Inbound deid transform (display restore) applied to every emitted session
   // update inside emitUpdate. Undefined when deid is not active.
   inboundTransform?: (update: AcpUpdate) => AcpUpdate
+  // Optional post-turn callback invoked once per dispatched turn completion
+  // (e.g. strict-mode deid shim heartbeat watch). Undefined when not active.
+  postTurn?: () => void
   // Tool exposure resolved from acp_tool_expose / acp_tool_expose_allowlist.
   // When enabled with a non-empty allowlist, a single opencode-tools bridge
   // server is appended to every resolved MCP list (primary and auxiliary
@@ -303,6 +306,8 @@ export class AcpRuntime {
   // Inbound deid transform applied to every emitted session update; undefined
   // when deid is off.
   private readonly inboundTransform?: (update: AcpUpdate) => AcpUpdate
+  // Optional post-turn callback invoked once per dispatched turn completion.
+  private readonly postTurn?: () => void
   // Tool exposure resolved from acp_tool_expose / acp_tool_expose_allowlist.
   private readonly toolExposure?: { enabled: boolean; allowlist: string[] }
   // Permission requests currently awaiting a gateway decision, keyed by agy
@@ -333,6 +338,7 @@ export class AcpRuntime {
     this.auxGeminiDir = opts.auxGeminiDir
     this.deid = opts.deid
     this.inboundTransform = opts.inboundTransform
+    this.postTurn = opts.postTurn
     this.toolExposure = opts.toolExposure
   }
 
@@ -1156,6 +1162,11 @@ export class AcpRuntime {
       } finally {
         this.headlessByAgySession.delete(sessionId)
         this.endActivity()
+        try {
+          this.postTurn?.()
+        } catch {
+          // Post-turn callbacks (e.g. heartbeat watch) must never fail the turn.
+        }
       }
     })()
 

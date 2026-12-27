@@ -27,6 +27,7 @@ vi.mock("../deid/activation", () => ({
     return {
       transformInbound: vi.fn((u: unknown) => u),
       transformOutbound: vi.fn((sp: unknown, c: unknown) => ({ systemPrompt: sp, contents: c })),
+      postTurn: vi.fn(),
       capabilities: vi.fn(() => ({ outboundMask: true, inboundDisplay: true, toolArgRestore: true, toolResultMask: true })),
     }
   }),

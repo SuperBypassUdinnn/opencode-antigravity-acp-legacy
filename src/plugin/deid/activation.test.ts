@@ -322,6 +322,48 @@ describe("createDeidActivation", () => {
     expect(onDiagnostic).toHaveBeenCalledWith("warn", expect.stringContaining("scanner"))
   })
 
+  it("strict mode watches heartbeat on postTurn after tool_call updates and partial postTurn is a no-op", () => {
+    const dir = mkdtempSync(join(tmpdir(), "deid-act-watch-"))
+    const heartbeatPath = join(dir, "heartbeat.jsonl")
+    writeFileSync(
+      heartbeatPath,
+      JSON.stringify({ version: 1, lastEventAt: new Date().toISOString(), counts: { pre: 0, post: 0, deny: 0, error: 0 } }),
+    )
+    try {
+      vi.mocked(engineHost.detectVault).mockReturnValue("/vault.json")
+      vi.mocked(provision.provisionHooksBundle).mockReturnValue({
+        pluginDir: "/gemini/config/plugins/deid-adapter",
+        heartbeatPath,
+      })
+
+      const onDiagnostic = vi.fn()
+      const strictAct = createDeidActivation({ ...baseOpts, mode: "strict", onDiagnostic })
+      expect(strictAct).not.toBe(null)
+      strictAct!.transformInbound({
+        sessionId: "s1",
+        update: { sessionUpdate: "tool_call", title: "run" },
+      })
+      strictAct!.postTurn()
+      expect(onDiagnostic).toHaveBeenCalledTimes(1)
+      expect(onDiagnostic).toHaveBeenCalledWith(
+        "warn",
+        "deid strict: agy shim hooks did not run for tool calls this turn (silent hook)",
+      )
+
+      const partialDiag = vi.fn()
+      const partialAct = createDeidActivation({ ...baseOpts, mode: "partial", onDiagnostic: partialDiag })
+      expect(partialAct).not.toBe(null)
+      partialAct!.transformInbound({
+        sessionId: "s1",
+        update: { sessionUpdate: "tool_call", title: "run" },
+      })
+      partialAct!.postTurn()
+      expect(partialDiag).not.toHaveBeenCalled()
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
   it("returns an activation whose capabilities are outboundMask+inboundDisplay+toolArgRestore+toolResultMask true (partial set)", () => {
     const root = mkdtempSync(join(tmpdir(), "deid-act-cap-"))
     const shimJsPath = join(root, "stub-shim.js")

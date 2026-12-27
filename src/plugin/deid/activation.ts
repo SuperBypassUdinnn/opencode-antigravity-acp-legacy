@@ -15,6 +15,7 @@ import { transformOutboundContents, transformOutboundSystemPrompt } from "./outb
 import { createChunkRestorer, transformInboundUpdate, transformInboundUpdateWith } from "./inbound"
 import { createDeidScanner } from "./scan"
 import { DEFAULT_STRICT_MEDIA_EXTENSIONS, resolveStrictMediaList } from "./strict-settings"
+import { createStrictWatch } from "./strict-watch"
 import type { DeidEngine } from "./transform"
 import type { DeidCapabilities } from "./contract"
 import type { AcpUpdate } from "../acp/types"
@@ -64,7 +65,7 @@ export function createDeidActivation(opts: {
     ? resolveStrictMediaList(opts.strict?.mediaExtensions ?? DEFAULT_STRICT_MEDIA_EXTENSIONS)
     : { list: [] as readonly string[], source: "off" as const }
   const strictDenyTools = isStrict ? [...(opts.strict?.denyTools ?? [])] : []
-  provisionHooksBundle({
+  const provisioned = provisionHooksBundle({
     geminiRoot,
     shimJsPath,
     vaultPath,
@@ -72,6 +73,12 @@ export function createDeidActivation(opts: {
     mediaExtensions: strictMedia.list,
     denyTools: strictDenyTools,
   })
+  const watch = isStrict
+    ? createStrictWatch({
+        heartbeatPath: provisioned.heartbeatPath,
+        onDiagnostic: (message) => opts.onDiagnostic?.("warn", message),
+      })
+    : null
   const shimStateFiles = [join(dataDir, "state.jsonl")]
   const host: DeidHostEngine = createHostEngine({
     vaultPath,
@@ -132,13 +139,18 @@ export function createDeidActivation(opts: {
       return transformInboundUpdateWith(update, (text) => getChunkRestorer(update.sessionId, kind).push(text))
     }
     if (kind === "tool_call" || kind === "tool_call_update") {
+      watch?.toolCallSeen()
       return transformInboundUpdateWith(update, (text) => getScanner().restoreAndScan(text))
     }
     return update
   }
 
   function postTurn(): void {
-    // Wired to the shim heartbeat watcher in strict mode (Task 8).
+    if (watch === null) {
+      return
+    }
+    chunkRestorers.clear()
+    watch.postTurn()
   }
 
   function capabilities(): DeidCapabilities {

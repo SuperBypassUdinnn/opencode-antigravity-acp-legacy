@@ -178,6 +178,7 @@ function buildRuntime(
     auxiliaryTools?: { prepare(input: { conn: unknown; sessionId: string; profile: unknown }): Promise<void> } | undefined
     auxGeminiDir?: string
     deid?: (systemPrompt: string | undefined, contents: GeminiContent[]) => { systemPrompt: string | undefined; contents: GeminiContent[] }
+    postTurn?: () => void
     toolExposure?: { enabled: boolean; allowlist: string[] }
   }> = {},
 ): AcpRuntime {
@@ -199,6 +200,7 @@ function buildRuntime(
     auxiliaryTools: overrides.auxiliaryTools,
     auxGeminiDir: overrides.auxGeminiDir,
     deid: overrides.deid,
+    postTurn: overrides.postTurn,
     toolExposure: overrides.toolExposure,
   })
 }
@@ -2407,6 +2409,22 @@ describe("Deid outbound wiring", () => {
       expect(promptLine).toBeDefined()
       expect(JSON.parse(promptLine!).params.prompt[0]!.text).not.toContain("John Doe")
       expect(JSON.parse(promptLine!).params.prompt[0]!.text).not.toBe("Call John Doe")
+    } finally {
+      await runtime.dispose()
+    }
+  })
+
+  it("invokes postTurn once when a dispatched turn completes", async () => {
+    const { fake } = spawnSpy("pong")
+    const postTurn = vi.fn()
+    const runtime = buildRuntime(fake, { postTurn })
+    try {
+      const handle = await runtime.startTurn(
+        { key, modelId, contents: [{ role: "user", parts: [{ text: "hello" }] }] },
+        { onUpdate: (): void => undefined },
+      )
+      await handle.done
+      expect(postTurn).toHaveBeenCalledTimes(1)
     } finally {
       await runtime.dispose()
     }
