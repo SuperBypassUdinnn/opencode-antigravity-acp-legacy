@@ -5,10 +5,12 @@
 // generation token; aisdk closures call activeFetch, which always delegates to
 // the newest registered fetch. A cleanup clears the registration only when it
 // still owns the newest generation, so an old cleanup that runs after a newer
-// setup cannot drop the live router. Session continuity across a reload comes
-// from the persisted session bindings and ACP session-map records, which the
-// next manager replays; no state is carried in this module beyond the current
-// fetch reference.
+// setup cannot drop the live router. The registry lives on globalThis because
+// a plugin reload may re-evaluate the module graph (fresh require.cache), and a
+// module-local registry would strand closures bound to the previous module
+// instance. Session continuity across a reload comes from the persisted
+// session bindings and ACP session-map records, which the next manager
+// replays; no state is carried beyond the shared fetch reference.
 // Key Components: setActiveRouter, clearActiveRouter, activeFetch,
 // DISPOSED_MESSAGE
 
@@ -16,17 +18,32 @@ export const DISPOSED_MESSAGE = "Antigravity plugin has been disposed"
 
 export type AcpFetch = (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>
 
-let current: AcpFetch | undefined
-let generation = 0
+interface RouterRegistry {
+  fetch: AcpFetch | undefined
+  generation: number
+}
+
+declare global {
+  // Shared through globalThis so every evaluation of this module (the host
+  // deletes require.cache entries on plugin reload) sees one registry.
+  // oxlint-disable-next-line no-var
+  var __opencodeAntigravityAcpActiveRouter: RouterRegistry | undefined
+}
+
+function registry(): RouterRegistry {
+  globalThis.__opencodeAntigravityAcpActiveRouter ??= { fetch: undefined, generation: 0 }
+  return globalThis.__opencodeAntigravityAcpActiveRouter
+}
 
 /**
  * Registers the fetch of the active plugin generation and returns the
  * generation token its cleanup must present to unregister.
  */
 export function setActiveRouter(fetch: AcpFetch): number {
-  current = fetch
-  generation += 1
-  return generation
+  const reg = registry()
+  reg.fetch = fetch
+  reg.generation += 1
+  return reg.generation
 }
 
 /**
@@ -34,8 +51,9 @@ export function setActiveRouter(fetch: AcpFetch): number {
  * A stale cleanup (old generation, newer setup already registered) is a no-op.
  */
 export function clearActiveRouter(token: number): void {
-  if (token !== generation) return
-  current = undefined
+  const reg = registry()
+  if (token !== reg.generation) return
+  reg.fetch = undefined
 }
 
 /**
@@ -44,8 +62,9 @@ export function clearActiveRouter(token: number): void {
  * failure is honest instead of silently routing nowhere.
  */
 export function activeFetch(): AcpFetch {
-  if (current === undefined) {
+  const fetch = registry().fetch
+  if (fetch === undefined) {
     throw new Error(DISPOSED_MESSAGE)
   }
-  return current
+  return fetch
 }
