@@ -27,6 +27,7 @@ import type { PluginPaths } from "./paths"
 import { readHeartbeat, type ShimHeartbeat } from "./deid/shim-core"
 import { detectVault } from "./deid/engine-host"
 import { deidAdapterPaths, resolveGeminiRoot } from "./deid/provision"
+import { DEFAULT_STRICT_MEDIA_EXTENSIONS, resolveStrictMediaList, type StrictMediaSource } from "./deid/strict-settings"
 import { parseCompactionOverride, type ParsedOverride } from "./compaction/override"
 import { normalizeAllowlist } from "./expose/aggregator"
 import { detectToolPartAPI } from "./acp/host/opencode-tool-part-gateway"
@@ -81,6 +82,12 @@ export interface DoctorReport {
       heartbeat: ShimHeartbeat | null
     }>
     diagnostics: string[]
+    strict: {
+      denyRulesArmed: boolean
+      mediaListSource: StrictMediaSource
+      mediaExtensionCount: number
+      inboundScan: "active" | "off"
+    }
   }
   migrationBackups: string[]
   legacyArtifacts: string[]
@@ -257,8 +264,8 @@ async function collectDeid(loaded: LoadedConfig): Promise<DoctorReport["deid"]> 
     diagnostics.push(`deid: vault detection failed: ${err instanceof Error ? err.message : String(err)}`)
   }
 
-  if (mode === "strict") {
-    diagnostics.push("deid: acp_deid_mode=strict requires phase-2 delivery; deid inactive")
+  if (mode === "strict" && !vaultDetected) {
+    diagnostics.push("deid: acp_deid_mode=strict requires a detected vault")
   }
 
   const hooks: DoctorReport["deid"]["hooks"] = []
@@ -297,8 +304,26 @@ async function collectDeid(loaded: LoadedConfig): Promise<DoctorReport["deid"]> 
   }
 
   const active = integration && vaultDetected && mode === "partial"
+  const strictMedia = resolveStrictMediaList(
+    loaded.config.acp_deid_strict_media_extensions ?? DEFAULT_STRICT_MEDIA_EXTENSIONS,
+  )
+  const strictArmed = integration && vaultDetected && mode === "strict"
 
-  return { integration, mode, active, vaultDetected, vaultReadable, hooks, diagnostics }
+  return {
+    integration,
+    mode,
+    active,
+    vaultDetected,
+    vaultReadable,
+    hooks,
+    diagnostics,
+    strict: {
+      denyRulesArmed: strictArmed,
+      mediaListSource: strictMedia.source,
+      mediaExtensionCount: strictMedia.list.length,
+      inboundScan: strictArmed ? "active" : "off",
+    },
+  }
 }
 
 /**

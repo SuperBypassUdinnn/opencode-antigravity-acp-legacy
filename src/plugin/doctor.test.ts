@@ -11,6 +11,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { collectDoctorReport, listLegacyArtifacts } from "./doctor"
 import { resolvePluginPaths } from "./paths"
 import { managedGeminiDir } from "./config/schema"
+import { DEFAULT_STRICT_MEDIA_EXTENSIONS } from "./deid/strict-settings"
 import type { LegacyAccountsResult } from "./migration/legacy-accounts"
 import type { ProfileHealthStore } from "./profiles/health"
 import type { SessionProfileStore } from "./profiles/store"
@@ -554,7 +555,7 @@ describe("collectDoctorReport deid", () => {
     ).toBe(true)
   })
 
-  it("reports strict mode as inactive with a phase-2 diagnostic and hooks still computed when a vault is present", async () => {
+  it("reports strict mode with active staying false and hooks still computed when a vault is present", async () => {
     const home = makeRoot()
     const directory = makeRoot()
     const vaultRoot = makeRoot()
@@ -580,11 +581,168 @@ describe("collectDoctorReport deid", () => {
       active: false,
       vaultDetected: true,
       vaultReadable: true,
+      strict: {
+        denyRulesArmed: true,
+        mediaListSource: "default",
+        mediaExtensionCount: DEFAULT_STRICT_MEDIA_EXTENSIONS.length,
+        inboundScan: "active",
+      },
     })
-    expect(
-      report.deid.diagnostics.some((diagnostic) => diagnostic.includes("phase-2")),
-    ).toBe(true)
+    expect(report.deid.diagnostics).toEqual([])
     expect(report.deid.hooks).toHaveLength(1)
     expect(report.deid.hooks[0]!.provisioned).toBe(false)
+  })
+
+  it("strict with vault reports armed rules and active scan", async () => {
+    const home = makeRoot()
+    const directory = makeRoot()
+    const vaultRoot = makeRoot()
+    const vaultFile = join(vaultRoot, "vault.json")
+    writeFileSync(vaultFile, JSON.stringify({ version: 1, values: [] }), "utf-8")
+    process.env.DEID_VAULT_PATH = vaultFile
+    process.env.XDG_DATA_HOME = makeRoot()
+
+    const configDir = join(home, ".config", "opencode")
+    mkdirSync(configDir, { recursive: true })
+    writeJson(join(configDir, "antigravity.json"), {
+      acp_deid_integration: true,
+      acp_deid_mode: "strict",
+    })
+
+    const report = await collectDoctorReport(baseInput(home, directory))
+
+    expect(report.deid.active).toBe(false)
+    expect(report.deid.strict).toEqual({
+      denyRulesArmed: true,
+      mediaListSource: "default",
+      mediaExtensionCount: DEFAULT_STRICT_MEDIA_EXTENSIONS.length,
+      inboundScan: "active",
+    })
+    expect(report.deid.diagnostics).toEqual([])
+  })
+
+  it("strict without vault reports the requires-vault diagnostic and off scan", async () => {
+    const home = makeRoot()
+    const directory = makeRoot()
+    process.env.DEID_VAULT_PATH = join(home, "no-vault-here.json")
+    process.env.XDG_DATA_HOME = makeRoot()
+
+    const configDir = join(home, ".config", "opencode")
+    mkdirSync(configDir, { recursive: true })
+    writeJson(join(configDir, "antigravity.json"), {
+      acp_deid_integration: true,
+      acp_deid_mode: "strict",
+    })
+
+    const report = await collectDoctorReport(baseInput(home, directory))
+
+    expect(report.deid.active).toBe(false)
+    expect(report.deid.strict).toEqual({
+      denyRulesArmed: false,
+      mediaListSource: "default",
+      mediaExtensionCount: DEFAULT_STRICT_MEDIA_EXTENSIONS.length,
+      inboundScan: "off",
+    })
+    expect(report.deid.diagnostics).toContain(
+      "deid: acp_deid_mode=strict requires a detected vault",
+    )
+  })
+
+  it("media list source follows the setting", async () => {
+    const home = makeRoot()
+    const directory = makeRoot()
+    const vaultRoot = makeRoot()
+    const vaultFile = join(vaultRoot, "vault.json")
+    writeFileSync(vaultFile, JSON.stringify({ version: 1, values: [] }), "utf-8")
+    process.env.DEID_VAULT_PATH = vaultFile
+    process.env.XDG_DATA_HOME = makeRoot()
+
+    const configDir = join(home, ".config", "opencode")
+    mkdirSync(configDir, { recursive: true })
+    writeJson(join(configDir, "antigravity.json"), {
+      acp_deid_mode: "strict",
+      acp_deid_strict_media_extensions: ["png", "pdf", "zip"],
+    })
+    const customReport = await collectDoctorReport(baseInput(home, directory))
+    expect(customReport.deid.strict).toMatchObject({
+      mediaListSource: "setting",
+      mediaExtensionCount: 3,
+    })
+
+    writeJson(join(configDir, "antigravity.json"), {
+      acp_deid_mode: "strict",
+      acp_deid_strict_media_extensions: [],
+    })
+    const offReport = await collectDoctorReport(baseInput(home, directory))
+    expect(offReport.deid.strict).toMatchObject({
+      mediaListSource: "off",
+      mediaExtensionCount: 0,
+    })
+
+    writeJson(join(configDir, "antigravity.json"), {
+      acp_deid_mode: "strict",
+    })
+    const defaultReport = await collectDoctorReport(baseInput(home, directory))
+    expect(defaultReport.deid.strict).toMatchObject({
+      mediaListSource: "default",
+      mediaExtensionCount: DEFAULT_STRICT_MEDIA_EXTENSIONS.length,
+    })
+  })
+
+  it("partial mode leaves the strict flags off", async () => {
+    const home = makeRoot()
+    const directory = makeRoot()
+    const vaultRoot = makeRoot()
+    const vaultFile = join(vaultRoot, "vault.json")
+    writeFileSync(vaultFile, JSON.stringify({ version: 1, values: [] }), "utf-8")
+    process.env.DEID_VAULT_PATH = vaultFile
+    process.env.XDG_DATA_HOME = makeRoot()
+
+    const configDir = join(home, ".config", "opencode")
+    mkdirSync(configDir, { recursive: true })
+    writeJson(join(configDir, "antigravity.json"), {
+      acp_deid_integration: true,
+      acp_deid_mode: "partial",
+    })
+
+    const report = await collectDoctorReport(baseInput(home, directory))
+
+    expect(report.deid.active).toBe(true)
+    expect(report.deid.strict).toEqual({
+      denyRulesArmed: false,
+      mediaListSource: "default",
+      mediaExtensionCount: DEFAULT_STRICT_MEDIA_EXTENSIONS.length,
+      inboundScan: "off",
+    })
+  })
+
+  it("the phase-2 delivery diagnostic is gone", async () => {
+    const home = makeRoot()
+    const directory = makeRoot()
+    process.env.XDG_DATA_HOME = makeRoot()
+
+    const configDir = join(home, ".config", "opencode")
+    mkdirSync(configDir, { recursive: true })
+    writeJson(join(configDir, "antigravity.json"), {
+      acp_deid_mode: "strict",
+    })
+
+    process.env.DEID_VAULT_PATH = join(home, "no-vault-here.json")
+    const withoutVault = await collectDoctorReport(baseInput(home, directory))
+    expect(
+      withoutVault.deid.diagnostics.some((diagnostic) =>
+        diagnostic.includes("requires phase-2 delivery"),
+      ),
+    ).toBe(false)
+
+    const vaultFile = join(makeRoot(), "vault.json")
+    writeFileSync(vaultFile, JSON.stringify({ version: 1, values: [] }), "utf-8")
+    process.env.DEID_VAULT_PATH = vaultFile
+    const withVault = await collectDoctorReport(baseInput(home, directory))
+    expect(
+      withVault.deid.diagnostics.some((diagnostic) =>
+        diagnostic.includes("requires phase-2 delivery"),
+      ),
+    ).toBe(false)
   })
 })

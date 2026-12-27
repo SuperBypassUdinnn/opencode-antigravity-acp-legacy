@@ -14,6 +14,7 @@
 import { loadConfigState, type LoadedConfig } from "./config/index"
 import { cleanupLegacyAccounts, type LegacyAccountsResult } from "./migration/legacy-accounts"
 import { listLegacyArtifacts, type DoctorReport } from "./doctor"
+import { DEFAULT_STRICT_MEDIA_EXTENSIONS, resolveStrictMediaList } from "./deid/strict-settings"
 import type { PluginPaths } from "./paths"
 
 export interface RunStartupInput {
@@ -75,6 +76,17 @@ export async function runStartup(input: RunStartupInput): Promise<RunStartupResu
             vaultReadable: false,
             hooks: [],
             diagnostics: [],
+            strict: (() => {
+              const media = resolveStrictMediaList(
+              loaded.config.acp_deid_strict_media_extensions ?? DEFAULT_STRICT_MEDIA_EXTENSIONS,
+            )
+              return {
+                denyRulesArmed: false,
+                mediaListSource: media.source,
+                mediaExtensionCount: media.list.length,
+                inboundScan: "off" as const,
+              }
+            })(),
           },
           migrationBackups: [],
           legacyArtifacts: listLegacyArtifacts(paths.configDir),
@@ -117,6 +129,17 @@ export async function runStartup(input: RunStartupInput): Promise<RunStartupResu
           vaultReadable: false,
           hooks: [],
           diagnostics: [],
+          strict: (() => {
+            const media = resolveStrictMediaList(
+              loaded.config.acp_deid_strict_media_extensions ?? DEFAULT_STRICT_MEDIA_EXTENSIONS,
+            )
+            return {
+              denyRulesArmed: false,
+              mediaListSource: media.source,
+              mediaExtensionCount: media.list.length,
+              inboundScan: "off" as const,
+            }
+          })(),
         },
         migrationBackups: [],
         legacyArtifacts: listLegacyArtifacts(paths.configDir),
