@@ -112,6 +112,7 @@ src/
     │   ├── engine-host.ts     # Host engine lifecycle: vault detection, shim state merge, fail-closed errors
     │   ├── outbound.ts        # Outbound transform: system prompt and contents masking for ACP turns
     │   ├── inbound.ts         # Inbound transform: display-side restore of masked session updates plus the cross-chunk placeholder restorer
+    │   ├── strict-settings.ts # Pure strict-mode defaults, source resolution, and extension list normalization
     │   ├── shim-core.ts       # Pure PreToolUse/PostToolUse decisions plus heartbeat records
     │   └── shim.ts            # Executable shim entry: stdin JSON in, decision JSON out
     ├── expose/                    # tool-exposure phase A: capability adapters, stdio MCP aggregator (entry-guarded, allowlist from env), bridge entry builder
@@ -279,7 +280,7 @@ connection-synthetic updates). The transform restores only display fields and
 degrades to the original masked update with a diagnostic on failure; permission
 server requests never pass through it. The live E2E check `deid` in `script/test-acp-engine.ts` drives a real `agy acp` turn against a disposable vault and gemini root and verifies the four spec section 10 observables: the masked prompt reaches agy, the restored tool call executes on real values, the tool result is masked before the model sees it, and the display is restored while the canonical stays masked.
 
-Deid bookkeeping: `buildMaps` entries carry `value.token` (restored upstream semantics), and Doctor's deid `integration` flag on an empty report is read from effective configuration where reachable (`acp_deid_integration`) rather than inferred from vault presence.
+Deid bookkeeping: `buildMaps` entries carry `value.token` (restored upstream semantics), and Doctor's deid `integration` flag on an empty report is read from effective configuration where reachable (`acp_deid_integration`) rather than inferred from vault presence. Pure strict-mode defaults and resolution live in `src/plugin/deid/strict-settings.ts` (`DEFAULT_STRICT_MEDIA_EXTENSIONS`, `BUILTIN_EXFIL_TOOL_NAMES`, `resolveStrictMediaList`, `normalizeExtensionList`).
 
 Plugin observability: `configureFileSink` wires an always-on JSONL diagnostics
 file at `<stateDir>/logs/diagnostics.log` (directory 0700, file 0600). Every
