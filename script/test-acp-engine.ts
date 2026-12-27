@@ -38,6 +38,7 @@ import { createOpencodePermissionGateway } from "../src/plugin/acp/host/opencode
 import { mapElicitationSchema } from "../src/plugin/acp/elicitation"
 import type { AcpSessionKey, AcpSessionRecord, AcpUpdate, AcpPermissionRequest, FormGateway, PermissionGateway, SessionStore } from "../src/plugin/acp/ports"
 import { AcpRuntime } from "../src/plugin/acp/runtime"
+import { ACP_FALLBACK_WINDOW, acpBaseModelWindow } from "../src/plugin/acp/model-windows"
 import { resolveAggregatorEntryPath } from "../src/plugin/expose/bridge"
 import { createDeidActivation } from "../src/plugin/deid/activation"
 import { provisionHooksBundle, resolveShimJsPath } from "../src/plugin/deid/provision"
@@ -702,12 +703,11 @@ function questionFormGateway(): FormGateway {
 
 /**
  * The cached-context bridge surfaces agy's prompt-cache hits to the host: the
- * final usage frame must carry `cachedContentTokenCount` (a number), which
+ * final usage frame must carry a bounded occupancy-derived `promptTokenCount`
+ * within the base model window and a finite `cachedContentTokenCount` no larger
+ * than `promptTokenCount` (`0 <= cached <= prompt <= baseWindow`), which
  * @ai-sdk/google maps to `cacheRead` and OpenCode shows as the sidebar cache
- * percentage. agy reports the value in the ACP turn result (`cachedReadTokens`
- * of `inputTokens`; cached is a subset of prompt, the Gemini convention).
- * The assertion is on field presence and type, not on the value: a genuine
- * zero-cache turn must still pass.
+ * percentage. A genuine zero-cache turn still passes.
  */
 async function checkUsageCacheFrame(): Promise<CheckResult> {
   if (!existsSync(AGY_PATH)) {
@@ -731,19 +731,36 @@ async function checkUsageCacheFrame(): Promise<CheckResult> {
     }
     const cached = usageFrame.usageMetadata?.["cachedContentTokenCount"]
     const prompt = usageFrame.usageMetadata?.["promptTokenCount"]
-    if (typeof cached !== "number" || Number.isNaN(cached)) {
+    const baseWindow = acpBaseModelWindow(MODEL_ID)?.context ?? ACP_FALLBACK_WINDOW.context
+    if (typeof cached !== "number" || !Number.isFinite(cached)) {
       return {
         name: "usage-cache",
         status: "FAIL",
-        detail: `the final usage frame carries no numeric cachedContentTokenCount (got ${JSON.stringify(cached)})`,
+        detail: `the final usage frame carries no finite cachedContentTokenCount (got ${JSON.stringify(cached)})`,
         evidence: logPath,
       }
     }
-    const hitPercent = typeof prompt === "number" && prompt > 0 ? ((cached / prompt) * 100).toFixed(1) : "?"
+    if (typeof prompt !== "number" || !Number.isFinite(prompt)) {
+      return {
+        name: "usage-cache",
+        status: "FAIL",
+        detail: `the final usage frame carries no finite promptTokenCount (got ${JSON.stringify(prompt)})`,
+        evidence: logPath,
+      }
+    }
+    if (cached < 0 || prompt < 0 || cached > prompt || prompt > baseWindow) {
+      return {
+        name: "usage-cache",
+        status: "FAIL",
+        detail: `usage frame out of bounds: cachedContentTokenCount=${cached}, promptTokenCount=${prompt}, base window=${baseWindow}`,
+        evidence: logPath,
+      }
+    }
+    const hitPercent = prompt > 0 ? ((cached / prompt) * 100).toFixed(1) : "?"
     return {
       name: "usage-cache",
       status: "PASS",
-      detail: `final usage frame carries cachedContentTokenCount=${cached} of promptTokenCount=${String(prompt)} (${hitPercent}% cached read)`,
+      detail: `final usage frame bounded: cachedContentTokenCount=${cached} of promptTokenCount=${prompt} (${hitPercent}% cached read, base window=${baseWindow})`,
       evidence: logPath,
     }
   } catch (err) {

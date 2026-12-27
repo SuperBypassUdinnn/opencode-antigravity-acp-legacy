@@ -23,7 +23,7 @@ import type {
 } from "./ports"
 import { sessionKeyId } from "./ports"
 import type { AcpUpdate } from "./types"
-import type { GeminiContent } from "./session-map"
+import { contentFingerprint, type GeminiContent } from "./session-map"
 import type { AcpNotice } from "./dialect"
 import { AcpConnection, type SpawnAcpProcess } from "./connection"
 import { createFakeAgy, type FakeAgy } from "./testing/fake-agy"
@@ -2490,6 +2490,122 @@ describe("Tool exposure wiring", () => {
     expect(servers).toEqual([...userServers, bridgeEntry(servers)!])
     expect(servers.filter((server) => server.name === "user-mcp")).toEqual(userServers)
     expect(servers.filter((server) => server.name === "opencode-tools")).toHaveLength(1)
+  })
+})
+
+describe("Compaction checkpoint reset", () => {
+  it("uses a fresh agy session for a new compaction checkpoint and reuses it for continuation", async () => {
+    const stored = new Map<string, AcpSessionRecord>()
+    const store: SessionStore = {
+      load: vi.fn().mockImplementation(async (keyID: string) => stored.get(keyID)),
+      save: vi.fn().mockImplementation(async (record: AcpSessionRecord) => { stored.set(record.keyID, record) }),
+      remove: vi.fn().mockResolvedValue(undefined),
+    }
+    const newSessionSpy = vi.spyOn(AcpConnection.prototype, "newSession")
+    const forkSpy = vi.spyOn(AcpConnection.prototype, "forkSession")
+    const promptSpy = vi.spyOn(AcpConnection.prototype, "prompt")
+    const { fake } = spawnSpy("pong", { sessionCount: 8, distinctSessionIds: true })
+    const runtime = buildRuntime(fake, { store })
+    const sink = { onUpdate: (update: AcpUpdate): void => {} }
+    const u1: GeminiContent = { role: "user", parts: [{ text: "u1" }] }
+    const a1: GeminiContent = { role: "model", parts: [{ text: "a1" }] }
+    const cp: GeminiContent = { role: "user", parts: [{ text: "<conversation-checkpoint>\n<summary>old</summary>\n</conversation-checkpoint>" }] }
+    const u2: GeminiContent = { role: "user", parts: [{ text: "u2" }] }
+    const u3: GeminiContent = { role: "user", parts: [{ text: "u3" }] }
+    try {
+      const first = await (await runtime.startTurn({ key, modelId, contents: [u1, a1] }, sink)).done
+      promptSpy.mockClear()
+      const after = await (await runtime.startTurn({ key, modelId, contents: [cp, u2] }, sink)).done
+      expect(after.sessionId).not.toBe(first.sessionId)
+      expect(newSessionSpy).toHaveBeenCalledTimes(2)
+      expect(forkSpy).not.toHaveBeenCalled()
+      expect(promptSpy.mock.calls.at(-1)![1]).toHaveLength(2)
+      const checkpointPrompt = JSON.stringify(promptSpy.mock.calls.at(-1)![1])
+      expect(checkpointPrompt).toContain("<conversation-checkpoint>")
+      expect(checkpointPrompt).toContain("u2")
+      expect(stored.get("primary:ses_1")!.agySessionID).toBe(after.sessionId)
+      expect(stored.get("primary:ses_1")!.fingerprints).toEqual([contentFingerprint(cp), contentFingerprint(u2)])
+
+      const continuation = await (await runtime.startTurn({ key, modelId, contents: [cp, u2, u3] }, sink)).done
+      expect(continuation.sessionId).toBe(after.sessionId)
+      expect(newSessionSpy).toHaveBeenCalledTimes(2)
+      expect(promptSpy.mock.calls.at(-1)![1]).toHaveLength(1)
+      expect(JSON.stringify(promptSpy.mock.calls.at(-1)![1])).toContain("u3")
+    } finally {
+      await runtime.dispose()
+      newSessionSpy.mockRestore()
+      forkSpy.mockRestore()
+      promptSpy.mockRestore()
+    }
+  })
+
+  it("keeps the prior mapping when a fresh compaction prompt fails and retries next turn", async () => {
+    const stored = new Map<string, AcpSessionRecord>()
+    const store: SessionStore = {
+      load: vi.fn().mockImplementation(async (keyID: string) => stored.get(keyID)),
+      save: vi.fn().mockImplementation(async (record: AcpSessionRecord) => { stored.set(record.keyID, record) }),
+      remove: vi.fn().mockResolvedValue(undefined),
+    }
+    const newSessionSpy = vi.spyOn(AcpConnection.prototype, "newSession")
+    const forkSpy = vi.spyOn(AcpConnection.prototype, "forkSession")
+    const promptSpy = vi.spyOn(AcpConnection.prototype, "prompt")
+    const { fake } = spawnSpy("pong", { sessionCount: 8, distinctSessionIds: true })
+    const runtime = buildRuntime(fake, { store })
+    const sink = { onUpdate: (update: AcpUpdate): void => {} }
+    const u1: GeminiContent = { role: "user", parts: [{ text: "u1" }] }
+    const a1: GeminiContent = { role: "model", parts: [{ text: "a1" }] }
+    const cp: GeminiContent = { role: "user", parts: [{ text: "<conversation-checkpoint>\n<summary>old</summary>\n</conversation-checkpoint>" }] }
+    const u2: GeminiContent = { role: "user", parts: [{ text: "u2" }] }
+    try {
+      await (await runtime.startTurn({ key, modelId, contents: [u1, a1] }, sink)).done
+      const firstRecord = stored.get("primary:ses_1")!
+      promptSpy.mockRejectedValueOnce(new Error("compaction prompt failed"))
+      const failed = await runtime.startTurn({ key, modelId, contents: [cp, u2] }, sink)
+      await expect(failed.done).rejects.toThrow(/compaction prompt failed/)
+      expect(stored.get("primary:ses_1")).toEqual(firstRecord)
+
+      const retried = await (await runtime.startTurn({ key, modelId, contents: [cp, u2] }, sink)).done
+      expect(retried.sessionId).not.toBe(firstRecord.agySessionID)
+      expect(newSessionSpy.mock.calls.length).toBe(3)
+      expect(forkSpy).not.toHaveBeenCalled()
+      expect(stored.get("primary:ses_1")!.agySessionID).toBe(retried.sessionId)
+    } finally {
+      await runtime.dispose()
+      newSessionSpy.mockRestore()
+      forkSpy.mockRestore()
+      promptSpy.mockRestore()
+    }
+  })
+
+  it("keeps the prior mapping when fresh compaction session establishment fails", async () => {
+    const stored = new Map<string, AcpSessionRecord>()
+    const store: SessionStore = {
+      load: vi.fn().mockImplementation(async (keyID: string) => stored.get(keyID)),
+      save: vi.fn().mockImplementation(async (record: AcpSessionRecord) => { stored.set(record.keyID, record) }),
+      remove: vi.fn().mockResolvedValue(undefined),
+    }
+    const newSessionSpy = vi.spyOn(AcpConnection.prototype, "newSession")
+    const { fake } = spawnSpy("pong", { sessionCount: 8, distinctSessionIds: true })
+    const runtime = buildRuntime(fake, { store })
+    const sink = { onUpdate: (update: AcpUpdate): void => {} }
+    const u1: GeminiContent = { role: "user", parts: [{ text: "u1" }] }
+    const a1: GeminiContent = { role: "model", parts: [{ text: "a1" }] }
+    const cp: GeminiContent = { role: "user", parts: [{ text: "<conversation-checkpoint>\n<summary>old</summary>\n</conversation-checkpoint>" }] }
+    const u2: GeminiContent = { role: "user", parts: [{ text: "u2" }] }
+    try {
+      await (await runtime.startTurn({ key, modelId, contents: [u1, a1] }, sink)).done
+      const firstRecord = stored.get("primary:ses_1")!
+      newSessionSpy.mockRejectedValueOnce(new Error("session/new failed"))
+      await expect(runtime.startTurn({ key, modelId, contents: [cp, u2] }, sink)).rejects.toThrow(/session\/new failed/)
+      expect(stored.get("primary:ses_1")).toEqual(firstRecord)
+
+      const retried = await (await runtime.startTurn({ key, modelId, contents: [cp, u2] }, sink)).done
+      expect(retried.sessionId).not.toBe(firstRecord.agySessionID)
+      expect(newSessionSpy.mock.calls.length).toBe(3)
+    } finally {
+      await runtime.dispose()
+      newSessionSpy.mockRestore()
+    }
   })
 })
 

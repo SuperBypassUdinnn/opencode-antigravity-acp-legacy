@@ -93,8 +93,11 @@ function tosNotice(): AcpUpdate {
 
 const result: AcpTurnResult = { stopReason: "end_turn", usage }
 
-function synth(): SseSynthesizer {
-  const s = new SseSynthesizer({ modelId: "gemini-4-neon-high" })
+function synth(opts: { promptEstimateTokens?: number } = {}): SseSynthesizer {
+  const s = new SseSynthesizer({
+    modelId: "gemini-4-neon-high",
+    promptEstimateTokens: opts.promptEstimateTokens ?? 0,
+  })
   s.start()
   return s
 }
@@ -106,7 +109,7 @@ describe("SseSynthesizer", () => {
     s.onTurnDone(result)
     expect(s.chunks()).toEqual([
       `data: {"candidates":[{"index":0,"content":{"role":"model","parts":[{"text":"PONG"}]}}]}\n\n`,
-      `data: {"candidates":[{"index":0,"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":5,"totalTokenCount":17,"thoughtsTokenCount":2,"cachedContentTokenCount":1}}\n\n`,
+      `data: {"candidates":[{"index":0,"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":0,"candidatesTokenCount":5,"totalTokenCount":7,"thoughtsTokenCount":2,"cachedContentTokenCount":0}}\n\n`,
     ])
   })
 
@@ -139,17 +142,74 @@ describe("SseSynthesizer", () => {
     expect(frame.usageMetadata.thoughtsTokenCount).toBe(12)
   })
 
-  it("reports prompt-cache read tokens as cachedContentTokenCount in the usage frame", () => {
-    const s = synth()
+  it("derives prompt and cache from attributed occupancy and result proportions", () => {
+    const s = synth({ promptEstimateTokens: 10 })
+    s.markPromptWritten()
+    s.onUpdate(messageChunk("part"))
+    s.onUpdate(usageUpdate({ used: 1000, size: 1_048_576 }))
     s.onTurnDone({
       stopReason: "end_turn",
-      // Live spike 2026-12-25: agy 1.6.3 carries cachedReadTokens on a real
-      // turn (16169 of 20774 inputTokens; cached is a subset of prompt).
-      usage: { ...usage, inputTokens: 20774, cachedReadTokens: 16169, totalTokens: 21018 },
+      usage: { inputTokens: 10, outputTokens: 5, thoughtTokens: 2, cachedReadTokens: 30, cachedWriteTokens: 10, totalTokens: 57 },
     })
-    const frame = JSON.parse(s.chunks()[0]!.slice(5).slice(0, -2))
-    expect(frame.usageMetadata.cachedContentTokenCount).toBe(16169)
-    expect(frame.usageMetadata.promptTokenCount).toBe(20774)
+    const frame = JSON.parse(s.chunks().at(-1)!.slice(5).slice(0, -2))
+    expect(frame.usageMetadata).toEqual({
+      promptTokenCount: 1000,
+      candidatesTokenCount: 5,
+      totalTokenCount: 1007,
+      thoughtsTokenCount: 2,
+      cachedContentTokenCount: 600,
+    })
+  })
+
+  it("ignores cumulative multi-step totals and reports attributed occupancy", () => {
+    const s = synth({ promptEstimateTokens: 100 })
+    s.markPromptWritten()
+    s.onUpdate(messageChunk("working"))
+    s.onUpdate(usageUpdate({ used: 281_507, size: 1_048_576 }))
+    s.onTurnDone({
+      stopReason: "end_turn",
+      usage: { inputTokens: 0, outputTokens: 39_420, thoughtTokens: 7_853, cachedReadTokens: 12_678_526, cachedWriteTokens: 0, totalTokens: 12_725_799 },
+    })
+    const frame = JSON.parse(s.chunks().at(-1)!.slice(5).slice(0, -2))
+    expect(frame.usageMetadata).toEqual({
+      promptTokenCount: 281_507,
+      candidatesTokenCount: 39_420,
+      totalTokenCount: 281_507 + 39_420 + 7_853,
+      thoughtsTokenCount: 7_853,
+      cachedContentTokenCount: 281_507,
+    })
+  })
+
+  it("falls back to the prompt estimate without attributed occupancy", () => {
+    const s = synth({ promptEstimateTokens: 400 })
+    s.markPromptWritten()
+    s.onUpdate(messageChunk("ok"))
+    s.onTurnDone({
+      stopReason: "end_turn",
+      usage: { inputTokens: 12, outputTokens: 3, thoughtTokens: 1, cachedReadTokens: 9, cachedWriteTokens: 0, totalTokens: 25 },
+    })
+    const frame = JSON.parse(s.chunks().at(-1)!.slice(5).slice(0, -2))
+    expect(frame.usageMetadata.promptTokenCount).toBe(400)
+    // Spec 3.1 scales cache read against the resolved promptTokens (estimate fallback here):
+    // round(400 * 9 / (12 + 9)) = 171.
+    expect(frame.usageMetadata.cachedContentTokenCount).toBe(171)
+    expect(frame.usageMetadata.totalTokenCount).toBe(404)
+  })
+
+  it("falls back to estimate when attributed occupancy is zero and zeroes missing result usage", () => {
+    const s = synth({ promptEstimateTokens: 400 })
+    s.markPromptWritten()
+    s.onUpdate(messageChunk("ok"))
+    s.onUpdate(usageUpdate({ used: 0, size: 1_048_576 }))
+    s.onTurnDone({ stopReason: "end_turn" })
+    const frame = JSON.parse(s.chunks().at(-1)!.slice(5).slice(0, -2))
+    expect(frame.usageMetadata).toEqual({
+      promptTokenCount: 400,
+      candidatesTokenCount: 0,
+      totalTokenCount: 400,
+      thoughtsTokenCount: 0,
+      cachedContentTokenCount: 0,
+    })
   })
 
   it("tool call with two status updates emits exactly ONE narration line", () => {
@@ -197,8 +257,10 @@ describe("SseSynthesizer", () => {
     s.onTurnDone({ stopReason: "end_turn", usage: { inputTokens: 10, outputTokens: 13, thoughtTokens: 0, cachedReadTokens: 0, cachedWriteTokens: 0, totalTokens: 23 } })
     const usageFrames = s.chunks().filter((c) => c.includes("usageMetadata"))
     expect(usageFrames).toHaveLength(1)
-    // Token counters come from the turn result, not from usage_update.
-    expect(usageFrames[0]).toContain("totalTokenCount\":23")
+    // Attributed occupancy (800,000) drives prompt; output and thought come from the turn result.
+    expect(usageFrames[0]).toContain("totalTokenCount\":800013")
+    expect(usageFrames[0]).toContain("promptTokenCount\":800000")
+    expect(usageFrames[0]).toContain("cachedContentTokenCount\":0")
     expect(s.occupancy()).toEqual({ used: 800_000, size: 1_048_576 })
   })
 
@@ -207,7 +269,7 @@ describe("SseSynthesizer", () => {
     s.onUpdate({ sessionId: "s1", update: { sessionUpdate: "usage_update", inputTokens: 999, outputTokens: 999 } })
     s.onTurnDone({ stopReason: "end_turn", usage: { inputTokens: 10, outputTokens: 13, thoughtTokens: 0, cachedReadTokens: 0, cachedWriteTokens: 0, totalTokens: 23 } })
     const usageFrames = s.chunks().filter((c) => c.includes("usageMetadata"))
-    expect(usageFrames[0]).toContain("totalTokenCount\":23")
+    expect(usageFrames[0]).toContain("totalTokenCount\":13")
     expect(usageFrames[0]).not.toContain("totalTokenCount\":999")
   })
 
@@ -444,7 +506,7 @@ describe("SseSynthesizer", () => {
   })
 
   it("emits no narration in off mode", () => {
-    const s = new SseSynthesizer({ modelId: "gemini-4-neon-high", toolNarration: "off" })
+    const s = new SseSynthesizer({ modelId: "gemini-4-neon-high", promptEstimateTokens: 0, toolNarration: "off" })
     s.start()
     s.onUpdate(toolCall("echo test", "execute", "call_1"))
     s.onTurnDone(result)
@@ -461,7 +523,7 @@ describe("SseSynthesizer", () => {
   })
 
   it("keeps the per-status narration in full mode", () => {
-    const s = new SseSynthesizer({ modelId: "gemini-4-neon-high", toolNarration: "full" })
+    const s = new SseSynthesizer({ modelId: "gemini-4-neon-high", promptEstimateTokens: 0, toolNarration: "full" })
     s.start()
     s.onUpdate(toolCall("echo hi", "execute", "call_1"))
     s.onUpdate(toolCallUpdate("completed", "call_1", "echo hi"))
@@ -488,6 +550,7 @@ describe("SseSynthesizer tool-part gateway", () => {
     const observations: unknown[] = []
     const s = new SseSynthesizer({
       modelId: "gemini-4-neon-high",
+      promptEstimateTokens: 0,
       onToolObservation: (observation) => {
         observations.push(observation)
         return impl(observation)
@@ -558,7 +621,7 @@ describe("SseSynthesizer display mode", () => {
   })
 
   it("reports native display mode when constructed for native tool parts", () => {
-    const s = new SseSynthesizer({ modelId: "gemini-4-neon-high", displayMode: "native" })
+    const s = new SseSynthesizer({ modelId: "gemini-4-neon-high", promptEstimateTokens: 0, displayMode: "native" })
     s.start()
     expect(s.displayMode).toBe("native")
   })
@@ -566,6 +629,7 @@ describe("SseSynthesizer display mode", () => {
   it("in native mode a displayed tool call contributes no model text and never leaks raw input", async () => {
     const s = new SseSynthesizer({
       modelId: "gemini-4-neon-high",
+      promptEstimateTokens: 0,
       displayMode: "native",
       onToolObservation: async () => true,
     })
@@ -591,6 +655,7 @@ describe("SseSynthesizer display mode", () => {
   it("in native mode falls back to narration when the host refuses the reflection", async () => {
     const s = new SseSynthesizer({
       modelId: "gemini-4-neon-high",
+      promptEstimateTokens: 0,
       displayMode: "native",
       onToolObservation: async () => false,
     })

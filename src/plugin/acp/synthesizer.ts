@@ -1,9 +1,9 @@
 /**
  * Incremental SSE frame synthesis for ACP turns.
  *
- * Purpose: Convert AcpUpdate notifications and turn results into native generativelanguage SSE frames, delivered progressively.
- * Data & Logic Flow: onUpdate enqueues frames; onTurnDone closes with STOP frame; fail emits error frame then closes.
- * Key Components: SseSynthesizer class; start/onUpdate/onTurnDone/fail/stream/chunks; frame buffer; stream controller.
+ * Purpose: Convert AcpUpdate notifications and turn results into native generativelanguage SSE frames with occupancy-derived usage, delivered progressively.
+ * Data & Logic Flow: onUpdate enqueues frames and tracks attributed occupancy; onTurnDone resolves usage via resolveTurnUsage and closes with STOP frame; fail emits error frame then closes.
+ * Key Components: SseSynthesizer class; start/onUpdate/onTurnDone/fail/stream/chunks; frame buffer; stream controller; promptEstimateTokens; resolveTurnUsage.
  *
  * Purpose:
  *     Convert AcpUpdate notifications and the AcpTurnResult into native
@@ -23,7 +23,8 @@
  *     onUpdate() accumulates text/thought/narration/usage and enqueues one
  *     frame per notification into the shared buffer and, once a controller is
  *     attached by stream(), directly to the controller. onTurnDone(result)
- *     appends the final finishReason "STOP" frame carrying turn-result usage
+ *     appends the final finishReason "STOP" frame carrying occupancy-derived
+ *     prompt and scaled cache usage (falling back to promptEstimateTokens)
  *     and closes the stream. fail(error) appends a final error text part,
  *     logs a warning, and closes the stream. chunks() returns the buffered
  *     frames for the non-streaming :generateContent path.
@@ -36,6 +37,7 @@ import type { AcpTurnResult, AcpUpdate } from "./types"
 import type { AcpToolNarrationMode } from "./dialect"
 import { formatToolFailure, formatToolNarration, toolFailureStatus } from "./dialect"
 import type { AcpToolCallObservation } from "./ports"
+import { resolveTurnUsage } from "./turn-usage"
 import type { VerifiedWindow } from "./verified-window"
 
 // Format authority (one `data: ` JSON line per frame, the native
@@ -92,6 +94,7 @@ function asNumber(value: unknown): number | undefined {
 
 export class SseSynthesizer {
   private readonly modelId: string
+  private readonly promptEstimateTokens: number
   public readonly displayMode: "native" | "narration"
   private readonly onToolObservation: ((observation: AcpToolCallObservation) => Promise<boolean>) | undefined
   private frames: string[] = []
@@ -136,6 +139,7 @@ export class SseSynthesizer {
 
   constructor(opts: {
     modelId: string
+    promptEstimateTokens: number
     /**
      * "native" when the host exposes display-only tool parts (narration is
      * then gated on the gateway: displayed calls never enter model text, a
@@ -160,6 +164,7 @@ export class SseSynthesizer {
     onVerifiedWindow?: (modelId: string, window: VerifiedWindow) => void
   }) {
     this.modelId = opts.modelId
+    this.promptEstimateTokens = opts.promptEstimateTokens
     this.displayMode = opts.displayMode ?? "narration"
     this.toolNarration = opts.toolNarration ?? "summary"
     this.onToolObservation = opts.onToolObservation
@@ -383,7 +388,12 @@ export class SseSynthesizer {
     if (this.attributed && this.onVerifiedWindow) {
       this.onVerifiedWindow(this.modelId, { used: this.peakOccupancy.used, size: this.peakOccupancy.size })
     }
-    const resolved = result.usage ?? this.usage
+    const resolved = resolveTurnUsage({
+      modelId: this.modelId,
+      usage: result.usage ?? this.usage,
+      occupancy: this.attributed ? this.peakOccupancy : undefined,
+      promptEstimateTokens: this.promptEstimateTokens,
+    })
     // Gemini closes a stream with a finish-only chunk; repeating the turn text
     // here would make the SDK append the whole message a second time.
     const frame = {
@@ -394,15 +404,14 @@ export class SseSynthesizer {
         },
       ],
       usageMetadata: {
-        promptTokenCount: resolved.inputTokens,
+        promptTokenCount: resolved.promptTokens,
         candidatesTokenCount: resolved.outputTokens,
         totalTokenCount: resolved.totalTokens,
         thoughtsTokenCount: resolved.thoughtTokens,
-        // agy reports prompt-cache hits in the ACP turn result; surfacing them
-        // as Gemini's cachedContentTokenCount lets the host show the cache
-        // hit rate (cached tokens are a subset of promptTokenCount, the
-        // Gemini convention @ai-sdk/google maps to cacheRead).
-        cachedContentTokenCount: resolved.cachedReadTokens,
+        // Prompt comes from attributed usage_update occupancy (falling back to
+        // the outbound prompt estimate); cachedContentTokenCount is scaled from
+        // the turn result's cache-read share so cache never exceeds prompt.
+        cachedContentTokenCount: resolved.cachedContentTokens,
       },
     }
     this.enqueue(`data: ${JSON.stringify(frame)}\n\n`)

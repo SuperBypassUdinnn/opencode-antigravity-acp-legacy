@@ -195,18 +195,21 @@ try {
   }
 
   // Cached-context bridge: the synthetic agent reports cachedReadTokens=2 of
-  // inputTokens=3; the plugin's synthesized cachedContentTokenCount must reach
-  // OpenCode's stored assistant tokens as cache.read=2 (the sidebar input).
-  // Observed on OpenCode 2.1.2: `run --format json` has no step_finish event,
-  // so read the persisted message through the CLI's session export.
+  // inputTokens=3 with no occupancy update, so the plugin scales the cache
+  // share onto the outbound prompt estimate. The synthesized
+  // cachedContentTokenCount must reach OpenCode's stored assistant tokens as a
+  // positive finite cache.read; the exact count depends on the host prompt
+  // size. Observed on OpenCode 2.1.2: `run --format json` has no step_finish
+  // event, so read the persisted message through the CLI's session export.
   const exported = JSON.parse(
     (await run(["session", "export", sessionId, "--standalone"])).output,
   )
   const assistant = [...exported.messages].reverse().find((message) => message.type === "assistant")
   const storedTokens = assistant?.tokens
-  if (storedTokens?.cache?.read !== 2) {
+  const cacheRead = storedTokens?.cache?.read
+  if (typeof cacheRead !== "number" || !Number.isFinite(cacheRead) || cacheRead <= 0) {
     throw new Error(
-      `Expected packaged assistant tokens.cache.read=2 from cachedReadTokens=2, got ${JSON.stringify(storedTokens ?? null)}`,
+      `Expected packaged assistant tokens.cache.read to be a positive finite number derived from cachedReadTokens=2, got ${JSON.stringify(storedTokens ?? null)}`,
     )
   }
   console.log("PASS packaged assistant tokens carry cached context tokens from agy usage")

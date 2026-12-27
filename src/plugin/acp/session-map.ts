@@ -1,6 +1,6 @@
-// Purpose: Bounded handoff primitives and the AcpSessionMap planning delta/fork/replayFresh turns and committing session state.
-// Data & Logic Flow: boundedPrefixBlocks trims blocks newest-to-oldest within the budget; planTurn computes the fingerprint LCP and returns a plan.
-// Key Components: BOUNDED_HANDOFF_BUDGET_BYTES, CHECKPOINT_CARVE_OUT_CHARS, blockBytes, utf8TrimToBytes, boundedPrefixBlocks, TurnPlan, AcpSessionMap.
+// Purpose: Bounded handoff primitives and the AcpSessionMap planning delta/fork/replayFresh/freshCompaction turns and committing session state.
+// Data & Logic Flow: boundedPrefixBlocks trims blocks newest-to-oldest within the budget; planTurn checks for a new leading compaction checkpoint, then computes the fingerprint LCP and returns a plan.
+// Key Components: BOUNDED_HANDOFF_BUDGET_BYTES, CHECKPOINT_CARVE_OUT_CHARS, COMPACTION_CHECKPOINT_TAG, isCompactionCheckpoint, blockBytes, utf8TrimToBytes, boundedPrefixBlocks, TurnPlan, AcpSessionMap.
 
 import type { AcpContentBlock } from "./types"
 
@@ -19,6 +19,16 @@ export const BOUNDED_HANDOFF_BUDGET_BYTES = 32_000
 
 /** Characters of the handoff budget reserved for compaction checkpoints. */
 export const CHECKPOINT_CARVE_OUT_CHARS = 16_000
+
+/** Leading tag marking an OpenCode compaction checkpoint user message. */
+export const COMPACTION_CHECKPOINT_TAG = "<conversation-checkpoint>"
+
+/** Returns true when a user content block begins with a compaction checkpoint tag. */
+export function isCompactionCheckpoint(content: GeminiContent): boolean {
+  if (content.role !== "user") return false
+  const firstText = content.parts.find((part) => typeof part.text === "string")?.text
+  return firstText !== undefined && firstText.trimStart().startsWith(COMPACTION_CHECKPOINT_TAG)
+}
 
 /** UTF-8 byte size of one content block. */
 export function blockBytes(block: AcpContentBlock): number {
@@ -138,6 +148,7 @@ export type TurnPlan =
   | { kind: "delta"; promptBlocks: AcpContentBlock[]; sentCount: number }
   | { kind: "forkAndContinue"; forkFrom: string; promptBlocks: AcpContentBlock[] }
   | { kind: "replayFresh"; promptBlocks: AcpContentBlock[]; prefixBlocks: AcpContentBlock[] }
+  | { kind: "freshCompaction"; promptBlocks: AcpContentBlock[] }
 
 export class AcpSessionMap {
   private readonly sessions = new Map<string, MappedSession>()
@@ -145,6 +156,12 @@ export class AcpSessionMap {
   planTurn(key: string, contents: GeminiContent[]): TurnPlan {
     const mapped = this.sessions.get(key)
     const fingerprints = contents.map(contentFingerprint)
+
+    const checkpoint =
+      contents.length > 0 && contents[0] !== undefined && isCompactionCheckpoint(contents[0])
+    if (checkpoint && (mapped === undefined || mapped.fingerprints[0] !== fingerprints[0])) {
+      return { kind: "freshCompaction", promptBlocks: geminiPartsToAcpBlocks(partsOf(contents)) }
+    }
 
     // first turn (no mapping) -> delta with all contents
     if (!mapped) {
