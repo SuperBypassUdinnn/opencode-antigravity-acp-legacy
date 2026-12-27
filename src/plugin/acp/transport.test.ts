@@ -492,7 +492,30 @@ describe("AcpTransport", () => {
     const text = await res.text()
     const frames = text.split("\n\n").filter((line) => line.length > 0)
     const last = JSON.parse(frames[frames.length - 1]!.slice(5))
+    expect(last.usageMetadata.promptTokenCount).toBe(1)
+    expect(last.usageMetadata.cachedContentTokenCount).toBe(0)
     expect(last.usageMetadata.totalTokenCount).toBe(2)
+    await transport.dispose()
+  })
+
+  it("derives promptTokenCount from the outbound prompt estimate when no occupancy arrives", async () => {
+    const transport = new AcpTransport({
+      config: { ...spawnOpts(), idleMs: 5000, permissionFallback: "deny" },
+      cwd: "/tmp/agy-acp-transport-test",
+      spawnProcess: () => createFakeAgy("pong"),
+    })
+    const res = await post(transport, "gemini-4-neon-high", {
+      contents: contents("ping"),
+      systemInstruction: { parts: [{ text: "abcd" }] },
+    })
+    expect(res.status).toBe(200)
+    const text = await res.text()
+    const frames = text.split("\n\n").filter((line) => line.length > 0)
+    const last = JSON.parse(frames.at(-1)!.slice(5))
+    expect(last.usageMetadata.promptTokenCount).toBe(2)
+    expect(last.usageMetadata.cachedContentTokenCount).toBe(0)
+    expect(last.usageMetadata.candidatesTokenCount).toBe(1)
+    expect(last.usageMetadata.totalTokenCount).toBe(3)
     await transport.dispose()
   })
 

@@ -68,7 +68,7 @@ src/
     │   ├── prompt-policy.ts         # trims OpenCode-only guidance, appends agy overlay
     │   ├── runtime.ts               # AcpRuntime: turn loop, session map, serialization queue
     │   ├── session-map.ts           # AcpSessionMap: prefix-aware commit on success
-    │   ├── synthesizer.ts           # AcpSynthesizer: SSE frame delivery, tool observations
+    │   ├── synthesizer.ts           # AcpSynthesizer: SSE frames, occupancy-derived usage, tool observations
     │   ├── tool-display.ts          # native tool parts vs text narration mapping
     │   ├── transport.ts             # AcpTransport: SSE fetch to agy acp
     │   ├── testing/fake-agy.ts      # fake agy for integration tests
@@ -315,9 +315,14 @@ family id composes with the selected variant tier into agy's tiered wire id
 (`gemini-4-neon` + `high` becomes `gemini-4-neon-high`), falling back to the
 base id when agy rejects the tiered one; `x-opencode-model-variant` carries the
 selected variant (authoritative) with the request body thinking config as
-fallback. The final SSE usage frame mirrors agy's `cachedReadTokens` as Gemini
-`cachedContentTokenCount`, so `@ai-sdk/google` reports cache reads and the
-OpenCode sidebar shows the prompt-cache hit rate. When a turn carrying both
+fallback. The final SSE usage frame derives `promptTokenCount` from the
+attributed `usage_update` occupancy (clamped to the base model window), falling
+back to an outbound prompt estimate computed from the system prompt and
+contents. `cachedContentTokenCount` is scaled from the turn result's cache-read
+share over input plus cache read and write so cache never exceeds prompt; output
+and thought counts remain the turn totals and `totalTokenCount` is their sum.
+Cumulative multi-step agy totals are not emitted, while `usage_update` still
+feeds verified-window persistence. When a turn carrying both
 `systemPrompt.append` and mirrored MCP servers fails with
 `RESOURCE_EXHAUSTED`/429 before any update reaches the sink, the runtime degrades
 once to an append-free session for that key and retries the turn transparently.

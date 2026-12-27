@@ -3,8 +3,8 @@
  * assembly, and early response return.
  *
  * Purpose: Parse ACP fetch requests, resolve session key from headers, delegate to AcpRuntime.startTurn, stream the response.
- * Data & Logic Flow: fetch parses path/body/headers, resolves identity, builds SseSynthesizer, starts turn, returns stream.
- * Key Components: AcpTransport, AcpTransportConfig, fetch, systemPromptText, createMemorySessionStore.
+ * Data & Logic Flow: fetch parses path/body/headers, resolves identity, estimates outbound prompt tokens, builds SseSynthesizer, starts turn, returns stream.
+ * Key Components: AcpTransport, AcpTransportConfig, fetch, systemPromptText, estimatePromptTokens, createMemorySessionStore.
  *
  * Purpose:
  *     Parse an incoming `models/<id>:streamGenerateContent` (or
@@ -15,7 +15,8 @@
  *     "text/event-stream" })` as soon as the turn handle is available --
  *     before the turn completes. `handle.done` then runs
  *     `synthesizer.onTurnDone(result)` (final `finishReason: "STOP"` frame
- *     carrying agy's turn-result usage) or `synthesizer.fail(error)` on
+ *     carrying occupancy-derived prompt and scaled cache usage) or
+ *     `synthesizer.fail(error)` on
  *     failure, so a mid-turn failure is delivered inside the stream and the
  *     stream closes. The non-streaming `:generateContent` path awaits
  *     `handle.done` and assembles the buffered `chunks()` into one JSON
@@ -34,12 +35,14 @@
  *
  * Key Components:
  *     AcpTransport class, AcpTransportConfig, fetch(), systemPromptText(),
- *     createMemorySessionStore(), emptyMcpCatalog.
+ *     estimatePromptTokens() (outbound fallback estimate passed to
+ *     SseSynthesizer), createMemorySessionStore(), emptyMcpCatalog.
  */
 import { AcpRuntime } from "./runtime"
 import type { ChildRegistry } from "./child-registry"
 import type { AcpConnection, SpawnAcpProcess } from "./connection"
 import { SseSynthesizer } from "./synthesizer"
+import { estimatePromptTokens } from "./turn-usage"
 import type { AcpToolNarrationMode } from "./dialect"
 import type { GeminiContent } from "./session-map"
 import { createOpencodeSessionIdentity, requestKindFromHeader } from "./host/opencode-session-identity"
@@ -421,8 +424,10 @@ export class AcpTransport {
     const headless = headers.get("x-opencode-client") === null || this.config.formsAvailable === false
 
     const toolParts = this.config.toolParts
+    const promptEstimateTokens = estimatePromptTokens(systemPrompt, contents)
     const synthesizer = new SseSynthesizer({
       modelId,
+      promptEstimateTokens,
       displayMode: synthesizerDisplayMode(toolParts),
       toolNarration: this.config.toolNarration ?? "summary",
       // Tool parts need the OpenCode session the turn belongs to; without the
