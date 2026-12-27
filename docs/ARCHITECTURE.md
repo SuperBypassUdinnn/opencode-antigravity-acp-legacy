@@ -200,7 +200,13 @@ per function, persist separate ACP sessions, execute no tools, and fail locally
 without provider or profile fallback when `acp_aux_requests` is `skip`. The
 `AuxiliaryToolGuard` enforces tool-free auxiliary turns (S7 mechanism).
 
-### 10. Config v2 provenance
+### 10. Doctor report pagination
+
+The dashboard renders long doctor reports with non-letter pagination actions,
+so callers move between pages with explicit next/previous controls instead of
+relying on a host that maps letter keys to pages.
+
+### 12. Config v2 provenance
 
 `loadConfigState` parses each present key against its registry schema, merges
 defaults then user then project, skips user-only keys from project config, and
@@ -209,7 +215,7 @@ reports diagnostics (`invalid-json`, `invalid-value`, `legacy-key`,
 `profile-limit-exceeded`) without auto-rewriting. Explicit writes go through
 `writeUserConfig` (atomic rename, mode `0600`, `0700` backup dir).
 
-### 11. Connection setup cap
+### 13. Connection setup cap
 
 `AcpConnection.spawn` bounds the initialize handshake with an abortable
 `SETUP_TIMEOUT_MS` (60 seconds). The same cap covers session establishment:
@@ -217,7 +223,7 @@ reports diagnostics (`invalid-json`, `invalid-value`, `legacy-key`,
 `requestCapped`, which applies the 60-second timeout and kills the agy child on
 timeout so a stalled setup cannot leave an orphaned process.
 
-### 12. Headless question delivery
+### 14. Headless question delivery
 
 agy 1.6.0 emits `ask_question` as a tool call plus an `elicitation/create`. In
 headless turns the plugin rejects the elicitation (no client to answer it), and
@@ -241,7 +247,7 @@ client that never rendered the created form previously hung the whole turn). An
 ordinary user cancellation still answers `cancel` so agy skips the question
 tool.
 
-### 13. Deid outbound masking and inbound restore
+### 15. Deid outbound masking and inbound restore
 
 When `acp_deid_integration` is enabled and `detectVault` finds a deid vault,
 `ProfileRuntimeManager.createStack` runs `createDeidActivation` before
@@ -273,7 +279,7 @@ file at `<stateDir>/logs/diagnostics.log` (directory 0700, file 0600). Every
 are both disabled, so production incidents stay diagnosable; the sink never
 throws, and a failed append or an unusable directory is dropped silently.
 
-### 14. Invariant guardrails (tool exposure)
+### 16. Invariant guardrails (tool exposure)
 
 `src/plugin/expose/**` performs no permission handling and registers no native inference surface (`ctx.tool.transform`, `ctx.aisdk`, provider-stream hooks); `session/request_permission` is handled only through the gateway in `src/plugin/acp/runtime.ts`, `AUX_PERMISSIONS_DENY` covers `mcp(*)` for auxiliary sessions, and the aggregator error path fails with a bounded CapabilityError instead of hanging (the I6 guardrail asserts a 9-14 s window under a 15 s vitest timeout).
 

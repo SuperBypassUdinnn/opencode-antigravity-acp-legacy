@@ -1140,6 +1140,79 @@ describe("showDoctor", () => {
     expect(rpc.migrate).not.toHaveBeenCalled()
     expect(optionsOf<{ title: string; variant?: string }>(ui.toast.show).variant).toBe("info")
   })
+
+  it("paginates long doctor reports with non-letter footer actions, keeps staleness, and resets to page 1 on ctrl+r refresh", async () => {
+    const longReport = (prefix: string) => ({
+      ...(fullDoctorReport() as Record<string, unknown>),
+      legacyArtifacts: Array.from({ length: 18 }, (_, i) => `${prefix}-artifact-${i + 1}`),
+    })
+    let tick = now
+    const { ctx, ui, rpc } = makeContext({
+      rpc: {
+        doctor: vi.fn()
+          .mockResolvedValueOnce(longReport("v1"))
+          .mockResolvedValueOnce(longReport("v2")),
+      },
+      now: () => tick,
+    })
+
+    const seenActions: Array<Array<{ title: string; bind: string; selection?: string }>> = []
+    const seenTitles: string[] = []
+    ui.dialog.select
+      .mockImplementationOnce(async (opts: { title: string; options: { title: string }[]; actions?: Array<{ title: string; bind: string; selection?: string; onTrigger: () => void }> }) => {
+        seenTitles.push(opts.title)
+        expect(opts.options.map((o) => o.title)).toEqual(["Open Settings", "Open Migrate", "Close"])
+        seenActions.push((opts.actions ?? []).map(({ title, bind, selection }) => ({ title, bind, selection })))
+        opts.actions?.find((a) => a.bind === "ctrl+down")?.onTrigger()
+        return undefined
+      })
+      .mockImplementationOnce(async (opts: { title: string; actions?: Array<{ title: string; bind: string; selection?: string; onTrigger: () => void }> }) => {
+        seenTitles.push(opts.title)
+        seenActions.push((opts.actions ?? []).map(({ title, bind, selection }) => ({ title, bind, selection })))
+        tick = now + 5_000
+        opts.actions?.find((a) => a.bind === "ctrl+r")?.onTrigger()
+        return undefined
+      })
+      .mockImplementationOnce(async (opts: { title: string; actions?: Array<{ title: string; bind: string; selection?: string; onTrigger: () => void }> }) => {
+        seenTitles.push(opts.title)
+        seenActions.push((opts.actions ?? []).map(({ title, bind, selection }) => ({ title, bind, selection })))
+        return "close"
+      })
+
+    await showDoctor(ctx)
+
+    // Paging does not re-call rpc.doctor; only ctrl+r refreshes.
+    expect(rpc.doctor).toHaveBeenCalledTimes(2)
+    expect(ui.dialog.show).toHaveBeenCalledTimes(3)
+    expect(ui.dialog.clear).toHaveBeenCalledTimes(2)
+    expect(seenTitles).toEqual(["Doctor (1/3)", "Doctor (2/3)", "Doctor (1/3)"])
+    expect(seenActions[0]).toEqual([
+      { title: "Refresh", bind: "ctrl+r", selection: "none" },
+      { title: "Next", bind: "ctrl+down", selection: "none" },
+    ])
+    expect(seenActions[1]).toEqual([
+      { title: "Refresh", bind: "ctrl+r", selection: "none" },
+      { title: "Previous", bind: "ctrl+up", selection: "none" },
+      { title: "Next", bind: "ctrl+down", selection: "none" },
+    ])
+
+    const page1 = renderedText((ui.dialog.show.mock.calls[0]?.[0] as () => unknown)())
+    const page2 = renderedText((ui.dialog.show.mock.calls[1]?.[0] as () => unknown)())
+    const refreshed = renderedText((ui.dialog.show.mock.calls[2]?.[0] as () => unknown)())
+    expect(page1).toContain("v1-artifact-1")
+    expect(page1).not.toContain("v1-artifact-9")
+    expect(page1).toContain("static until refreshed.")
+    expect(page1).toContain(new Date(now).toISOString())
+    expect(page1).toContain("Page 1 of 3")
+    expect(page2).toContain("v1-artifact-9")
+    expect(page2).toContain("v1-artifact-18")
+    expect(page2).toContain("static until refreshed.")
+    expect(page2).toContain(new Date(now).toISOString())
+    expect(page2).toContain("Page 2 of 3")
+    expect(refreshed).toContain("v2-artifact-1")
+    expect(refreshed).toContain(new Date(now + 5_000).toISOString())
+    expect(refreshed).toContain("Page 1 of 3")
+  })
 })
 
 describe("showMigrate", () => {

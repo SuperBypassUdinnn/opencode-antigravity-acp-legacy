@@ -34,6 +34,7 @@ import { AcpTransport, type AcpTransportConfig } from "../src/plugin/acp/transpo
 import { SpawnAcpProcess, type AcpProcess } from "../src/plugin/acp/connection"
 import { createOpencodeSessionIdentity } from "../src/plugin/acp/host/opencode-session-identity"
 import { createOpencodeMcpCatalog } from "../src/plugin/acp/host/opencode-mcp-catalog"
+import { createOpencodePermissionGateway } from "../src/plugin/acp/host/opencode-permission-gateway"
 import { mapElicitationSchema } from "../src/plugin/acp/elicitation"
 import type { AcpSessionKey, AcpSessionRecord, AcpUpdate, AcpPermissionRequest, FormGateway, PermissionGateway, SessionStore } from "../src/plugin/acp/ports"
 import { AcpRuntime } from "../src/plugin/acp/runtime"
