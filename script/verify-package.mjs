@@ -158,14 +158,21 @@ console.log("PASS NodeNext package declarations and consumer: " + declarations.l
   console.log(run(process.execPath, [declarationCheck], consumer).trim())
 
   let binary = process.env.OPENCODE_BIN
+  let requested = ""
   if (!binary) {
+    // Resolve the newest published CLI so CI verifies the packaged plugin
+    // against the current OpenCode release, not a frozen version. Set
+    // OPENCODE_CLI_VERSION to pin one (semver) for reproducible runs.
+    requested = process.env.OPENCODE_CLI_VERSION?.trim() || run("npm", ["view", "@opencode/cli", "version"], cli).trim()
+    assert.match(requested, /^\d+\.\d+\.\d+(?:[-+][\w.-]+)?$/, `Resolved OpenCode CLI version is not semver: ${requested}`)
+    console.log(`OpenCode CLI runtime: ${requested}`)
     writeFileSync(join(cli, "package.json"), JSON.stringify({ name: "antigravity-cli-runtime", private: true }))
-    console.log(run("npm", ["install", "--ignore-scripts", "--no-audit", "--no-fund", "--save-exact", "@opencode/cli@2.1.2"], cli).trim())
+    console.log(run("npm", ["install", "--ignore-scripts", "--no-audit", "--no-fund", "--save-exact", `@opencode/cli@${requested}`], cli).trim())
     // The package postinstall creates this executable even when npm did not
     // create a .bin link before the executable existed.
     const cliPackage = join(cli, "node_modules", "@opencode", "cli")
     const cliManifest = JSON.parse(readFileSync(join(cliPackage, "package.json"), "utf8"))
-    assert.equal(cliManifest.version, "2.1.2")
+    assert.equal(cliManifest.version, requested)
     run(process.execPath, [join(cliPackage, "postinstall.mjs")], cli)
     const entry = typeof cliManifest.bin === "string" ? cliManifest.bin : cliManifest.bin?.opencode
     assert(entry, "@opencode/cli is missing its opencode executable")
@@ -173,7 +180,13 @@ console.log("PASS NodeNext package declarations and consumer: " + declarations.l
   } else {
     binary = resolve(binary)
   }
-  assert.match(run(binary, ["--version"]).trim(), /^(?:opencode\s+)?v?2\.1\.2$/, "Packaging coverage requires the actual OpenCode 2.1.2 runtime")
+  const versionLine = run(binary, ["--version"]).trim()
+  if (requested) {
+    const expected = requested.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+    assert.match(versionLine, new RegExp(`^(?:opencode\\s+)?v?${expected}$`), `Packaging coverage requires the actual OpenCode ${requested} runtime`)
+  } else {
+    assert.match(versionLine, /^(?:opencode\s+)?v?\d+\.\d+\.\d+/, "OPENCODE_BIN must resolve to a real opencode executable")
+  }
   console.log(run(process.execPath, [join(root, "script", "test-opencode-package.mjs"), installed], consumer, {
     OPENCODE_BIN: binary,
   }).trim())

@@ -1,7 +1,7 @@
 {
     "name": "opencode-antigravity-acp",
     "version": "3.0.0",
-    "description": "ACP-only Google Antigravity provider for OpenCode: profile-isolated agy inference, quota, and profile dashboard",
+    "description": "ACP-only Google Antigravity provider for OpenCode: profile-isolated agy inference, quota, deid secret masking, question forms, and profile dashboard",
     "main": "./dist/index.js",
     "types": "./dist/index.d.ts",
     "exports": {

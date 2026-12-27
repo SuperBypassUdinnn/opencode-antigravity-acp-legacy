@@ -14,12 +14,14 @@ import { tmpdir } from "node:os"
 import { dirname, join, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 
-// Runtime packaging check for OpenCode 2.1.2 with the ACP-only plugin. It uses
-// a synthetic ACP agent and isolated config/data/state/home directories; no
-// real credentials are read or copied.
+// Runtime packaging check for the OpenCode V2 CLI with the ACP-only plugin. The
+// caller (script/verify-package.mjs) resolves the newest published CLI; any V2
+// runtime works. It uses a synthetic ACP agent and isolated config/data/state/
+// home directories; no real credentials are read or copied.
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..")
 const binary = process.env.OPENCODE_BIN ?? "opencode"
+let runtimeLabel = "OpenCode"
 const packagePath = resolve(process.argv[2] ?? root)
 const distEntry = join(packagePath, "dist", "index.js")
 if (!existsSync(distEntry)) {
@@ -145,6 +147,7 @@ try {
     throw new Error(`Expected OpenCode V2, got ${version.output.trim()}`)
   }
   console.log(`Runtime: ${version.output.trim()}`)
+  runtimeLabel = version.output.trim()
 
   const catalog = await run(["models", "--standalone"])
   const modelIDs = catalog.output
@@ -171,7 +174,10 @@ try {
     "--format",
     "json",
     "--model",
-    "antigravity-acp/gemini-4-neon#high",
+    // A model that is also available on the free account (proven live by
+    // free-tier sessions), so the packaged round trip exercises a wire id the
+    // plugin actually maps for free users.
+    "antigravity-acp/gemini-helium#high",
     "--session",
     sessionId,
     prompt,
@@ -191,8 +197,8 @@ try {
   // Cached-context bridge: the synthetic agent reports cachedReadTokens=2 of
   // inputTokens=3; the plugin's synthesized cachedContentTokenCount must reach
   // OpenCode's stored assistant tokens as cache.read=2 (the sidebar input).
-  // `run --format json` on OpenCode 2.1.2 has no step_finish event, so read the
-  // persisted message through the CLI's session export.
+  // Observed on OpenCode 2.1.2: `run --format json` has no step_finish event,
+  // so read the persisted message through the CLI's session export.
   const exported = JSON.parse(
     (await run(["session", "export", sessionId, "--standalone"])).output,
   )
@@ -246,9 +252,12 @@ try {
   if (authenticate?.params?.methodId !== "oauth-personal") {
     throw new Error("ACP authenticate did not select the oauth-personal method")
   }
-  const setModel = rpcs.find((record) => record.method === "session/set_model")
-  if (setModel?.params?.modelId !== "gemini-4-neon-high") {
-    throw new Error(`Unexpected ACP model selection: ${JSON.stringify(setModel?.params)}`)
+  // The host may bind the session's default model (first variant) before the
+  // requested variant lands, so assert the requested wire model id was
+  // selected at least once instead of inspecting only the first set_model.
+  const setModels = rpcs.filter((record) => record.method === "session/set_model")
+  if (!setModels.some((record) => record.params?.modelId === "gemini-helium-high")) {
+    throw new Error(`ACP model selection never reached gemini-helium-high: ${JSON.stringify(setModels.map((record) => record.params))}`)
   }
   const setConfig = rpcs.find(
     (record) => record.method === "session/set_config_option"
@@ -304,7 +313,7 @@ try {
     }
   }
 
-  console.log("PASS packaged plugin loaded by OpenCode 2.1.2 and completed the ACP turn")
+  console.log(`PASS packaged plugin loaded by OpenCode ${runtimeLabel} and completed the ACP turn`)
 } catch (error) {
   console.error(error instanceof Error ? error.message : String(error))
   process.exitCode = 1
