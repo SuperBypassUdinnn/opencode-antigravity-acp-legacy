@@ -192,4 +192,56 @@ describe("createOpencodeToolPartGateway", () => {
       input: undefined,
     })
   })
+
+  it("attaches diff metadata when a completed edit-family call includes diff blocks", async () => {
+    const api = recordingAPI()
+    const { result } = reflect(
+      {
+        toolCallId: "call_diff",
+        name: "edit_file",
+        status: "completed",
+        content: [{ type: "diff", path: "src/a.ts", oldText: "old\n", newText: "new\n" }],
+      },
+      api,
+    )
+    expect(await result).toBe(true)
+    const completeInput = api.calls.find((call) => call.method === "complete")?.input as Record<string, unknown>
+    const files = (completeInput.metadata as { files: Array<Record<string, unknown>> }).files
+    expect(files[0]).toMatchObject({
+      type: "update",
+      relativePath: "src/a.ts",
+      filePath: "src/a.ts",
+      additions: 1,
+      deletions: 1,
+    })
+    expect(String(files[0]?.patch)).toContain("@@")
+    expect(String(files[0]?.patch)).toContain("+new")
+  })
+
+  it("omits metadata when a completed edit-family call has no diff blocks", async () => {
+    const api = recordingAPI()
+    const { result } = reflect(
+      { toolCallId: "call_nodiff", name: "edit_file", status: "completed", content: [{ type: "text", text: "ok" }] },
+      api,
+    )
+    expect(await result).toBe(true)
+    const completeInput = api.calls.find((call) => call.method === "complete")?.input as Record<string, unknown>
+    expect("metadata" in completeInput).toBe(false)
+  })
+
+  it("omits metadata for non-edit tools even if a diff block is present", async () => {
+    const api = recordingAPI()
+    const { result } = reflect(
+      {
+        toolCallId: "call_cmd",
+        name: "run_command",
+        status: "completed",
+        content: [{ type: "diff", path: "src/a.ts", oldText: "old\n", newText: "new\n" }],
+      },
+      api,
+    )
+    expect(await result).toBe(true)
+    const completeInput = api.calls.find((call) => call.method === "complete")?.input as Record<string, unknown>
+    expect("metadata" in completeInput).toBe(false)
+  })
 })

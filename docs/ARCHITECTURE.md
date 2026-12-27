@@ -205,6 +205,14 @@ exposes the tool-part capability; otherwise narration mode
 (`summary`/`full`/`off`) per `acp_tool_narration`. The mapping table affects
 display only and never forwards OpenCode tool definitions into agy.
 
+For completed edit-family tool calls (`diff: true` in `AGY_TO_NATIVE`), the
+tool-part gateway calls `buildDiffMetadata` to construct `metadata.files[]`
+(`type`, `relativePath`, `filePath`, `patch`, `additions`, `deletions`) from
+agy's `{ type: "diff", path, oldText?, newText? }` content blocks as a
+whole-file single-hunk unified diff. When agy sends no usable diff block (or the
+tool is not in the edit family), `complete()` runs without `metadata` so
+nothing is fabricated. The narration fallback is unchanged.
+
 ### 9. Auxiliary session isolation
 
 `title`, `compaction`, and `generate` requests run in isolated agy ACP sessions

@@ -4,6 +4,7 @@
 
 import { describe, expect, it } from "vitest"
 import {
+  buildDiffMetadata,
   extractDiffs,
   mapToolForDisplay,
   normalizeTodoStatus,
@@ -192,5 +193,120 @@ describe("toolEventMetadata", () => {
 
   it("defaults the status to in_progress and the name to tool", () => {
     expect(toolEventMetadata({ toolCallId: "call_1" })).toEqual({ name: "tool", status: "in_progress" })
+  })
+})
+
+describe("buildDiffMetadata", () => {
+  it("builds an update unified patch with exact counts for a modified file", () => {
+    const meta = buildDiffMetadata({
+      toolCallId: "call_1",
+      name: "edit_file",
+      status: "completed",
+      content: [{ type: "diff", path: "src/a.ts", oldText: "alpha\nbeta\n", newText: "alpha\ngamma\ndelta\n" }],
+    })
+    expect(meta).toEqual({
+      files: [
+        {
+          type: "update",
+          relativePath: "src/a.ts",
+          filePath: "src/a.ts",
+          patch: "--- a/src/a.ts\n+++ b/src/a.ts\n@@ -1,2 +1,3 @@\n-alpha\n-beta\n+alpha\n+gamma\n+delta",
+          additions: 3,
+          deletions: 2,
+        },
+      ],
+    })
+  })
+
+  it("builds an add unified patch when oldText is absent", () => {
+    const meta = buildDiffMetadata({
+      toolCallId: "call_2",
+      name: "edit_file",
+      status: "completed",
+      content: [{ type: "diff", path: "src/b.ts", newText: "one\n" }],
+    })
+    expect(meta).toEqual({
+      files: [
+        {
+          type: "add",
+          relativePath: "src/b.ts",
+          filePath: "src/b.ts",
+          patch: "--- /dev/null\n+++ b/src/b.ts\n@@ -0,0 +1,1 @@\n+one",
+          additions: 1,
+          deletions: 0,
+        },
+      ],
+    })
+  })
+
+  it("returns undefined when there are no diff blocks or no path", () => {
+    expect(buildDiffMetadata({ toolCallId: "call_3", name: "edit_file", status: "completed" })).toBeUndefined()
+    expect(
+      buildDiffMetadata({
+        toolCallId: "call_4",
+        name: "edit_file",
+        status: "completed",
+        content: [{ type: "diff", oldText: "a\n", newText: "b\n" }],
+      }),
+    ).toBeUndefined()
+    expect(
+      buildDiffMetadata({
+        toolCallId: "call_5",
+        name: "edit_file",
+        status: "completed",
+        content: [{ type: "diff", path: "src/c.ts" }],
+      }),
+    ).toBeUndefined()
+  })
+
+  it("falls back to the raw input path when the diff block has none", () => {
+    const meta = buildDiffMetadata({
+      toolCallId: "call_7",
+      name: "edit_file",
+      status: "completed",
+      rawInput: { path: "src/from-input.ts", old_str: "a", new_str: "b" },
+      content: [{ type: "diff", oldText: "a\n", newText: "b\n" }],
+    })
+    expect(meta?.files[0]).toMatchObject({
+      type: "update",
+      relativePath: "src/from-input.ts",
+      additions: 1,
+      deletions: 1,
+    })
+  })
+
+  it("uses zero-start hunk ranges when a diff side is empty", () => {
+    const emptied = buildDiffMetadata({
+      toolCallId: "call_8",
+      name: "edit_file",
+      status: "completed",
+      content: [{ type: "diff", path: "src/c.ts", oldText: "a\n" }],
+    })
+    expect(emptied?.files[0]?.patch).toContain("@@ -1,1 +0,0 @@")
+    expect(emptied?.files[0]).toMatchObject({ type: "update", additions: 0, deletions: 1 })
+    const emptyAdd = buildDiffMetadata({
+      toolCallId: "call_9",
+      name: "edit_file",
+      status: "completed",
+      content: [{ type: "diff", path: "src/d.ts", newText: "" }],
+    })
+    expect(emptyAdd?.files[0]?.patch).toContain("@@ -0,0 +0,0 @@")
+    expect(emptyAdd?.files[0]).toMatchObject({ type: "add", additions: 0, deletions: 0 })
+  })
+
+  it("preserves content order for multiple diff blocks", () => {
+    const meta = buildDiffMetadata({
+      toolCallId: "call_6",
+      name: "edit_file",
+      status: "completed",
+      content: [
+        { type: "diff", path: "src/first.ts", oldText: "a", newText: "b" },
+        { type: "diff", path: "src/second.ts", newText: "c" },
+      ],
+    })
+    expect(meta?.files.map((f) => [f.relativePath, f.type])).toEqual([
+      ["src/first.ts", "update"],
+      ["src/second.ts", "add"],
+    ])
   })
 })

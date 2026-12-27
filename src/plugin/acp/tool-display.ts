@@ -122,6 +122,76 @@ export function extractDiffs(content: AcpToolCallObservation["content"] | undefi
   return texts.length > 0 ? texts : undefined
 }
 
+export interface ToolDiffFile {
+  type: "add" | "update"
+  relativePath: string
+  filePath: string
+  patch: string
+  additions: number
+  deletions: number
+}
+
+export interface ToolDiffMetadata {
+  files: ToolDiffFile[]
+}
+
+function splitDiffLines(text: string): string[] {
+  if (text.length === 0) return []
+  const normalized = text.endsWith("\n") ? text.slice(0, -1) : text
+  return normalized.length === 0 ? [] : normalized.split("\n")
+}
+
+/**
+ * Build TUI `parseApplyPatchFiles`-compatible metadata from ACP diff content
+ * blocks (`{ type: "diff", path, oldText?, newText? }`). The path comes from
+ * the diff block, falling back to the raw input's `path` field (spec 5.2 #2).
+ * Returns `undefined` when no usable diff block is present so nothing is
+ * fabricated.
+ */
+export function buildDiffMetadata(observation: AcpToolCallObservation): ToolDiffMetadata | undefined {
+  const content = observation.content
+  if (!content || content.length === 0) return undefined
+  const fallbackPath = typeof observation.rawInput?.path === "string" ? observation.rawInput.path : undefined
+  const files: ToolDiffFile[] = []
+  for (const chunk of content) {
+    if (!chunk || chunk.type !== "diff") continue
+    const path = typeof chunk.path === "string" && chunk.path.length > 0 ? chunk.path : fallbackPath
+    if (!path) continue
+    const hasOld = typeof chunk.oldText === "string"
+    const hasNew = typeof chunk.newText === "string"
+    if (!hasOld && !hasNew) continue
+    const oldLines = hasOld ? splitDiffLines(chunk.oldText as string) : []
+    const newLines = hasNew ? splitDiffLines(chunk.newText as string) : []
+    const body = [...oldLines.map((line) => `-${line}`), ...newLines.map((line) => `+${line}`)]
+    if (!hasOld) {
+      const header = [`--- /dev/null`, `+++ b/${path}`, `@@ -0,0 +${newLines.length === 0 ? 0 : 1},${newLines.length} @@`]
+      files.push({
+        type: "add",
+        relativePath: path,
+        filePath: path,
+        patch: [...header, ...body].join("\n"),
+        additions: newLines.length,
+        deletions: 0,
+      })
+      continue
+    }
+    const header = [
+      `--- a/${path}`,
+      `+++ b/${path}`,
+      `@@ -${oldLines.length === 0 ? 0 : 1},${oldLines.length} +${newLines.length === 0 ? 0 : 1},${newLines.length} @@`,
+    ]
+    files.push({
+      type: "update",
+      relativePath: path,
+      filePath: path,
+      patch: [...header, ...body].join("\n"),
+      additions: newLines.length,
+      deletions: oldLines.length,
+    })
+  }
+  return files.length > 0 ? { files } : undefined
+}
+
 /** Normalize a todo status to pending / in_progress / completed. */
 export function normalizeTodoStatus(status: string | undefined): TodoStatus | undefined {
   if (!status) return undefined

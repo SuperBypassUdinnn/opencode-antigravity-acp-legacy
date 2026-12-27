@@ -30,7 +30,7 @@
 //
 //
 import type { AcpToolCallObservation, ToolPartGateway } from "../ports"
-import { mapToolForDisplay, redactInput } from "../tool-display"
+import { buildDiffMetadata, mapToolForDisplay, redactInput } from "../tool-display"
 
 /**
  * Host API shape of `ctx.session.toolPart` as shipped by OpenCode cores that
@@ -125,10 +125,12 @@ export function createOpencodeToolPartGateway(options: {
         // The first observation of a call may already be terminal, so make
         // sure the running part exists before settling it.
         await toolPart.start({ sessionID, id, name: displayName, input })
+        const metadata = spec.diff ? buildDiffMetadata(observation) : undefined
         return await toolPart.complete({
           sessionID,
           id,
           output: outputText(observation),
+          ...(metadata !== undefined ? { metadata: { files: metadata.files } } : {}),
         })
       }
       return await toolPart.start({ sessionID, id, name: displayName, input })
