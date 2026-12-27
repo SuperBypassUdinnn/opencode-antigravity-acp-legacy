@@ -1,6 +1,6 @@
-// Purpose: Translate agy tool names/kinds into native OpenCode display specs with redacted input; select native or narration mode.
-// Data & Logic Flow: mapToolForDisplay consults AGY_TO_NATIVE/KIND_TO_NATIVE; redactInput keeps allowlisted fields; selectToolDisplay picks native when available.
-// Key Components: NativeToolSpec, TodoStatus, ToolEventSpec, ToolDisplayMode, mapToolForDisplay, redactInput, selectToolDisplay.
+// Purpose: Translate agy tool names/kinds into canonical OpenCode display specs with redacted input; select native or narration mode.
+// Data & Logic Flow: mapToolForDisplay consults AGY_TO_NATIVE/KIND_TO_NATIVE; redactInput maps allowlisted aliases to canonical keys; extractTextContent handles flat and nested content; selectToolDisplay picks native when available.
+// Key Components: NativeInputField, NativeToolSpec, TodoStatus, ToolEventSpec, ToolDisplayMode, mapToolForDisplay, redactInput, extractTextContent, selectToolDisplay.
 
 /**
  * Tool display adapter: the pure L2 mapping table that translates agy tool
@@ -19,98 +19,175 @@ import type { AcpToolNarrationMode } from "./dialect"
 import type { ToolPartGateway } from "./ports"
 
 /**
- * Native OpenCode display spec for one agy tool. `name` is the display name
- * rendered in the tool part; `inputFields` are the only input fields that may
- * surface in the display-only part (everything else is redacted).
+ * Native OpenCode display spec for one agy tool. `name` is the canonical TUI
+ * display name rendered in the tool part; `inputFields` map allowlisted agy
+ * rawInput keys onto the canonical keys the renderers read (everything else is
+ * redacted).
  */
+export interface NativeInputField {
+  readonly key: string
+  readonly aliases: readonly string[]
+}
+
 export interface NativeToolSpec {
-  name: string
-  inputFields: readonly string[]
+  readonly name: string
+  readonly inputFields: readonly NativeInputField[]
   /** The tool emits a diff extracted from content blocks (edit family). */
-  diff?: boolean
+  readonly diff?: boolean
   /** The tool is a todo list whose statuses are normalized. */
-  todo?: boolean
+  readonly todo?: boolean
 }
 
 export type TodoStatus = "pending" | "in_progress" | "completed"
 
+const field = (key: string, ...aliases: string[]): NativeInputField => ({ key, aliases })
+
+const shellSpec: NativeToolSpec = { name: "shell", inputFields: [field("command", "CommandLine")] }
+const readSpec: NativeToolSpec = { name: "read", inputFields: [field("path", "Path")] }
+const writeSpec: NativeToolSpec = {
+  name: "write",
+  inputFields: [field("path", "Path"), field("content", "Content")],
+}
+const editSpec: NativeToolSpec = {
+  name: "edit",
+  inputFields: [
+    field("path", "Path"),
+    field("old_str", "OldStr", "oldText"),
+    field("new_str", "NewStr", "newText"),
+  ],
+  diff: true,
+}
+const grepSpec: NativeToolSpec = {
+  name: "grep",
+  inputFields: [field("pattern", "Pattern", "Query"), field("path", "Path")],
+}
+const globSpec: NativeToolSpec = {
+  name: "glob",
+  inputFields: [field("pattern", "Pattern"), field("path", "Path")],
+}
+const websearchSpec: NativeToolSpec = { name: "websearch", inputFields: [field("query", "Query")] }
+const webfetchSpec: NativeToolSpec = { name: "webfetch", inputFields: [field("url", "Url", "URL")] }
+const subagentSpec: NativeToolSpec = {
+  name: "subagent",
+  inputFields: [
+    field("description", "Description", "Role"),
+    field("agent", "Agent", "SubagentType", "TypeName"),
+    field("model", "Model"),
+    field("prompt", "Prompt"),
+  ],
+}
+const manageSubagentsSpec: NativeToolSpec = {
+  name: "manage_subagents",
+  inputFields: [
+    field("action", "Action"),
+    field("agent_name", "AgentName"),
+    field("prompt", "Prompt"),
+  ],
+}
+const todoSpec: NativeToolSpec = { name: "todowrite", inputFields: [field("todos", "Todos")], todo: true }
+
 /**
- * Pure mapping table: agy tool name -> native display spec. Mapped names keep
- * their identity when they correspond to a native tool. Unmapped names keep
- * their own name with all input redacted, so they can never collide with a
- * native tool they do not implement (collision avoidance).
+ * Pure mapping table: agy tool name -> canonical native display spec. Mapped
+ * names emit the canonical OpenCode display name and canonical input keys.
+ * Unmapped names keep their own name with all input redacted, so they can
+ * never collide with a native tool they do not implement (collision avoidance).
  */
 const AGY_TO_NATIVE: Record<string, NativeToolSpec> = {
   // Shell / command family
-  run_command: { name: "run_command", inputFields: ["CommandLine"] },
-  shell: { name: "run_command", inputFields: ["CommandLine"] },
+  run_command: shellSpec,
+  shell: shellSpec,
   // Read family
-  read_file: { name: "read_file", inputFields: ["path"] },
-  read: { name: "read_file", inputFields: ["path"] },
+  read_file: readSpec,
+  read: readSpec,
   // Write family
-  write_file: { name: "write_file", inputFields: ["path", "content"] },
-  write: { name: "write_file", inputFields: ["path", "content"] },
+  write_file: writeSpec,
+  write: writeSpec,
   // Edit family: diffs extracted from content blocks
-  edit_file: { name: "edit_file", inputFields: ["path", "old_str", "new_str"], diff: true },
-  str_replace_editor: { name: "edit_file", inputFields: ["path", "old_str", "new_str"], diff: true },
-  edit: { name: "edit_file", inputFields: ["path", "old_str", "new_str"], diff: true },
+  edit_file: editSpec,
+  str_replace_editor: editSpec,
+  edit: editSpec,
   // Grep family
-  grep: { name: "grep", inputFields: ["pattern", "path"] },
+  grep: grepSpec,
   // Glob family
-  glob: { name: "glob", inputFields: ["pattern"] },
+  glob: globSpec,
   // Web family
-  web_search: { name: "web_search", inputFields: ["query"] },
-  websearch: { name: "web_search", inputFields: ["query"] },
-  webfetch: { name: "fetch_page", inputFields: ["url"] },
-  fetch: { name: "fetch_page", inputFields: ["url"] },
-  fetch_page: { name: "fetch_page", inputFields: ["url"] },
-  // Subagent family: passthrough by name
-  invoke_subagent: { name: "invoke_subagent", inputFields: ["description", "prompt"] },
-  manage_subagents: { name: "manage_subagents", inputFields: ["action", "agent_name", "prompt"] },
+  web_search: websearchSpec,
+  websearch: websearchSpec,
+  webfetch: webfetchSpec,
+  fetch: webfetchSpec,
+  fetch_page: webfetchSpec,
+  // Subagent family
+  invoke_subagent: subagentSpec,
+  manage_subagents: manageSubagentsSpec,
   // Todo family: status normalization
-  todo: { name: "todo", inputFields: ["todos"], todo: true },
-  todowrite: { name: "todo", inputFields: ["todos"], todo: true },
+  todo: todoSpec,
+  todowrite: todoSpec,
 }
 
 /** Kind-only fallback for names the table does not record. */
-const KIND_TO_NATIVE: Record<string, string> = {
-  shell: "run_command",
-  web_search: "web_search",
-  websearch: "web_search",
+const KIND_TO_NATIVE: Record<string, NativeToolSpec> = {
+  shell: { name: "shell", inputFields: [] },
+  web_search: { name: "websearch", inputFields: [] },
+  websearch: { name: "websearch", inputFields: [] },
 }
 
 /**
  * Translate an agy tool name (optionally qualified by its ACP kind) into a
- * native display spec. Pure: no side effects, no request mutation.
+ * canonical native display spec. Pure: no side effects, no request mutation.
  */
 export function mapToolForDisplay(name: string, kind?: string): NativeToolSpec {
   const byName = AGY_TO_NATIVE[name]
   if (byName !== undefined) return byName
   if (kind !== undefined) {
     const byKind = KIND_TO_NATIVE[kind]
-    if (byKind !== undefined) return { name: byKind, inputFields: [] }
+    if (byKind !== undefined) return byKind
   }
   return { name, inputFields: [] }
 }
 
-/** Keep only the allowlisted input fields; everything else is redacted. */
-export function redactInput(input: Record<string, unknown> | undefined, fields: readonly string[]): Record<string, unknown> | undefined {
+/**
+ * Keep only the allowlisted input fields, mapping each raw key (canonical
+ * lowercase key or accepted agy alias) to the canonical key read by the TUI
+ * renderer. Everything else is redacted.
+ */
+export function redactInput(
+  input: Record<string, unknown> | undefined,
+  fields: readonly NativeInputField[],
+): Record<string, unknown> | undefined {
   if (!input) return undefined
   const out: Record<string, unknown> = {}
   for (const field of fields) {
-    if (Object.prototype.hasOwnProperty.call(input, field)) {
-      out[field] = input[field]
-    }
+    const source = [field.key, ...field.aliases].find((candidate) =>
+      Object.prototype.hasOwnProperty.call(input, candidate),
+    )
+    if (source !== undefined) out[field.key] = input[source]
   }
   return Object.keys(out).length > 0 ? out : undefined
 }
 
-function contentTexts(content: AcpToolCallObservation["content"] | undefined): string[] {
+function isTextType(type: string | undefined): boolean {
+  return type === undefined || type === "text"
+}
+
+/**
+ * Extract text chunks from tool content, supporting both flat `{ type: "text",
+ * text }` blocks and agy's nested `{ type: "content", content: { type: "text",
+ * text } }` shape. Non-text blocks are skipped.
+ */
+export function extractTextContent(
+  content: AcpToolCallObservation["content"] | undefined,
+): string[] {
   if (!content) return []
   const texts: string[] = []
   for (const chunk of content) {
-    if (chunk && typeof chunk === "object" && typeof chunk.type === "string" && typeof chunk.text === "string") {
+    if (!chunk || typeof chunk !== "object") continue
+    if (isTextType(chunk.type) && typeof chunk.text === "string") {
       texts.push(chunk.text)
+      continue
+    }
+    const inner = chunk.content
+    if (inner && typeof inner === "object" && isTextType(inner.type) && typeof inner.text === "string") {
+      texts.push(inner.text)
     }
   }
   return texts
@@ -118,7 +195,7 @@ function contentTexts(content: AcpToolCallObservation["content"] | undefined): s
 
 /** Extract diff text from content blocks (edit family). */
 export function extractDiffs(content: AcpToolCallObservation["content"] | undefined): string[] | undefined {
-  const texts = contentTexts(content)
+  const texts = extractTextContent(content)
   return texts.length > 0 ? texts : undefined
 }
 
@@ -151,7 +228,8 @@ function splitDiffLines(text: string): string[] {
 export function buildDiffMetadata(observation: AcpToolCallObservation): ToolDiffMetadata | undefined {
   const content = observation.content
   if (!content || content.length === 0) return undefined
-  const fallbackPath = typeof observation.rawInput?.path === "string" ? observation.rawInput.path : undefined
+  const rawPath = observation.rawInput?.path ?? observation.rawInput?.Path
+  const fallbackPath = typeof rawPath === "string" ? rawPath : undefined
   const files: ToolDiffFile[] = []
   for (const chunk of content) {
     if (!chunk || chunk.type !== "diff") continue

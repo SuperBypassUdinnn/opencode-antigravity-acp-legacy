@@ -53,11 +53,15 @@ Native tool parts are preferred automatically whenever detected; narration is
 the supported fallback and upstream availability is not a release prerequisite.
 
 The pure L2 mapping table (`src/plugin/acp/tool-display.ts`) translates agy
-tool names and kinds into native display names and input fields
-(read/shell/edit/write/grep/glob/webfetch/websearch family,
-invoke_subagent/manage_subagents passthrough, diff extraction, todo status
-normalization, unmapped-name collision avoidance). It is **display-only**:
-it never mutates requests and never forwards OpenCode tool definitions to agy.
+tool names and kinds into canonical OpenCode display names and the canonical
+input keys the TUI renderers read (PascalCase agy rawInput aliases such as
+`Path`, `CommandLine`, and `Content` normalize to `path`, `command`, and
+`content`; read/shell/edit/write/grep/glob/webfetch/websearch family,
+`invoke_subagent` mapped to the `subagent` card with `manage_subagents`
+passthrough, diff extraction, todo status normalization, unmapped-name collision
+avoidance). Tool content extraction joins both flat text blocks and agy's
+nested `content` blocks for displayed output. It is **display-only**: it never
+mutates requests and never forwards OpenCode tool definitions to agy.
 
 ## Provider-neutral vs provider-bound vs runtime-provider matrix
 

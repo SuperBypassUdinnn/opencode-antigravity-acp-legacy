@@ -36,7 +36,7 @@
 import type { AcpTurnResult, AcpUpdate } from "./types"
 import type { AcpToolNarrationMode } from "./dialect"
 import { formatToolFailure, formatToolNarration, toolFailureStatus } from "./dialect"
-import type { AcpToolCallObservation } from "./ports"
+import type { AcpToolCallObservation, AcpToolContentBlock, AcpToolContentChunk } from "./ports"
 import { resolveTurnUsage } from "./turn-usage"
 import type { VerifiedWindow } from "./verified-window"
 
@@ -90,6 +90,18 @@ function asTextBlock(value: unknown): { text: string } | undefined {
 
 function asNumber(value: unknown): number | undefined {
   return typeof value === "number" ? value : undefined
+}
+
+function mapToolContentBlock(value: unknown): AcpToolContentBlock | undefined {
+  if (value === null || typeof value !== "object") return undefined
+  const raw = value as Record<string, unknown>
+  const mapped: AcpToolContentBlock = {}
+  if (typeof raw.type === "string") mapped.type = raw.type
+  if (typeof raw.text === "string") mapped.text = raw.text
+  if (typeof raw.path === "string") mapped.path = raw.path
+  if (typeof raw.oldText === "string") mapped.oldText = raw.oldText
+  if (typeof raw.newText === "string") mapped.newText = raw.newText
+  return Object.keys(mapped).length > 0 ? mapped : undefined
 }
 
 export class SseSynthesizer {
@@ -247,22 +259,11 @@ export class SseSynthesizer {
         const nameStr = typeof name === "string" && name.length > 0 ? name : undefined
         const content = u.update["content"]
         const contentChunks: AcpToolCallObservation["content"] = Array.isArray(content)
-          ? content.map((chunk) => {
-              if (!chunk || typeof chunk !== "object") return {}
-              const raw = chunk as {
-                type?: unknown
-                text?: unknown
-                path?: unknown
-                oldText?: unknown
-                newText?: unknown
-              }
-              return {
-                ...(typeof raw.type === "string" ? { type: raw.type } : {}),
-                ...(typeof raw.text === "string" ? { text: raw.text } : {}),
-                ...(typeof raw.path === "string" ? { path: raw.path } : {}),
-                ...(typeof raw.oldText === "string" ? { oldText: raw.oldText } : {}),
-                ...(typeof raw.newText === "string" ? { newText: raw.newText } : {}),
-              }
+          ? content.flatMap((chunk): AcpToolContentChunk[] => {
+              const mapped = mapToolContentBlock(chunk)
+              if (mapped === undefined) return []
+              const nested = mapToolContentBlock((chunk as { content?: unknown }).content)
+              return [nested === undefined ? mapped : { ...mapped, content: nested }]
             })
           : undefined
         const call = { title: titleStr, status: statusStr, toolSummary }

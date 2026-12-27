@@ -205,6 +205,16 @@ exposes the tool-part capability; otherwise narration mode
 (`summary`/`full`/`off`) per `acp_tool_narration`. The mapping table affects
 display only and never forwards OpenCode tool definitions into agy.
 
+The mapping table emits the canonical TUI display names (`shell`, `read`,
+`write`, `edit`, `grep`, `glob`, `webfetch`, `websearch`, `subagent`,
+`todowrite`) and maps agy's PascalCase `rawInput` keys (`CommandLine`, `Path`,
+`Content`, `Pattern`, `Query`, `Url`, `Role`, `TypeName`, `Model`, `Action`)
+onto the canonical input keys each renderer reads, so specialized cards render
+instead of the generic fallback. Tool output joins both flat
+`{ type: "text", text }` chunks and agy's nested
+`{ type: "content", content: { type: "text", text } }` blocks; unmapped tools
+keep their own name with all input redacted.
+
 For completed edit-family tool calls (`diff: true` in `AGY_TO_NATIVE`), the
 tool-part gateway calls `buildDiffMetadata` to construct `metadata.files[]`
 (`type`, `relativePath`, `filePath`, `patch`, `additions`, `deletions`) from

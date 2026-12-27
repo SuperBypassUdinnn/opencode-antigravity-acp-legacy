@@ -6,6 +6,7 @@ import { describe, expect, it } from "vitest"
 import {
   buildDiffMetadata,
   extractDiffs,
+  extractTextContent,
   mapToolForDisplay,
   normalizeTodoStatus,
   redactInput,
@@ -48,48 +49,131 @@ describe("selectToolDisplay", () => {
 })
 
 describe("mapToolForDisplay", () => {
-  it("maps the shell command family to run_command with its input field", () => {
-    expect(mapToolForDisplay("run_command")).toEqual<NativeToolSpec>({ name: "run_command", inputFields: ["CommandLine"] })
-    expect(mapToolForDisplay("shell")).toEqual<NativeToolSpec>({ name: "run_command", inputFields: ["CommandLine"] })
+  it("maps the shell command family to the native shell name and canonical command key", () => {
+    expect(mapToolForDisplay("run_command")).toEqual<NativeToolSpec>({
+      name: "shell",
+      inputFields: [{ key: "command", aliases: ["CommandLine"] }],
+    })
+    expect(mapToolForDisplay("shell")).toEqual({
+      name: "shell",
+      inputFields: [{ key: "command", aliases: ["CommandLine"] }],
+    })
   })
 
-  it("maps the read family to read_file", () => {
-    expect(mapToolForDisplay("read_file")).toEqual({ name: "read_file", inputFields: ["path"] })
-    expect(mapToolForDisplay("read")).toEqual({ name: "read_file", inputFields: ["path"] })
+  it("maps the read family to the native read name and canonical path key", () => {
+    expect(mapToolForDisplay("read_file")).toEqual({
+      name: "read",
+      inputFields: [{ key: "path", aliases: ["Path"] }],
+    })
+    expect(mapToolForDisplay("read")).toEqual({
+      name: "read",
+      inputFields: [{ key: "path", aliases: ["Path"] }],
+    })
   })
 
-  it("maps the write family to write_file", () => {
-    expect(mapToolForDisplay("write_file")).toEqual({ name: "write_file", inputFields: ["path", "content"] })
-    expect(mapToolForDisplay("write")).toEqual({ name: "write_file", inputFields: ["path", "content"] })
+  it("maps the write family to the native write name and canonical keys", () => {
+    expect(mapToolForDisplay("write_file")).toEqual({
+      name: "write",
+      inputFields: [
+        { key: "path", aliases: ["Path"] },
+        { key: "content", aliases: ["Content"] },
+      ],
+    })
+    expect(mapToolForDisplay("write")).toEqual({
+      name: "write",
+      inputFields: [
+        { key: "path", aliases: ["Path"] },
+        { key: "content", aliases: ["Content"] },
+      ],
+    })
   })
 
-  it("maps the edit family to edit_file and marks diff extraction", () => {
-    expect(mapToolForDisplay("edit_file")).toEqual({ name: "edit_file", inputFields: ["path", "old_str", "new_str"], diff: true })
-    expect(mapToolForDisplay("str_replace_editor")).toEqual({ name: "edit_file", inputFields: ["path", "old_str", "new_str"], diff: true })
-    expect(mapToolForDisplay("edit")).toEqual({ name: "edit_file", inputFields: ["path", "old_str", "new_str"], diff: true })
+  it("maps the edit family to the native edit name and marks diff extraction", () => {
+    const edit = {
+      name: "edit",
+      inputFields: [
+        { key: "path", aliases: ["Path"] },
+        { key: "old_str", aliases: ["OldStr", "oldText"] },
+        { key: "new_str", aliases: ["NewStr", "newText"] },
+      ],
+      diff: true,
+    }
+    expect(mapToolForDisplay("edit_file")).toEqual(edit)
+    expect(mapToolForDisplay("str_replace_editor")).toEqual(edit)
+    expect(mapToolForDisplay("edit")).toEqual(edit)
   })
 
-  it("maps the grep and glob families", () => {
-    expect(mapToolForDisplay("grep")).toEqual({ name: "grep", inputFields: ["pattern", "path"] })
-    expect(mapToolForDisplay("glob")).toEqual({ name: "glob", inputFields: ["pattern"] })
+  it("maps the grep and glob families to canonical names and fields", () => {
+    expect(mapToolForDisplay("grep")).toEqual({
+      name: "grep",
+      inputFields: [
+        { key: "pattern", aliases: ["Pattern", "Query"] },
+        { key: "path", aliases: ["Path"] },
+      ],
+    })
+    expect(mapToolForDisplay("glob")).toEqual({
+      name: "glob",
+      inputFields: [
+        { key: "pattern", aliases: ["Pattern"] },
+        { key: "path", aliases: ["Path"] },
+      ],
+    })
   })
 
-  it("maps the web family to web_search and fetch_page", () => {
-    expect(mapToolForDisplay("web_search")).toEqual({ name: "web_search", inputFields: ["query"] })
-    expect(mapToolForDisplay("websearch")).toEqual({ name: "web_search", inputFields: ["query"] })
-    expect(mapToolForDisplay("webfetch")).toEqual({ name: "fetch_page", inputFields: ["url"] })
-    expect(mapToolForDisplay("fetch")).toEqual({ name: "fetch_page", inputFields: ["url"] })
-    expect(mapToolForDisplay("fetch_page")).toEqual({ name: "fetch_page", inputFields: ["url"] })
+  it("maps the web family to canonical websearch and webfetch names", () => {
+    expect(mapToolForDisplay("web_search")).toEqual({
+      name: "websearch",
+      inputFields: [{ key: "query", aliases: ["Query"] }],
+    })
+    expect(mapToolForDisplay("websearch")).toEqual({
+      name: "websearch",
+      inputFields: [{ key: "query", aliases: ["Query"] }],
+    })
+    expect(mapToolForDisplay("webfetch")).toEqual({
+      name: "webfetch",
+      inputFields: [{ key: "url", aliases: ["Url", "URL"] }],
+    })
+    expect(mapToolForDisplay("fetch")).toEqual({
+      name: "webfetch",
+      inputFields: [{ key: "url", aliases: ["Url", "URL"] }],
+    })
+    expect(mapToolForDisplay("fetch_page")).toEqual({
+      name: "webfetch",
+      inputFields: [{ key: "url", aliases: ["Url", "URL"] }],
+    })
   })
 
-  it("passes the invoke_subagent and manage_subagents family through by name", () => {
-    expect(mapToolForDisplay("invoke_subagent")).toEqual({ name: "invoke_subagent", inputFields: ["description", "prompt"] })
-    expect(mapToolForDisplay("manage_subagents")).toEqual({ name: "manage_subagents", inputFields: ["action", "agent_name", "prompt"] })
+  it("maps invoke_subagent to the native subagent card with agy's real fields and keeps manage_subagents named", () => {
+    expect(mapToolForDisplay("invoke_subagent")).toEqual({
+      name: "subagent",
+      inputFields: [
+        { key: "description", aliases: ["Description", "Role"] },
+        { key: "agent", aliases: ["Agent", "SubagentType", "TypeName"] },
+        { key: "model", aliases: ["Model"] },
+        { key: "prompt", aliases: ["Prompt"] },
+      ],
+    })
+    expect(mapToolForDisplay("manage_subagents")).toEqual({
+      name: "manage_subagents",
+      inputFields: [
+        { key: "action", aliases: ["Action"] },
+        { key: "agent_name", aliases: ["AgentName"] },
+        { key: "prompt", aliases: ["Prompt"] },
+      ],
+    })
   })
 
-  it("maps the todo family and flags status normalization", () => {
-    expect(mapToolForDisplay("todo")).toEqual({ name: "todo", inputFields: ["todos"], todo: true })
-    expect(mapToolForDisplay("todowrite")).toEqual({ name: "todo", inputFields: ["todos"], todo: true })
+  it("maps the todo family to the native todowrite name and flags status normalization", () => {
+    expect(mapToolForDisplay("todo")).toEqual({
+      name: "todowrite",
+      inputFields: [{ key: "todos", aliases: ["Todos"] }],
+      todo: true,
+    })
+    expect(mapToolForDisplay("todowrite")).toEqual({
+      name: "todowrite",
+      inputFields: [{ key: "todos", aliases: ["Todos"] }],
+      todo: true,
+    })
   })
 
   it("keeps an unmapped name with all input redacted so it cannot collide with a native tool", () => {
@@ -101,29 +185,66 @@ describe("mapToolForDisplay", () => {
   })
 
   it("never remaps an unmapped name onto a native name it does not implement", () => {
-    const nativeNames = new Set(["run_command", "read_file", "write_file", "edit_file", "grep", "glob", "web_search", "fetch_page", "invoke_subagent", "manage_subagents", "todo"])
+    const nativeNames = new Set([
+      "shell",
+      "read",
+      "write",
+      "edit",
+      "grep",
+      "glob",
+      "webfetch",
+      "websearch",
+      "subagent",
+      "execute",
+      "patch",
+      "todowrite",
+      "question",
+      "skill",
+    ])
     for (const name of ["fiddle_sticks", "run_command_v2", "my_custom_tool"]) {
       expect(nativeNames.has(mapToolForDisplay(name).name)).toBe(false)
     }
   })
 
   it("uses the ACP kind as a disambiguating fallback for unrecorded names", () => {
-    expect(mapToolForDisplay("run", "shell")).toEqual({ name: "run_command", inputFields: [] })
-    expect(mapToolForDisplay("search", "web_search")).toEqual({ name: "web_search", inputFields: [] })
+    expect(mapToolForDisplay("run", "shell")).toEqual({
+      name: "shell",
+      inputFields: [],
+    })
+    expect(mapToolForDisplay("search", "web_search")).toEqual({
+      name: "websearch",
+      inputFields: [],
+    })
   })
 })
 
 describe("redactInput", () => {
-  it("keeps only the allowlisted input fields", () => {
-    expect(redactInput({ CommandLine: "echo hi", Secret: "shh", Extra: 1 }, ["CommandLine"])).toEqual({ CommandLine: "echo hi" })
+  it("maps allowlisted raw fields to canonical keys and drops everything else", () => {
+    expect(
+      redactInput({ CommandLine: "echo hi", Secret: "shh", Extra: 1 }, [
+        { key: "command", aliases: ["CommandLine"] },
+      ]),
+    ).toEqual({ command: "echo hi" })
+  })
+
+  it("accepts canonical lowercase fields as well as PascalCase aliases", () => {
+    expect(
+      redactInput(
+        { path: "/tmp/x", content: "hello", token: "secret" },
+        [
+          { key: "path", aliases: ["Path"] },
+          { key: "content", aliases: ["Content"] },
+        ],
+      ),
+    ).toEqual({ path: "/tmp/x", content: "hello" })
   })
 
   it("returns undefined when no allowlisted field is present", () => {
-    expect(redactInput({ Secret: "shh" }, ["CommandLine"])).toBeUndefined()
+    expect(redactInput({ Secret: "shh" }, [{ key: "command", aliases: ["CommandLine"] }])).toBeUndefined()
   })
 
   it("returns undefined for undefined input", () => {
-    expect(redactInput(undefined, ["CommandLine"])).toBeUndefined()
+    expect(redactInput(undefined, [{ key: "command", aliases: ["CommandLine"] }])).toBeUndefined()
   })
 })
 
@@ -147,9 +268,29 @@ describe("normalizeTodoStatus", () => {
   })
 })
 
+describe("extractTextContent", () => {
+  it("extracts text from both flat and nested content chunks", () => {
+    expect(
+      extractTextContent([
+        { type: "content", content: { type: "text", text: "line 1" } },
+        { type: "text", text: "line 2" },
+        { type: "content", content: { type: "image", text: "ignored" } },
+      ]),
+    ).toEqual(["line 1", "line 2"])
+  })
+
+  it("returns an empty list when there is no content", () => {
+    expect(extractTextContent(undefined)).toEqual([])
+    expect(extractTextContent([])).toEqual([])
+  })
+})
+
 describe("extractDiffs", () => {
-  it("extracts text diff blocks from content", () => {
+  it("extracts text diff blocks from flat and nested content", () => {
     expect(extractDiffs([{ type: "text", text: "- old\n+ new" }])).toEqual(["- old\n+ new"])
+    expect(
+      extractDiffs([{ type: "content", content: { type: "text", text: "- old\n+ new" } }]),
+    ).toEqual(["- old\n+ new"])
   })
 
   it("returns undefined when there is no content", () => {
@@ -159,15 +300,19 @@ describe("extractDiffs", () => {
 })
 
 describe("toolEventMetadata", () => {
-  it("carries only the mapped name, status, and redacted input", () => {
+  it("carries only the mapped name, status, and canonical redacted input", () => {
     const spec = toolEventMetadata({
       toolCallId: "call_1",
       name: "write_file",
       title: "write config",
       status: "completed",
-      rawInput: { path: "/tmp/x", content: "hello", token: "secret" },
+      rawInput: { Path: "/tmp/x", Content: "hello", Token: "secret" },
     })
-    expect(spec).toEqual({ name: "write_file", status: "completed", input: { path: "/tmp/x", content: "hello" } })
+    expect(spec).toEqual({
+      name: "write",
+      status: "completed",
+      input: { path: "/tmp/x", content: "hello" },
+    })
   })
 
   it("omits raw input for unmapped tools (collision avoidance)", () => {
@@ -185,10 +330,29 @@ describe("toolEventMetadata", () => {
       toolCallId: "call_1",
       name: "edit_file",
       status: "in_progress",
-      rawInput: { path: "/tmp/x" },
-      content: [{ type: "text", text: "- old\n+ new" }],
+      rawInput: { Path: "/tmp/x" },
+      content: [{ type: "content", content: { type: "text", text: "- old\n+ new" } }],
     })
     expect(spec.diffs).toEqual(["- old\n+ new"])
+  })
+
+  it("maps an invoke_subagent call's agy Role/TypeName/Model/Prompt input to the subagent card", () => {
+    const spec = toolEventMetadata({
+      toolCallId: "call_sub",
+      name: "invoke_subagent",
+      status: "in_progress",
+      rawInput: { Model: "inherit", Prompt: "Reply with exactly ALPHA", Role: "alpha", TypeName: "self" },
+    })
+    expect(spec).toEqual({
+      name: "subagent",
+      status: "in_progress",
+      input: {
+        description: "alpha",
+        agent: "self",
+        model: "inherit",
+        prompt: "Reply with exactly ALPHA",
+      },
+    })
   })
 
   it("defaults the status to in_progress and the name to tool", () => {
@@ -270,6 +434,22 @@ describe("buildDiffMetadata", () => {
     expect(meta?.files[0]).toMatchObject({
       type: "update",
       relativePath: "src/from-input.ts",
+      additions: 1,
+      deletions: 1,
+    })
+  })
+
+  it("falls back to agy's PascalCase raw input Path when the diff block has none", () => {
+    const meta = buildDiffMetadata({
+      toolCallId: "call_7b",
+      name: "edit_file",
+      status: "completed",
+      rawInput: { Path: "src/from-agy.ts" },
+      content: [{ type: "diff", oldText: "a\n", newText: "b\n" }],
+    })
+    expect(meta?.files[0]).toMatchObject({
+      type: "update",
+      relativePath: "src/from-agy.ts",
       additions: 1,
       deletions: 1,
     })

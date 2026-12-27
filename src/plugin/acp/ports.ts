@@ -88,11 +88,24 @@ export interface FormGateway {
   cancelAll(openCodeSessionID: string): Promise<void>
 }
 
+export interface AcpToolContentBlock {
+  type?: string
+  text?: string
+  path?: string
+  oldText?: string
+  newText?: string
+}
+
+export interface AcpToolContentChunk extends AcpToolContentBlock {
+  /** Nested ACP content block, as agy sends on completed tool_call_update frames. */
+  content?: AcpToolContentBlock
+}
+
 /**
  * One agy tool_call / tool_call_update notification reduced to the fields the
  * tool-part gateway needs. `toolCallId` is the agy live-wire id (the `id`
  * fallback is resolved by the caller); `content` carries terminal output text
- * chunks when agy sends them.
+ * chunks when agy sends them, either flat or nested in a content block.
  */
 export interface AcpToolCallObservation {
   toolCallId: string
@@ -100,7 +113,7 @@ export interface AcpToolCallObservation {
   title?: string
   status?: string
   rawInput?: Record<string, unknown>
-  content?: Array<{ type?: string; text?: string; path?: string; oldText?: string; newText?: string }>
+  content?: Array<AcpToolContentChunk>
 }
 
 /**

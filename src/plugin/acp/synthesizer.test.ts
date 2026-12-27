@@ -608,6 +608,26 @@ describe("SseSynthesizer tool-part gateway", () => {
     expect(s.chunks().some((c) => c.includes("[tool]"))).toBe(false)
   })
 
+  it("forwards nested tool content blocks to the gateway", async () => {
+    const { s, observations } = synthWithGateway(() => Promise.resolve(true))
+    s.onUpdate(
+      toolCallFull({
+        sessionUpdate: "tool_call_update",
+        toolCallId: "call_1",
+        status: "completed",
+        content: [{ type: "content", content: { type: "text", text: "ok" } }],
+      }),
+    )
+    await flush()
+    expect(observations).toEqual([
+      {
+        toolCallId: "call_1",
+        status: "completed",
+        content: [{ type: "content", content: { type: "text", text: "ok" } }],
+      },
+    ])
+  })
+
   it("keeps narrating when no gateway is wired", () => {
     const s = synth()
     s.onUpdate(toolCall("echo test", "execute"))
