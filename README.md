@@ -29,7 +29,10 @@ config filename, and commands stay unchanged (`antigravity-acp`,
 `antigravity.json`, `/antigravity`, `/ag`).
 
 For a local checkout, run `npm ci && npm run build` and replace the package name
-above with the checkout's absolute path.
+above with the checkout's absolute path. Install runs a fail-open `prepare`
+script that rebuilds `dist/` when it is missing or stale, so a fresh clone or
+update always ships the compiled plugin (including the deid shim used by the
+agy hooks adapter).
 
 Sign in through `agy` under the profile's home:
 
@@ -119,16 +122,21 @@ status, profiles, quota, settings, doctor, migrate.
 - **Settings**: list and save registry keys; risky saves require confirmation and
   display the concrete security consequence.
 - **Doctor**: config diagnostics, stale session mappings, benched profiles with
-  appeal URLs, legacy backups, and tool-part mode. No secrets appear in the report.
+  appeal URLs, legacy backups, tool-part mode, deid state (vault, mode, shim
+  heartbeat), and tool-exposure state. Long reports paginate with explicit
+  page actions. No secrets appear in the report.
 - **Migrate**: explicit v2 migration write that creates a backup and reports
   removed and preserved keys; refuses on invalid JSON and never writes the project
   file.
 
-Login runs the interactive `agy login --no-browser` flow under the profile
-environment with bounded output capture, sign-in URL extraction, pasted-code
-completion, and `agy login --status` verification before the profile is committed.
-An uncommitted profile directory is removed on failure or cancel. The manual
-command `HOME=<profile home> agy login --no-browser` remains the degraded fallback.
+Login runs in two stages under the profile environment: the primary
+`agy login --no-browser` inside the profile home, then the auxiliary login under
+`<profile home>/aux-home/.gemini` (required for auxiliary RPC sessions). Each
+stage skips when already signed in and uses bounded output capture, sign-in URL
+extraction, pasted-code completion, and `agy login --status` verification. A
+failed or cancelled login never deletes the profile home; home removal happens
+only on explicit profile deletion. The manual command
+`HOME=<profile home> agy login --no-browser` remains the degraded fallback.
 
 A profile benched by a TOS, verification, or license notice stops without automatic
 retry or fallback, shows the appeal URL, and clears only through explicit
@@ -168,6 +176,13 @@ margin.
 - **S8 result:** `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true` is pinned in the
   non-default-HOME profile environment only (verified file-path token storage with
   a desktop keyring present). Default-HOME sessions are unchanged.
+- Plugin reloads (host reconciliation) never strand an in-flight turn: the aisdk
+  fetch resolves through a process-wide active-router indirection, so closures
+  captured by an earlier plugin generation delegate to the newest router, and
+  the recreated manager resumes from persisted session bindings and ACP
+  session-map replay.
+- Updates agy emits after the consumer cancels a stream are dropped at the SSE
+  synthesizer instead of mutating session state.
 
 ## Remote and headless deployment (spec 7.4)
 
@@ -187,6 +202,38 @@ dependency); text narration (`acp_tool_narration`: `summary`/`full`/`off`) is th
 fallback when the capability is absent. The mapping table affects display only and
 never forwards OpenCode tool definitions into agy. See `docs/COMPATIBILITY.md` for
 the compatibility matrix.
+
+## Question forms (elicitation)
+
+When agy asks the user a question (`elicitation/create`), the plugin bridges it
+to a native OpenCode form with a 5-minute wait; headless runs (`opencode run`)
+keep the numbered-text fallback. A plain `<base>_other` text companion that agy
+sends alongside an options field is folded into that field as an inline custom
+row (`custom: true`), so the free-text answer stays on the same question screen,
+and custom answers route back to `<base>_other` for agy. Declined or timed-out
+questions always close the elicitation so the agy turn never hangs.
+
+## Deid secret masking (partial mode)
+
+When a deid vault is detected, the ACP middleware masks outbound prompts before
+dispatch and restores display text inbound; the provisioned agy hooks adapter
+restores tool arguments and masks text tool results inside agy
+(`PreToolUse`/`PostToolUse`). `acp_deid_integration` (default on) disables the
+integration entirely, and `acp_deid_mode` (`partial` | `strict`, default
+`partial`) selects the mode; `strict` is reserved for phase 2 and fails closed
+with a diagnostic today. agy hook failures are fail-open, so the adapter records
+a shim heartbeat for doctor, and media/binary content (delivered outside the
+result string) is a documented masking gap. The shim never logs payload
+contents.
+
+## Tool exposure bridge (Phase A)
+
+`acp_tool_expose` (default off) injects a local `opencode-tools` stdio MCP
+aggregator into agy's MCP resolution, and `acp_tool_expose_allowlist` gates
+which canary capabilities it serves (currently `gamepad-list`). The bridge
+never forwards OpenCode tool definitions into agy, and generic in-session
+execution of OpenCode tools stays parked on upstream
+`anomalyco/opencode#47541` and `#71839`.
 
 ## npm name caveat
 
