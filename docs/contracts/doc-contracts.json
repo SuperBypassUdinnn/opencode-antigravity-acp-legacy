@@ -9,6 +9,9 @@
       "codePaths": [
         "src/**"
       ],
+      "excludePaths": [
+        "*.test.ts"
+      ],
       "docPaths": [
         "docs/ARCHITECTURE.md",
         "docs/SETTINGS.md",

@@ -10,6 +10,8 @@ Data & Logic Flow:
     2. Scan each contract's doc paths for prohibited stale references.
     3. Detect drift when staged code changes lack staged documentation updates,
        or when committed code is newer than the documentation governing it.
+       A contract may carry `excludePaths` (e.g. test files) that are removed
+       from both the staged-code detection and the staleness comparison.
     4. Print a human-readable or JSON report, and fail the gate with --check.
 
 Key Components:
@@ -60,8 +62,14 @@ def git_output(repo_root: Path, args: list[str]) -> str:
     return ""
 
 
-def last_commit_time(repo_root: Path, spec: str) -> int | None:
-    out = git_output(repo_root, ["log", "-1", "--format=%ct", "--", spec]).strip()
+def last_commit_time(
+    repo_root: Path, spec: str, exclude_paths: list[str]
+) -> int | None:
+    # Exclude patterns must be slash-free globs (e.g. "*.test.ts"): git treats
+    # those as basename matches at any depth, while a "dir/**/*.ext" plain
+    # pathspec fails to match files directly under "dir" (verified empirically).
+    pathspecs = [spec, *(f":(exclude){pattern}" for pattern in exclude_paths)]
+    out = git_output(repo_root, ["log", "-1", "--format=%ct", "--", *pathspecs]).strip()
     return int(out) if out.isdigit() else None
 
 
@@ -120,12 +128,19 @@ def detect_drift(
 ) -> dict[str, Any] | None:
     code_paths = contract.get("codePaths", []) or []
     doc_paths = contract.get("docPaths", []) or []
+    exclude_paths = contract.get("excludePaths", []) or []
 
     staged_docs = [path for path in staged if matches_any(path, doc_paths)]
     if staged_docs:
         return None
 
-    staged_code = [path for path in staged if matches_any(path, code_paths)]
+    # Excluded paths (e.g. test files) never count as governing code: they
+    # neither demand documentation updates nor drive the staleness comparison.
+    staged_code = [
+        path
+        for path in staged
+        if matches_any(path, code_paths) and not matches_any(path, exclude_paths)
+    ]
     if staged_code:
         return {
             "contractId": contract.get("id"),
@@ -139,13 +154,13 @@ def detect_drift(
     max_code: int | None = None
     for spec in code_paths:
         spec = spec.removesuffix("/**")
-        commit_time = last_commit_time(repo_root, spec)
+        commit_time = last_commit_time(repo_root, spec, exclude_paths)
         if commit_time is not None and (max_code is None or commit_time > max_code):
             max_code = commit_time
 
     max_doc: int | None = None
     for spec in doc_paths:
-        commit_time = last_commit_time(repo_root, spec)
+        commit_time = last_commit_time(repo_root, spec, [])
         if commit_time is not None and (max_doc is None or commit_time > max_doc):
             max_doc = commit_time
 
