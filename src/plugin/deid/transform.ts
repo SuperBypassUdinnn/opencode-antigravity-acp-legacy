@@ -1,6 +1,6 @@
 // Vendored from the OpenCode deid plugin; read-path trim; keep in sync upstream.
-// Purpose: DeidEngine read path: pseudonymize, restore, restoreShape, hasUnknownTokens, plus buildEngine and the EphemeralShapeHook contract; no vault writes.
-// Data & Logic Flow: buildEngine consumes byValue/byToken maps and returns a DeidEngine; pseudonymize masks vault values and secrets case-insensitively; restore prefers recorded variants unless canonical; hasUnknownTokens detects un-restorable shapes.
+// Purpose: DeidEngine read path: pseudonymize, restore, restoreShape, hasUnknownTokens, findValueSpans, plus buildEngine and the EphemeralShapeHook contract; no vault writes.
+// Data & Logic Flow: buildEngine consumes byValue/byToken maps and returns a DeidEngine; pseudonymize masks vault values and secrets case-insensitively; restore prefers recorded variants unless canonical; hasUnknownTokens detects un-restorable shapes; findValueSpans returns non-overlapping sorted spans of vault value matches.
 // Key Components: DeidEngine, EphemeralShapeHook, buildEngine
 
 import { PLACEHOLDER_RE, placeholderFor } from "./vault"
@@ -20,6 +20,12 @@ export interface DeidEngine {
    */
   restoreShape(shape: string, canonical?: boolean): string;
   hasUnknownTokens(text: string): boolean;
+  /**
+   * Locate non-overlapping, sorted spans of every vault value occurrence in
+   * `text`, matched case-insensitively against the lowercased `byValue` keys
+   * with longest-value preference at equal start indexes.
+   */
+  findValueSpans(text: string): Array<{ index: number; length: number }>;
 }
 
 /**
@@ -257,5 +263,21 @@ export function buildEngine(
     return false;
   }
 
-  return { pseudonymize, restore, restoreShape, hasUnknownTokens };
+  function findValueSpans(text: string): Array<{ index: number; length: number }> {
+    if (!caseInsensitiveRegex || text.length === 0) return [];
+    const spans: Array<{ index: number; length: number }> = [];
+    caseInsensitiveRegex.lastIndex = 0;
+    let match: RegExpExecArray | null;
+    while ((match = caseInsensitiveRegex.exec(text)) !== null) {
+      const length = match[0].length;
+      if (length === 0) {
+        caseInsensitiveRegex.lastIndex += 1;
+        continue;
+      }
+      spans.push({ index: match.index, length });
+    }
+    return spans;
+  }
+
+  return { pseudonymize, restore, restoreShape, hasUnknownTokens, findValueSpans };
 }

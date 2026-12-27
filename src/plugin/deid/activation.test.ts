@@ -44,11 +44,18 @@ const baseOpts = {
 }
 
 function mockEngineHost(): void {
-  const fakeEngine: { pseudonymize: (s: string) => string; restore: (s: string) => string; restoreShape: (s: string) => string; hasUnknownTokens: (s: string) => boolean } = {
+  const fakeEngine: {
+    pseudonymize: (s: string) => string
+    restore: (s: string) => string
+    restoreShape: (s: string) => string
+    hasUnknownTokens: (s: string) => boolean
+    findValueSpans: (s: string) => Array<{ index: number; length: number }>
+  } = {
     pseudonymize: (s: string) => s,
     restore: (s: string) => s,
     restoreShape: (s: string) => s,
     hasUnknownTokens: () => false,
+    findValueSpans: () => [],
   }
   vi.mocked(engineHost.detectVault).mockReset()
   vi.mocked(engineHost.createHostEngine).mockReset()
