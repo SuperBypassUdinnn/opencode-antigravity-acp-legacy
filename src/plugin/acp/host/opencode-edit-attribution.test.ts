@@ -24,14 +24,14 @@ function writeObservation(overrides: Partial<AcpToolCallObservation> = {}): AcpT
   }
 }
 
-/** Waits until the file exists and `predicate` holds; append is fire-and-forget. */
+/** Waits until the file exists and `predicate` holds; append is fire-and-forget, so poll with real time to survive loaded CI runners. */
 async function until(file: string, predicate: (content: string) => boolean): Promise<string> {
-  for (let i = 0; i < 400; i++) {
+  for (let i = 0; i < 2000; i++) {
     if (existsSync(file)) {
       const content = readFileSync(file, "utf8")
       if (predicate(content)) return content
     }
-    await new Promise((resolve) => setImmediate(resolve))
+    await new Promise((resolve) => setTimeout(resolve, 5))
   }
   throw new Error(`edit attribution journal never satisfied the condition: ${file}`)
 }

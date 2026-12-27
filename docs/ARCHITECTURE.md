@@ -241,7 +241,9 @@ pathless observations are skipped, appends are serialized through a per-writer
 queue with size-based trimming, and every sink failure demotes to a debug
 diagnostic so attribution can never break turns, display, or narration. The
 bridge is independent of the tool-part capability and records in narration mode
-too. Consumers (the session-files/worktree-session attribution layer) read
+too. Journals are written asynchronously (fire-and-forget), so consumers poll
+rather than assume synchronous visibility. Consumers (the
+session-files/worktree-session attribution layer) read
 these journals as a fallback when their `OPENCODE_SESSION_ID` path yields
 nothing; the registry format and pre-commit hooks are unchanged.
 
