@@ -250,7 +250,9 @@ export class ProfileRuntimeManager {
     })
     // The compaction override is applied only through this profile's spawn
     // environment; real HOME is never merged back in and the value never leaks
-    // to the process environment.
+    // to the process environment. A stale host value is removed first so the
+    // manager is the single source of truth for this variable.
+    delete spawnEnv.AGY_CLI_AUTO_COMPACT_OVERRIDE
     if (compactOverride !== undefined && compactOverride.length > 0) {
       spawnEnv.AGY_CLI_AUTO_COMPACT_OVERRIDE = compactOverride
     }
