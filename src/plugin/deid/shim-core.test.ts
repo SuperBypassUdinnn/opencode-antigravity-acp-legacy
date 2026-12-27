@@ -8,11 +8,17 @@ import { join } from "node:path"
 import { tmpdir } from "node:os"
 import {
   buildShimEngine,
+  exfilDenyDecision,
   handlePostToolUse,
+  handlePreToolCall,
   handlePreToolUse,
+  PATH_ARG_KEYS,
   readHeartbeat,
+  readShimDenyPolicy,
   recordHeartbeat,
+  staticDenyDecision,
   type PreToolUseDecision,
+  type ShimDenyPolicy,
   type ShimHeartbeat,
 } from "./shim-core"
 import { loadSecretShapes } from "./secret-state"
@@ -283,6 +289,269 @@ describe("shim entry fail-open residual", () => {
         delete process.env.DEID_VAULT_PATH
         delete process.env.DEID_SHIM_HEARTBEAT
       }
+    } finally {
+      removeDir(dir)
+    }
+  })
+
+  it("denies a media-path tool call via main even when the vault is unreadable", () => {
+    const dir = makeDir()
+    try {
+      const vaultDir = join(dir, "vault-dir")
+      mkdirSync(vaultDir)
+      const heartbeat = join(dir, "heartbeat.json")
+      process.env.DEID_VAULT_PATH = vaultDir
+      process.env.DEID_SHIM_HEARTBEAT = heartbeat
+      process.env.DEID_MEDIA_DENY = "png,jpg"
+      try {
+        const result = main(
+          ["node", "shim", "pre"],
+          JSON.stringify({ toolCall: { name: "read_file", args: { Path: "/tmp/secret.PNG" } } }),
+        )
+        expect(result.exitCode).toBe(0)
+        const parsed = JSON.parse(result.stdout) as { decision?: string; reason?: string }
+        expect(parsed.decision).toBe("deny")
+        expect(typeof parsed.reason).toBe("string")
+        expect(parsed.reason).not.toContain("/tmp/secret.PNG")
+        const hb = readHeartbeat(heartbeat)
+        expect(hb).not.toBeNull()
+        if (hb) {
+          expect(hb.counts.error).toBe(1)
+          expect(hb.counts.deny).toBe(1)
+          expect(hb.counts.pre).toBe(1)
+        }
+      } finally {
+        delete process.env.DEID_VAULT_PATH
+        delete process.env.DEID_SHIM_HEARTBEAT
+        delete process.env.DEID_MEDIA_DENY
+      }
+    } finally {
+      removeDir(dir)
+    }
+  })
+
+  it("post mode still fails open immediately when the vault is unreadable even with deny env set", () => {
+    const dir = makeDir()
+    try {
+      const vaultDir = join(dir, "vault-dir")
+      mkdirSync(vaultDir)
+      const heartbeat = join(dir, "heartbeat.json")
+      process.env.DEID_VAULT_PATH = vaultDir
+      process.env.DEID_SHIM_HEARTBEAT = heartbeat
+      process.env.DEID_MEDIA_DENY = "png"
+      try {
+        const result = main(["node", "shim", "post"], JSON.stringify({ result: "hello" }))
+        expect(result.stdout).toBe("{}")
+        expect(result.exitCode).toBe(0)
+        const hb = readHeartbeat(heartbeat)
+        expect(hb).not.toBeNull()
+        if (hb) {
+          expect(hb.counts.error).toBe(1)
+          expect(hb.counts.post).toBe(0)
+        }
+      } finally {
+        delete process.env.DEID_VAULT_PATH
+        delete process.env.DEID_SHIM_HEARTBEAT
+        delete process.env.DEID_MEDIA_DENY
+      }
+    } finally {
+      removeDir(dir)
+    }
+  })
+})
+
+describe("static deny rules", () => {
+  it("readShimDenyPolicy parses csv and normalizes", () => {
+    const policy = readShimDenyPolicy({
+      DEID_MEDIA_DENY: " PNG, jpg , ,webp,png ",
+      DEID_DENY_TOOLS: " Web_Custom , , mcp_Danger ",
+    })
+    expect(policy).toEqual({
+      mediaExtensions: ["png", "jpg", "webp"],
+      forceDenyTools: ["web_custom", "mcp_danger"],
+    })
+  })
+
+  it("readShimDenyPolicy returns undefined when env unset", () => {
+    expect(readShimDenyPolicy({})).toBeUndefined()
+    expect(readShimDenyPolicy({ DEID_MEDIA_DENY: "", DEID_DENY_TOOLS: "" })).toBeUndefined()
+    expect(readShimDenyPolicy({ DEID_MEDIA_DENY: " , ", DEID_DENY_TOOLS: "   " })).toBeUndefined()
+  })
+
+  it("staticDenyDecision denies a forced tool name", () => {
+    const policy: ShimDenyPolicy = {
+      mediaExtensions: [],
+      forceDenyTools: ["danger_tool"],
+    }
+    const decision = staticDenyDecision(policy, { name: "DANGER_TOOL", args: { a: 1 } })
+    expect(decision).not.toBeNull()
+    expect(decision?.decision).toBe("deny")
+    expect(decision?.reason).toContain("DANGER_TOOL")
+  })
+
+  it("staticDenyDecision denies a media extension on a path argument case-insensitively", () => {
+    expect(PATH_ARG_KEYS).toEqual([
+      "path",
+      "Path",
+      "file_path",
+      "filePath",
+      "filepath",
+      "filename",
+      "file",
+      "target",
+      "uri",
+      "url",
+    ])
+    const policy: ShimDenyPolicy = {
+      mediaExtensions: ["png", "pdf"],
+      forceDenyTools: [],
+    }
+    const single = staticDenyDecision(policy, {
+      name: "read_file",
+      args: { filePath: "/home/user/diagram.PNG" },
+    })
+    expect(single?.decision).toBe("deny")
+    expect(single?.reason).not.toContain("/home/user/diagram.PNG")
+
+    const inArray = staticDenyDecision(policy, {
+      name: "read_files",
+      args: { path: ["/home/user/notes.md", "/home/user/report.PdF"] },
+    })
+    expect(inArray?.decision).toBe("deny")
+    expect(inArray?.reason).not.toContain("/home/user/report.PdF")
+
+    const nestedMcp = staticDenyDecision(policy, {
+      name: "mcp_read",
+      args: { "MCP Arguments": { uri: "file:///tmp/photo.png" } },
+    })
+    expect(nestedMcp?.decision).toBe("deny")
+  })
+
+  it("staticDenyDecision ignores extensions in non-path arguments", () => {
+    const policy: ShimDenyPolicy = {
+      mediaExtensions: ["png"],
+      forceDenyTools: [],
+    }
+    const decision = staticDenyDecision(policy, {
+      name: "write_note",
+      args: { content: "attach image.png later", title: "banner.png" },
+    })
+    expect(decision).toBeNull()
+  })
+
+  it("staticDenyDecision passes clean calls", () => {
+    const policy: ShimDenyPolicy = {
+      mediaExtensions: ["png", "pdf"],
+      forceDenyTools: ["danger_tool"],
+    }
+    const decision = staticDenyDecision(policy, {
+      name: "read_file",
+      args: { Path: "/home/user/notes.md" },
+    })
+    expect(decision).toBeNull()
+  })
+
+  it("exfilDenyDecision denies a vault value in restored args", () => {
+    const dir = makeDir()
+    try {
+      writeVault(dir, [
+        { type: "name", value: "Alice Smith", token: tok("NAME", 1), placeholder: ph("a1b2c3d4") },
+      ])
+      const engine = buildShimEngine(join(dir, "vault.json"), join(dir, "state.jsonl"))
+      const denied = exfilDenyDecision(engine, {
+        name: "web_search",
+        args: { query: "profile for " + ph("a1b2c3d4") },
+      })
+      expect(denied?.decision).toBe("deny")
+      expect(denied?.reason).not.toContain("Alice Smith")
+
+      const deniedShape = exfilDenyDecision(engine, {
+        name: "web_fetch",
+        args: { url: "https://example.com/" + tok("UNKNOWN", 7) },
+      })
+      expect(deniedShape?.decision).toBe("deny")
+      expect(deniedShape?.reason).toContain(tok("UNKNOWN", 7))
+
+      const clean = exfilDenyDecision(engine, {
+        name: "web_search",
+        args: { query: "vitest documentation" },
+      })
+      expect(clean).toBeNull()
+    } finally {
+      removeDir(dir)
+    }
+  })
+
+  it("exfilDenyDecision ignores non-exfil tools", () => {
+    const dir = makeDir()
+    try {
+      writeVault(dir, [
+        { type: "name", value: "Alice Smith", token: tok("NAME", 1), placeholder: ph("a1b2c3d4") },
+      ])
+      const engine = buildShimEngine(join(dir, "vault.json"), join(dir, "state.jsonl"))
+      const decision = exfilDenyDecision(engine, {
+        name: "read_file",
+        args: { content: "profile for " + ph("a1b2c3d4") },
+      })
+      expect(decision).toBeNull()
+    } finally {
+      removeDir(dir)
+    }
+  })
+
+  it("handlePreToolCall denies media paths without an engine", () => {
+    const policy: ShimDenyPolicy = {
+      mediaExtensions: ["png"],
+      forceDenyTools: [],
+    }
+    const denied = handlePreToolCall(policy, null, {
+      name: "read_file",
+      args: { path: "/tmp/image.png" },
+    })
+    expect(denied.decision).toBe("deny")
+    expect(typeof denied.reason).toBe("string")
+
+    const failOpen = handlePreToolCall(policy, null, {
+      name: "read_file",
+      args: { path: "/tmp/notes.md" },
+    })
+    expect(failOpen).toEqual({})
+  })
+
+  it("handlePreToolCall restores args with an engine and no deny", () => {
+    const dir = makeDir()
+    try {
+      writeVault(dir, [
+        { type: "name", value: "Alice Smith", token: tok("NAME", 1), placeholder: ph("a1b2c3d4") },
+      ])
+      const engine = buildShimEngine(join(dir, "vault.json"), join(dir, "state.jsonl"))
+      const policy: ShimDenyPolicy = {
+        mediaExtensions: ["png"],
+        forceDenyTools: [],
+      }
+      const decision = handlePreToolCall(policy, engine, {
+        name: "read_file",
+        args: { path: "/tmp/notes.md", note: "for " + ph("a1b2c3d4") },
+      })
+      expect(decision).toEqual({
+        overwrite: { path: "/tmp/notes.md", note: "for Alice Smith" },
+      })
+
+      // Exfil tool with vault value is denied when policy is active.
+      const exfilDenied = handlePreToolCall(policy, engine, {
+        name: "web_search",
+        args: { query: ph("a1b2c3d4") },
+      })
+      expect(exfilDenied.decision).toBe("deny")
+
+      // Without policy (partial mode), exfil deny is off and existing restore applies.
+      const partial = handlePreToolCall(undefined, engine, {
+        name: "web_search",
+        args: { query: ph("a1b2c3d4") },
+      })
+      expect(partial).toEqual({
+        overwrite: { query: "Alice Smith" },
+      })
     } finally {
       removeDir(dir)
     }

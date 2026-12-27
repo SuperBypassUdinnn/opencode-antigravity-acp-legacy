@@ -1,8 +1,9 @@
-// Purpose: deid shim core: PreToolUse restore/deny, PostToolUse masking, counter-only heartbeat.
-// Data & Logic Flow: engine per invocation from DEID_VAULT_PATH + DEID_SHIM_STATE; restore args, mask results, count events.
-// Key Components: buildShimEngine, handlePreToolUse, handlePostToolUse, recordHeartbeat, readHeartbeat
+// Purpose: deid shim core: PreToolUse static deny/restore/deny, PostToolUse masking, counter-only heartbeat.
+// Data & Logic Flow: engine per invocation from DEID_VAULT_PATH + DEID_SHIM_STATE; optional deny policy from DEID_MEDIA_DENY/DEID_DENY_TOOLS; deny static matches even without an engine, restore args, deny exfil leaks, mask results, count events.
+// Key Components: buildShimEngine, readShimDenyPolicy, PATH_ARG_KEYS, staticDenyDecision, exfilDenyDecision, handlePreToolCall, handlePreToolUse, handlePostToolUse, recordHeartbeat, readHeartbeat
 
 import { closeSync, openSync, readFileSync, renameSync, writeSync } from "node:fs"
+import { BUILTIN_EXFIL_TOOL_NAMES, normalizeExtensionList } from "./strict-settings"
 import { buildEngine, type DeidEngine } from "./transform"
 import { buildMaps, compileSecretIgnores, DeidVaultError, loadVaultFrom } from "./vault"
 import { compileSecretPrefixes } from "./secrets"
@@ -120,6 +121,163 @@ function scanString(s: string, engine: DeidEngine): string | null {
     if (engine.restoreShape(shape) === shape) return shape
   }
   return null
+}
+
+export interface ShimDenyPolicy {
+  mediaExtensions: readonly string[]
+  forceDenyTools: readonly string[]
+}
+
+export const PATH_ARG_KEYS: readonly string[] = [
+  "path",
+  "Path",
+  "file_path",
+  "filePath",
+  "filepath",
+  "filename",
+  "file",
+  "target",
+  "uri",
+  "url",
+]
+
+const PATH_ARG_KEY_SET: ReadonlySet<string> = new Set(PATH_ARG_KEYS)
+const EXFIL_TOOL_NAME_SET: ReadonlySet<string> = new Set(
+  BUILTIN_EXFIL_TOOL_NAMES.map((name) => name.toLowerCase()),
+)
+
+function parseCsvList(raw: string | undefined): string[] {
+  if (raw === undefined || raw.length === 0) return []
+  return normalizeExtensionList(raw.split(","))
+}
+
+export function readShimDenyPolicy(env: NodeJS.ProcessEnv): ShimDenyPolicy | undefined {
+  const mediaExtensions = parseCsvList(env.DEID_MEDIA_DENY)
+  const forceDenyTools = parseCsvList(env.DEID_DENY_TOOLS)
+  if (mediaExtensions.length === 0 && forceDenyTools.length === 0) {
+    return undefined
+  }
+  return { mediaExtensions, forceDenyTools }
+}
+
+function matchMediaExtension(candidate: string, extensions: readonly string[]): string | null {
+  const lower = candidate.toLowerCase()
+  for (const ext of extensions) {
+    if (ext.length === 0) continue
+    const normalized = ext.toLowerCase()
+    if (lower.endsWith("." + normalized)) {
+      return normalized
+    }
+  }
+  return null
+}
+
+function findMediaExtensionInArgs(
+  args: Record<string, unknown>,
+  extensions: readonly string[],
+): string | null {
+  for (const key of Object.keys(args)) {
+    const value = args[key]
+    if (PATH_ARG_KEY_SET.has(key)) {
+      if (typeof value === "string") {
+        const hit = matchMediaExtension(value, extensions)
+        if (hit !== null) return hit
+      } else if (Array.isArray(value)) {
+        for (const item of value) {
+          if (typeof item === "string") {
+            const hit = matchMediaExtension(item, extensions)
+            if (hit !== null) return hit
+          }
+        }
+      }
+    }
+    if (isPlainObject(value)) {
+      const hit = findMediaExtensionInArgs(value, extensions)
+      if (hit !== null) return hit
+    }
+  }
+  return null
+}
+
+export function staticDenyDecision(
+  policy: ShimDenyPolicy,
+  call: { name: string; args: Record<string, unknown> },
+): { decision: "deny"; reason: string } | null {
+  const lowerName = call.name.toLowerCase()
+  for (const denied of policy.forceDenyTools) {
+    if (denied.toLowerCase() === lowerName) {
+      return {
+        decision: "deny",
+        reason: `deid strict: deny tool ${call.name} (force-deny policy)`,
+      }
+    }
+  }
+  if (policy.mediaExtensions.length > 0) {
+    const ext = findMediaExtensionInArgs(call.args, policy.mediaExtensions)
+    if (ext !== null) {
+      return {
+        decision: "deny",
+        reason: `deid strict: deny tool ${call.name}: media path (.${ext}); use a text-based alternative`,
+      }
+    }
+  }
+  return null
+}
+
+function hasSensitiveValue(value: unknown, engine: DeidEngine): boolean {
+  if (typeof value === "string") return engine.pseudonymize(value) !== value
+  if (Array.isArray(value)) return value.some((item) => hasSensitiveValue(item, engine))
+  if (isPlainObject(value)) {
+    return Object.keys(value).some((key) => hasSensitiveValue(value[key]!, engine))
+  }
+  return false
+}
+
+export function exfilDenyDecision(
+  engine: DeidEngine,
+  call: { name: string; args: Record<string, unknown> },
+): { decision: "deny"; reason: string } | null {
+  if (!EXFIL_TOOL_NAME_SET.has(call.name.toLowerCase())) {
+    return null
+  }
+  const restored = deepRestoreObject(engine, call.args)
+  const unrestorable = findUnrestorableShape(restored, engine)
+  if (unrestorable !== null) {
+    return {
+      decision: "deny",
+      reason: `deid strict: deny tool ${call.name}: unmatched shape ${unrestorable}`,
+    }
+  }
+  if (hasSensitiveValue(restored, engine)) {
+    return {
+      decision: "deny",
+      reason: `deid strict: deny tool ${call.name}: sensitive value in exfil tool arguments`,
+    }
+  }
+  return null
+}
+
+export function handlePreToolCall(
+  policy: ShimDenyPolicy | undefined,
+  engine: DeidEngine | null,
+  call: { name: string; args: Record<string, unknown> },
+): Record<string, unknown> {
+  if (policy !== undefined) {
+    const denied = staticDenyDecision(policy, call)
+    if (denied !== null) {
+      return denied
+    }
+  }
+  if (engine === null) {
+    return {}
+  }
+  if (policy !== undefined) {
+    const exfilDenied = exfilDenyDecision(engine, call)
+    if (exfilDenied !== null) {
+      return exfilDenied
+    }
+  }
+  return handlePreToolUse(engine, call)
 }
 
 export function handlePreToolUse(

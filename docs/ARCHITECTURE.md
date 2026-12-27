@@ -477,6 +477,21 @@ the fail-open residual). Heartbeat records are counter-only (`version: 1`,
 ISO `lastEventAt`, `pre`/`post`/`deny`/`error` counts) and never contain
 payloads.
 
+In strict mode, `readShimDenyPolicy` parses `DEID_MEDIA_DENY` and
+`DEID_DENY_TOOLS` CSV env vars into normalized lists (returning `undefined`
+when both are unset or empty so partial-mode behavior is unchanged).
+`handlePreToolCall` evaluates `staticDenyDecision` first (case-insensitive
+force-deny tool names, then media extensions on any string or string-array
+element under `PATH_ARG_KEYS`, recursively across nested argument objects) even
+when `buildShimEngine` failed and `engine` is `null`; in `pre` mode `shim.ts`
+records an `error` heartbeat and continues with `engine = null` so static deny
+still runs, while `post` mode still fails open immediately without an engine.
+When an engine and policy are both present, `exfilDenyDecision` also denies
+`BUILTIN_EXFIL_TOOL_NAMES` calls whose restored arguments contain an
+unrestorable shape or change under `engine.pseudonymize`. Deny reasons never
+include path or vault values; denied calls increment both `pre` and `deny`
+heartbeat counters.
+
 `provisionHooksBundle` (`src/plugin/deid/provision.ts`) creates `<geminiRoot>/config/plugins/deid-adapter/`
 and the shim data dir (`DEID_SHIM_STATE`/`DEID_SHIM_HEARTBEAT` home) at mode 0700, writes
 `plugin.json` (`{ "name": "deid-adapter" }`) and `hooks.json` (PreToolUse/PostToolUse, matcher `*`,
