@@ -17,6 +17,8 @@
  *                         wrapper that runs the tool-part core from source.
  *   OPENCODE_CLONE        clone root used for the default wrapper (informational).
  *   ACP_INTEGRATION_AGY   agy binary (default /usr/bin/agy).
+ *   ACP_INTEGRATION_PROFILE_HOME  owner-signed-in HOME used as the live
+ *                         profile without copying credentials.
  *
  * Prints one line per scenario ([PASS] / [FAIL] / [NOT PERFORMED]) and exits
  * 0 when every scenario passed or was explicitly not performed. A scenario
@@ -34,7 +36,7 @@ const root = resolve(dirname(fileURLToPath(import.meta.url)), "..")
 const distEntry = join(root, "dist", "index.js")
 const binary = process.env.OPENCODE_BIN ?? "opencode"
 const AGY_PATH = process.env.ACP_INTEGRATION_AGY ?? "/usr/bin/agy"
-const ACP_MODEL = "antigravity-acp/gemini-4-neon-high"
+const ACP_MODEL = "antigravity-acp/gemini-4-neon"
 const ACP_MIN_VERSION = "1.5.22"
 const RUN_TIMEOUT_MS = 240_000
 const SERVER_STARTUP_MS = 45_000
@@ -152,13 +154,23 @@ async function startServer(extraConfig) {
   writeFileSync(join(loaderPackage, "index.js"), `export * from ${JSON.stringify(distEntry)}\nexport { default } from ${JSON.stringify(distEntry)}\n`)
   writeFileSync(join(loaderPackage, "package.json"), JSON.stringify({ name: "antigravity-runtime-plugin-loader", type: "module", main: "index.js" }))
 
-  writeFileSync(join(config, "antigravity.json"), JSON.stringify({
+  const antigravityConfig = {
     agy_path: AGY_PATH,
     acp_min_version: ACP_MIN_VERSION,
     acp_mcp_scope: "managed",
     acp_permission_fallback: "deny",
     ...(extraConfig ?? {}),
-  }))
+  }
+  // Owner-driven live mode: point the default profile at a persistent HOME
+  // the owner signed in to themselves; the harness never copies credentials.
+  const profileHome = process.env.ACP_INTEGRATION_PROFILE_HOME
+  if (profileHome) {
+    antigravityConfig.profiles = { live: { home: profileHome } }
+    antigravityConfig.default_profile = "live"
+    antigravityConfig.acp_gemini_dir = profileHome + "/.gemini"
+    antigravityConfig.acp_mcp_scope = "inherit"
+  }
+  writeFileSync(join(config, "antigravity.json"), JSON.stringify(antigravityConfig))
   writeFileSync(join(config, "opencode.json"), JSON.stringify({
     plugins: [loaderPackage],
     update: "disable",
@@ -171,7 +183,7 @@ async function startServer(extraConfig) {
   const logFd = openSync(serverProcLog, "w")
   serverProc = spawn(binary, ["serve", "--port", String(port), "--hostname", "127.0.0.1"], {
     cwd: workspace,
-    env: { ...process.env, XDG_CONFIG_HOME: join(temporary, "config"), XDG_DATA_HOME: join(temporary, "data"), XDG_CACHE_HOME: join(temporary, "cache"), XDG_STATE_HOME: join(temporary, "state") },
+    env: { ...process.env, XDG_CONFIG_HOME: join(temporary, "config"), XDG_DATA_HOME: join(temporary, "data"), XDG_CACHE_HOME: join(temporary, "cache"), XDG_STATE_HOME: join(temporary, "state"), OPENCODE_CONFIG_DIR: config, OPENCODE_ANTIGRAVITY_CONSOLE_LOG: "1" },
     stdio: ["ignore", logFd, logFd],
   })
   serverPassword = null
@@ -264,13 +276,22 @@ async function echoTurnFacts(sessionID, marker) {
   const parts = await sessionParts(sessionID)
   const tools = toolParts(parts)
   const narration = narrationLines(parts)
-  const acp = tools.find((part) => typeof part?.state?.input?.CommandLine === "string" && part.state.input.CommandLine.includes(marker))
+  const acp = tools.find((part) => typeof part?.state?.input?.command === "string" && part.state.input.command.includes(marker))
+  const output = (part) => {
+    const content = part?.state?.content
+    if (!Array.isArray(content)) return ""
+    return content
+      .filter((item) => item?.type === "text" && typeof item.text === "string")
+      .map((item) => item.text)
+      .join("\n")
+  }
   return {
     turn,
     parts,
     tools,
     narration,
     acpPart: acp ?? null,
+    acpOutput: output(acp),
     outputReached: turn.output.includes(marker),
   }
 }
@@ -290,11 +311,12 @@ async function scenarioToolPartDisplayed() {
       const completed = part?.state?.status === "completed"
       const localExecution = part?.executed === false
       const displayOnly = part?.displayOnly === true
-      const agyName = part?.name === "run_command"
+      const canonicalName = part?.name === "shell"
       const outputReached = facts.outputReached
+      const outputDisplayed = facts.acpOutput.includes(marker)
       const noNarration = facts.narration.length === 0
-      if (!completed || !localExecution || !displayOnly || !agyName || !outputReached || !noNarration) {
-        return recordFinding(name, "FAIL", `tool-part contract not met: status=${part?.state?.status}, executed=${part?.executed}, displayOnly=${part?.displayOnly}, name=${part?.name}, outputReached=${outputReached}, narrationLines=${facts.narration.length}`, JSON.stringify(part).slice(-400))
+      if (!completed || !localExecution || !displayOnly || !canonicalName || !outputReached || !outputDisplayed || !noNarration) {
+        return recordFinding(name, "FAIL", `tool-part contract not met: status=${part?.state?.status}, executed=${part?.executed}, displayOnly=${part?.displayOnly}, name=${part?.name}, input=${JSON.stringify(part?.state?.input)}, outputReached=${outputReached}, outputDisplayed=${outputDisplayed}, narrationLines=${facts.narration.length}`, JSON.stringify(part).slice(-400))
       }
       // A follow-up turn in the same session proves the display-only part did
       // not poison the model history: the request still completes.

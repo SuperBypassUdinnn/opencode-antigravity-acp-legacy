@@ -1,5 +1,5 @@
 // Purpose: Map agy tool_call notifications to OpenCode tool-part start, complete, fail calls so tools render as native parts; hosts without it keep narration.
-// Data & Logic Flow: reflect dispatches by status: failed or cancelled call fail with joined content, completed calls start then complete with joined output, other statuses call start with raw input; host failure resolves false and falls back to narration.
+// Data & Logic Flow: reflect dispatches by status: failed or cancelled call fail with joined content, completed calls start then complete with joined output, other statuses call start with redacted input; host failure resolves false and falls back to narration.
 // Key Components: AcpToolPartAPI, createOpencodeToolPartGateway, detectToolPartAPI, outputText, displayName helpers.
 //
 // OpenCode adapter of the `ToolPartGateway` port: maps agy ACP tool call
@@ -30,7 +30,7 @@
 //
 //
 import type { AcpToolCallObservation, ToolPartGateway } from "../ports"
-import { buildDiffMetadata, mapToolForDisplay, redactInput } from "../tool-display"
+import { buildDiffMetadata, extractTextContent, mapToolForDisplay, redactInput } from "../tool-display"
 
 /**
  * Host API shape of `ctx.session.toolPart` as shipped by OpenCode cores that
@@ -62,13 +62,12 @@ const COMPLETED_STATUS = "completed"
 
 /**
  * Joins the text chunks of a tool call's content; undefined when there is
- * none. Image and resource chunks are not representable in the gateway's
- * text-only output for now and are skipped.
+ * none. Handles both flat text blocks and agy's nested content block shape.
+ * Image and resource chunks are not representable in the gateway's text-only
+ * output for now and are skipped.
  */
 function outputText(observation: AcpToolCallObservation): string | undefined {
-  const texts = (observation.content ?? [])
-    .filter((chunk) => (chunk.type === undefined || chunk.type === "text") && typeof chunk.text === "string")
-    .map((chunk) => chunk.text as string)
+  const texts = extractTextContent(observation.content)
   if (texts.length === 0) return undefined
   return texts.join("\n")
 }
