@@ -550,8 +550,12 @@ every family meant for real traffic needs a row here.
   stale closures captured before a plugin reload (reconciliation re-runs setup
   while turns are in flight) delegate to the newest generation instead of
   failing with "ProfileRuntimeManager has been disposed". A cleanup unregisters
-  only when it still owns the newest generation. Session continuity across a
-  reload comes from persisted session bindings and ACP session-map replay.
+  only when it still owns the newest generation. The registry lives on
+  `globalThis` because a reload can re-evaluate the module graph with a fresh
+  `require.cache`, and the host AISDK service caches SDKs and language models
+  per model for process lifetime, so closures from an earlier evaluation stay
+  callable. Session continuity across a reload comes from persisted session
+  bindings and ACP session-map replay.
 - `loadConfigState(directory, env?)` — provenance-aware v2 config load.
 - `loadConfig(directory, env?)` — convenience wrapper returning `loadConfigState(directory, env).config`.
 - `writeUserConfig(input)` — atomic user-config write with backup.
