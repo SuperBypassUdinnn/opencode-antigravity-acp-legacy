@@ -33,7 +33,7 @@ The `antigravity-acp` model runs inside `agy`, not inside OpenCode. OpenCode-sid
 | OpenCode MCP servers | `call_mcp_tool` with `ServerName` and `ToolName` arguments |
 | Asking the user | `ask_question`, answered through an OpenCode form or numbered text |
 
-Only `question` is bridged to OpenCode; no other OpenCode tools are exposed to agy. The model chosen in OpenCode is applied to the agy session via `session/set_model`; agy canonicalizes the echoed id (for example `gemini-4-hydrogen-high` is echoed as `gemini-4-hydrogen`).
+Only `question` is bridged to OpenCode; no other OpenCode tools are exposed to agy. On hosts exposing `ctx.session.toolPart`, completed edit-family calls carry `metadata.files[]` built from agy's ACP diff blocks as whole-file unified diffs so the TUI edit card renders inline; calls without usable diff blocks omit `metadata`. The model chosen in OpenCode is applied to the agy session via `session/set_model`; agy canonicalizes the echoed id (for example `gemini-4-hydrogen-high` is echoed as `gemini-4-hydrogen`).
 
 ## Question behaviour
 

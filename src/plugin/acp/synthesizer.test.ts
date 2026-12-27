@@ -613,6 +613,28 @@ describe("SseSynthesizer tool-part gateway", () => {
     s.onUpdate(toolCall("echo test", "execute"))
     expect(s.chunks().some((c) => c.includes("[tool] echo test"))).toBe(true)
   })
+
+  it("carries ACP diff block fields through to the tool observation", async () => {
+    const { s, observations } = synthWithGateway(() => Promise.resolve(true))
+    s.onUpdate(
+      toolCallFull({
+        sessionUpdate: "tool_call",
+        toolCallId: "call_diff",
+        name: "edit_file",
+        status: "completed",
+        content: [{ type: "diff", path: "src/a.ts", oldText: "old\n", newText: "new\n" }],
+      }),
+    )
+    await flush()
+    expect(observations).toEqual([
+      {
+        toolCallId: "call_diff",
+        name: "edit_file",
+        status: "completed",
+        content: [{ type: "diff", path: "src/a.ts", oldText: "old\n", newText: "new\n" }],
+      },
+    ])
+  })
 })
 
 describe("SseSynthesizer display mode", () => {

@@ -100,7 +100,7 @@ export interface AcpToolCallObservation {
   title?: string
   status?: string
   rawInput?: Record<string, unknown>
-  content?: Array<{ type?: string; text?: string }>
+  content?: Array<{ type?: string; text?: string; path?: string; oldText?: string; newText?: string }>
 }
 
 /**

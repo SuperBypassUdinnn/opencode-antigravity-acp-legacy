@@ -247,14 +247,23 @@ export class SseSynthesizer {
         const nameStr = typeof name === "string" && name.length > 0 ? name : undefined
         const content = u.update["content"]
         const contentChunks: AcpToolCallObservation["content"] = Array.isArray(content)
-          ? content.map((chunk) => ({
-              type: chunk && typeof chunk === "object" && typeof (chunk as { type?: unknown }).type === "string"
-                ? (chunk as { type: string }).type
-                : undefined,
-              text: chunk && typeof chunk === "object" && typeof (chunk as { text?: unknown }).text === "string"
-                ? (chunk as { text: string }).text
-                : undefined,
-            }))
+          ? content.map((chunk) => {
+              if (!chunk || typeof chunk !== "object") return {}
+              const raw = chunk as {
+                type?: unknown
+                text?: unknown
+                path?: unknown
+                oldText?: unknown
+                newText?: unknown
+              }
+              return {
+                ...(typeof raw.type === "string" ? { type: raw.type } : {}),
+                ...(typeof raw.text === "string" ? { text: raw.text } : {}),
+                ...(typeof raw.path === "string" ? { path: raw.path } : {}),
+                ...(typeof raw.oldText === "string" ? { oldText: raw.oldText } : {}),
+                ...(typeof raw.newText === "string" ? { newText: raw.newText } : {}),
+              }
+            })
           : undefined
         const call = { title: titleStr, status: statusStr, toolSummary }
 
