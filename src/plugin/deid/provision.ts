@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url"
 import { dirname, join } from "node:path"
 import { managedGeminiDir } from "../config/schema"
 import { DeidActivationError } from "./engine-host"
+import { normalizeExtensionList } from "./strict-settings"
 export { DeidActivationError }
 
 const PLUGIN_DIR_NAME = "deid-adapter"
@@ -76,15 +77,30 @@ export function deidAdapterPaths(geminiRoot: string): {
 
 const PLUGIN_JSON = JSON.stringify({ name: PLUGIN_DIR_NAME }, null, 2) + "\n"
 
+function formatDenyCsv(values: readonly string[], label: string): string {
+  const csv = normalizeExtensionList(values).join(",")
+  if (csv.includes("'")) {
+    throw new DeidActivationError(
+      `deid activation failed: ${label} must not contain single quotes`,
+    )
+  }
+  return csv
+}
+
 function hooksJson(input: {
   vaultPath: string
   statePath: string
   heartbeatPath: string
   shimJsPath: string
+  mediaExtensions: readonly string[]
+  denyTools: readonly string[]
 }): string {
-  const { vaultPath, statePath, heartbeatPath, shimJsPath } = input
-  const pre = `DEID_VAULT_PATH='${vaultPath}' DEID_SHIM_STATE='${statePath}' DEID_SHIM_HEARTBEAT='${heartbeatPath}' node '${shimJsPath}' pre`
-  const post = `DEID_VAULT_PATH='${vaultPath}' DEID_SHIM_STATE='${statePath}' DEID_SHIM_HEARTBEAT='${heartbeatPath}' node '${shimJsPath}' post`
+  const { vaultPath, statePath, heartbeatPath, shimJsPath, mediaExtensions, denyTools } = input
+  const mediaDenyCsv = formatDenyCsv(mediaExtensions, "mediaExtensions")
+  const denyToolsCsv = formatDenyCsv(denyTools, "denyTools")
+  const envPrefix = `DEID_VAULT_PATH='${vaultPath}' DEID_SHIM_STATE='${statePath}' DEID_SHIM_HEARTBEAT='${heartbeatPath}' DEID_MEDIA_DENY='${mediaDenyCsv}' DEID_DENY_TOOLS='${denyToolsCsv}'`
+  const pre = `${envPrefix} node '${shimJsPath}' pre`
+  const post = `${envPrefix} node '${shimJsPath}' post`
   return JSON.stringify(
     {
       [PLUGIN_DIR_NAME]: {
@@ -102,11 +118,23 @@ export function provisionHooksBundle(input: {
   shimJsPath: string
   vaultPath: string
   dataDir: string
+  mediaExtensions: readonly string[]
+  denyTools: readonly string[]
 }): { pluginDir: string; heartbeatPath: string } {
-  const { geminiRoot, shimJsPath, vaultPath, dataDir } = input
+  const { geminiRoot, shimJsPath, vaultPath, dataDir, mediaExtensions, denyTools } = input
   const pluginDir = join(geminiRoot, "config", "plugins", PLUGIN_DIR_NAME)
   const statePath = join(dataDir, "shim-state.jsonl")
   const heartbeatPath = join(dataDir, "heartbeat.jsonl")
+
+  const nextPluginJson = PLUGIN_JSON
+  const nextHooksJson = hooksJson({
+    vaultPath,
+    statePath,
+    heartbeatPath,
+    shimJsPath,
+    mediaExtensions,
+    denyTools,
+  })
 
   mkdirSync(pluginDir, { recursive: true, mode: 0o700 })
   chmodSync(pluginDir, 0o700)
@@ -115,8 +143,6 @@ export function provisionHooksBundle(input: {
 
   const pluginJsonPath = join(pluginDir, "plugin.json")
   const hooksJsonPath = join(pluginDir, "hooks.json")
-  const nextPluginJson = PLUGIN_JSON
-  const nextHooksJson = hooksJson({ vaultPath, statePath, heartbeatPath, shimJsPath })
 
   if (!existsSync(pluginJsonPath) || readFileSync(pluginJsonPath, "utf8") !== nextPluginJson) {
     writeFileSync(pluginJsonPath, nextPluginJson, { encoding: "utf8", mode: 0o600 })

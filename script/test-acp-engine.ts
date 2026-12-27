@@ -1205,7 +1205,14 @@ async function checkDeid(): Promise<CheckResult> {
     }
     const geminiRoot = join(root, "gemini")
     const dataDir = join(geminiRoot, "antigravity-cli", "plugin_data", "deid-adapter")
-    const { heartbeatPath } = provisionHooksBundle({ geminiRoot, shimJsPath, vaultPath, dataDir })
+    const { heartbeatPath } = provisionHooksBundle({
+      geminiRoot,
+      shimJsPath,
+      vaultPath,
+      dataDir,
+      mediaExtensions: [],
+      denyTools: [],
+    })
     previousVaultEnv = process.env.DEID_VAULT_PATH
     process.env.DEID_VAULT_PATH = vaultPath
     const activation = createDeidActivation({

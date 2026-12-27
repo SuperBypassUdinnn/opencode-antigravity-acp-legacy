@@ -495,7 +495,7 @@ heartbeat counters.
 `provisionHooksBundle` (`src/plugin/deid/provision.ts`) creates `<geminiRoot>/config/plugins/deid-adapter/`
 and the shim data dir (`DEID_SHIM_STATE`/`DEID_SHIM_HEARTBEAT` home) at mode 0700, writes
 `plugin.json` (`{ "name": "deid-adapter" }`) and `hooks.json` (PreToolUse/PostToolUse, matcher `*`,
-single-quoted `DEID_VAULT_PATH`/`DEID_SHIM_STATE`/`DEID_SHIM_HEARTBEAT`/`node` baked values, timeout 25)
+single-quoted `DEID_VAULT_PATH`/`DEID_SHIM_STATE`/`DEID_SHIM_HEARTBEAT`/`DEID_MEDIA_DENY`/`DEID_DENY_TOOLS`/`node` baked values, timeout 25)
 for the `sh -c` inline-env form, and resolves the shim via `resolveShimJsPath` (`dist/src/plugin/deid/shim.js`
 nearest the package.json ancestor of `import.meta.url`) and the root via `resolveGeminiRoot`
 (`acp_gemini_dir` for the custom scope; `managedGeminiDir()` —
@@ -505,7 +505,7 @@ across profiles — for the managed scope; `isolated`/`inherit` are rejected).
 createDeidActivation accepts an optional shimJsPath; when provided it is used
 verbatim (activation tests inject a stub so they never depend on the dist build
 artifact), otherwise resolveShimJsPath resolves dist/src/plugin/deid/shim.js.
-Rewrite is idempotent and byte-identical. Activation tests are hermetic twice
+Rewrite is idempotent and byte-identical; `DEID_MEDIA_DENY` and `DEID_DENY_TOOLS` are baked at provisioning as lowercase CSV strings (empty when none, single quotes rejected) so `hooks.json` is rewritten only when a baked value changes. Activation tests are hermetic twice
 over: the capability test pins a fixture vault via DEID_VAULT_PATH (a clean
 runner has no ambient vault) on top of the stub shim.
 

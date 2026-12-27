@@ -61,6 +61,8 @@ describe("provisionHooksBundle", () => {
       shimJsPath,
       vaultPath,
       dataDir,
+      mediaExtensions: [],
+      denyTools: [],
     })
 
     expect(pluginDir).toBe(join(geminiRoot, "config", "plugins", "deid-adapter"))
@@ -81,7 +83,7 @@ describe("provisionHooksBundle", () => {
               {
                 type: "command",
                 timeout: 25,
-                command: `DEID_VAULT_PATH='${vaultPath}' DEID_SHIM_STATE='${statePath}' DEID_SHIM_HEARTBEAT='${heartbeatPath}' node '${shimJsPath}' pre`,
+                command: `DEID_VAULT_PATH='${vaultPath}' DEID_SHIM_STATE='${statePath}' DEID_SHIM_HEARTBEAT='${heartbeatPath}' DEID_MEDIA_DENY='' DEID_DENY_TOOLS='' node '${shimJsPath}' pre`,
               },
             ],
           },
@@ -93,7 +95,7 @@ describe("provisionHooksBundle", () => {
               {
                 type: "command",
                 timeout: 25,
-                command: `DEID_VAULT_PATH='${vaultPath}' DEID_SHIM_STATE='${statePath}' DEID_SHIM_HEARTBEAT='${heartbeatPath}' node '${shimJsPath}' post`,
+                command: `DEID_VAULT_PATH='${vaultPath}' DEID_SHIM_STATE='${statePath}' DEID_SHIM_HEARTBEAT='${heartbeatPath}' DEID_MEDIA_DENY='' DEID_DENY_TOOLS='' node '${shimJsPath}' post`,
               },
             ],
           },
@@ -111,7 +113,14 @@ describe("provisionHooksBundle", () => {
     const vaultPath = join(root, "vault.json")
     writeFileSync(vaultPath, "{}")
 
-    const input = { geminiRoot, shimJsPath, vaultPath, dataDir }
+    const input = {
+      geminiRoot,
+      shimJsPath,
+      vaultPath,
+      dataDir,
+      mediaExtensions: [],
+      denyTools: [],
+    }
     const first = provisionHooksBundle(input)
     const pluginJson1 = readFileSync(join(first.pluginDir, "plugin.json"), "utf8")
     const hooksJson1 = readFileSync(join(first.pluginDir, "hooks.json"), "utf8")
@@ -123,6 +132,164 @@ describe("provisionHooksBundle", () => {
     expect(pluginJson2).toBe(pluginJson1)
     expect(hooksJson2).toBe(hooksJson1)
     rmSync(root, { recursive: true, force: true })
+  })
+
+  it("hooks json bakes the strict deny env into pre and post commands", () => {
+    const root = tempDir("strict-env")
+    try {
+      const geminiRoot = join(root, "gemini")
+      const dataDir = join(root, "data")
+      const shimJsPath = writeStubShim(root)
+      const vaultPath = join(root, "vault.json")
+      writeFileSync(vaultPath, "{}")
+      const statePath = join(dataDir, "shim-state.jsonl")
+
+      const { pluginDir, heartbeatPath } = provisionHooksBundle({
+        geminiRoot,
+        shimJsPath,
+        vaultPath,
+        dataDir,
+        mediaExtensions: ["PNG", "pdf", "png"],
+        denyTools: ["Danger_Tool", "mcp_secret"],
+      })
+      const hooks = JSON.parse(readFileSync(join(pluginDir, "hooks.json"), "utf8")) as {
+        "deid-adapter": {
+          PreToolUse: Array<{ hooks: Array<{ command: string }> }>
+          PostToolUse: Array<{ hooks: Array<{ command: string }> }>
+        }
+      }
+      const envPrefix = `DEID_VAULT_PATH='${vaultPath}' DEID_SHIM_STATE='${statePath}' DEID_SHIM_HEARTBEAT='${heartbeatPath}' DEID_MEDIA_DENY='png,pdf' DEID_DENY_TOOLS='danger_tool,mcp_secret'`
+      expect(hooks["deid-adapter"].PreToolUse[0]?.hooks[0]?.command).toBe(`${envPrefix} node '${shimJsPath}' pre`)
+      expect(hooks["deid-adapter"].PostToolUse[0]?.hooks[0]?.command).toBe(`${envPrefix} node '${shimJsPath}' post`)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it("hooks json is unchanged when provisioned twice with the same inputs", () => {
+    const root = tempDir("strict-idem")
+    try {
+      const geminiRoot = join(root, "gemini")
+      const dataDir = join(root, "data")
+      const shimJsPath = writeStubShim(root)
+      const vaultPath = join(root, "vault.json")
+      writeFileSync(vaultPath, "{}")
+      const input = {
+        geminiRoot,
+        shimJsPath,
+        vaultPath,
+        dataDir,
+        mediaExtensions: ["png", "jpg"],
+        denyTools: ["web_custom"],
+      }
+      const first = provisionHooksBundle(input)
+      const hooksPath = join(first.pluginDir, "hooks.json")
+      const bytes1 = readFileSync(hooksPath)
+      const mtime1 = statSync(hooksPath).mtimeMs
+      provisionHooksBundle(input)
+      const bytes2 = readFileSync(hooksPath)
+      const mtime2 = statSync(hooksPath).mtimeMs
+      expect(bytes2.equals(bytes1)).toBe(true)
+      expect(mtime2).toBe(mtime1)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it("changing the media list rewrites hooks json", () => {
+    const root = tempDir("strict-rewrite")
+    try {
+      const geminiRoot = join(root, "gemini")
+      const dataDir = join(root, "data")
+      const shimJsPath = writeStubShim(root)
+      const vaultPath = join(root, "vault.json")
+      writeFileSync(vaultPath, "{}")
+
+      const first = provisionHooksBundle({
+        geminiRoot,
+        shimJsPath,
+        vaultPath,
+        dataDir,
+        mediaExtensions: ["png"],
+        denyTools: ["custom_tool"],
+      })
+      const hooksPath = join(first.pluginDir, "hooks.json")
+      const before = readFileSync(hooksPath, "utf8")
+      expect(before).toContain("DEID_MEDIA_DENY='png'")
+
+      provisionHooksBundle({
+        geminiRoot,
+        shimJsPath,
+        vaultPath,
+        dataDir,
+        mediaExtensions: ["png", "webp"],
+        denyTools: ["custom_tool"],
+      })
+      const after = readFileSync(hooksPath, "utf8")
+      expect(after).not.toBe(before)
+      expect(after).toContain("DEID_MEDIA_DENY='png,webp'")
+      expect(after).toContain("DEID_DENY_TOOLS='custom_tool'")
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it("empty lists bake empty csv values", () => {
+    const root = tempDir("strict-empty")
+    try {
+      const geminiRoot = join(root, "gemini")
+      const dataDir = join(root, "data")
+      const shimJsPath = writeStubShim(root)
+      const vaultPath = join(root, "vault.json")
+      writeFileSync(vaultPath, "{}")
+
+      const { pluginDir } = provisionHooksBundle({
+        geminiRoot,
+        shimJsPath,
+        vaultPath,
+        dataDir,
+        mediaExtensions: [],
+        denyTools: [],
+      })
+      const hooks = JSON.parse(readFileSync(join(pluginDir, "hooks.json"), "utf8")) as {
+        "deid-adapter": {
+          PreToolUse: Array<{ hooks: Array<{ command: string }> }>
+          PostToolUse: Array<{ hooks: Array<{ command: string }> }>
+        }
+      }
+      const pre = hooks["deid-adapter"].PreToolUse[0]?.hooks[0]?.command ?? ""
+      const post = hooks["deid-adapter"].PostToolUse[0]?.hooks[0]?.command ?? ""
+      expect(pre).toContain("DEID_MEDIA_DENY=''")
+      expect(pre).toContain("DEID_DENY_TOOLS=''")
+      expect(post).toContain("DEID_MEDIA_DENY=''")
+      expect(post).toContain("DEID_DENY_TOOLS=''")
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it("rejects single quotes in deny csv values", () => {
+    const root = tempDir("strict-quote")
+    try {
+      const geminiRoot = join(root, "gemini")
+      const dataDir = join(root, "data")
+      const shimJsPath = writeStubShim(root)
+      const vaultPath = join(root, "vault.json")
+      writeFileSync(vaultPath, "{}")
+
+      expect(() =>
+        provisionHooksBundle({
+          geminiRoot,
+          shimJsPath,
+          vaultPath,
+          dataDir,
+          mediaExtensions: ["png'bad"],
+          denyTools: [],
+        }),
+      ).toThrow(DeidActivationError)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
   })
 })
 

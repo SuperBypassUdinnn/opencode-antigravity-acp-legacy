@@ -56,7 +56,14 @@ export function createDeidActivation(opts: {
     mcpScope: opts.mcpScope,
   })
   const dataDir = join(geminiRoot, "antigravity-cli", "plugin_data", "deid-adapter")
-  provisionHooksBundle({ geminiRoot, shimJsPath, vaultPath, dataDir })
+  provisionHooksBundle({
+    geminiRoot,
+    shimJsPath,
+    vaultPath,
+    dataDir,
+    mediaExtensions: [],
+    denyTools: [],
+  })
   const shimStateFiles = [join(dataDir, "state.jsonl")]
   const host: DeidHostEngine = createHostEngine({
     vaultPath,
