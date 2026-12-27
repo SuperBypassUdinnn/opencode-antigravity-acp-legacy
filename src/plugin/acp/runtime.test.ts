@@ -178,7 +178,7 @@ function buildRuntime(
     auxiliaryTools?: { prepare(input: { conn: unknown; sessionId: string; profile: unknown }): Promise<void> } | undefined
     auxGeminiDir?: string
     deid?: (systemPrompt: string | undefined, contents: GeminiContent[]) => { systemPrompt: string | undefined; contents: GeminiContent[] }
-    postTurn?: () => void
+    postTurn?: (sessionId: string, emitUpdate: (update: AcpUpdate) => void) => void
     toolExposure?: { enabled: boolean; allowlist: string[] }
   }> = {},
 ): AcpRuntime {
@@ -2414,17 +2414,37 @@ describe("Deid outbound wiring", () => {
     }
   })
 
-  it("invokes postTurn once when a dispatched turn completes", async () => {
+  it("invokes postTurn once with the session id and delivers updates emitted from it", async () => {
     const { fake } = spawnSpy("pong")
-    const postTurn = vi.fn()
+    const updates: AcpUpdate[] = []
+    const postTurn = vi.fn((sessionId: string, emitUpdate: (update: AcpUpdate) => void) => {
+      emitUpdate({
+        sessionId,
+        update: {
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "flushed tail" },
+        },
+      })
+    })
     const runtime = buildRuntime(fake, { postTurn })
     try {
       const handle = await runtime.startTurn(
         { key, modelId, contents: [{ role: "user", parts: [{ text: "hello" }] }] },
-        { onUpdate: (): void => undefined },
+        { onUpdate: (update: AcpUpdate): void => { updates.push(update) } },
       )
       await handle.done
       expect(postTurn).toHaveBeenCalledTimes(1)
+      expect(postTurn).toHaveBeenCalledWith("fake-session-1", expect.any(Function))
+      expect(
+        updates.some(
+          (update) =>
+            JSON.stringify(update.update) ===
+            JSON.stringify({
+              sessionUpdate: "agent_message_chunk",
+              content: { type: "text", text: "flushed tail" },
+            }),
+        ),
+      ).toBe(true)
     } finally {
       await runtime.dispose()
     }

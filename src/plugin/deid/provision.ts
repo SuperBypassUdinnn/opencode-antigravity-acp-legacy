@@ -94,11 +94,23 @@ function hooksJson(input: {
   shimJsPath: string
   mediaExtensions: readonly string[]
   denyTools: readonly string[]
+  strict: boolean
 }): string {
-  const { vaultPath, statePath, heartbeatPath, shimJsPath, mediaExtensions, denyTools } = input
+  const { vaultPath, statePath, heartbeatPath, shimJsPath, mediaExtensions, denyTools, strict } = input
   const mediaDenyCsv = formatDenyCsv(mediaExtensions, "mediaExtensions")
   const denyToolsCsv = formatDenyCsv(denyTools, "denyTools")
-  const envPrefix = `DEID_VAULT_PATH='${vaultPath}' DEID_SHIM_STATE='${statePath}' DEID_SHIM_HEARTBEAT='${heartbeatPath}' DEID_MEDIA_DENY='${mediaDenyCsv}' DEID_DENY_TOOLS='${denyToolsCsv}'`
+  const envParts = [
+    `DEID_VAULT_PATH='${vaultPath}'`,
+    `DEID_SHIM_STATE='${statePath}'`,
+    `DEID_SHIM_HEARTBEAT='${heartbeatPath}'`,
+  ]
+  // Partial mode leaves the deny policy env unset so the shim layer stays off.
+  // Strict mode always sets both keys (even empty) so the built-in exfil deny
+  // stays armed when media deny is disabled.
+  if (strict || mediaDenyCsv.length > 0 || denyToolsCsv.length > 0) {
+    envParts.push(`DEID_MEDIA_DENY='${mediaDenyCsv}'`, `DEID_DENY_TOOLS='${denyToolsCsv}'`)
+  }
+  const envPrefix = envParts.join(" ")
   const pre = `${envPrefix} node '${shimJsPath}' pre`
   const post = `${envPrefix} node '${shimJsPath}' post`
   return JSON.stringify(
@@ -120,8 +132,9 @@ export function provisionHooksBundle(input: {
   dataDir: string
   mediaExtensions: readonly string[]
   denyTools: readonly string[]
+  strict?: boolean
 }): { pluginDir: string; heartbeatPath: string } {
-  const { geminiRoot, shimJsPath, vaultPath, dataDir, mediaExtensions, denyTools } = input
+  const { geminiRoot, shimJsPath, vaultPath, dataDir, mediaExtensions, denyTools, strict } = input
   const pluginDir = join(geminiRoot, "config", "plugins", PLUGIN_DIR_NAME)
   const statePath = join(dataDir, "shim-state.jsonl")
   const heartbeatPath = join(dataDir, "heartbeat.jsonl")
@@ -134,6 +147,7 @@ export function provisionHooksBundle(input: {
     shimJsPath,
     mediaExtensions,
     denyTools,
+    strict: strict === true,
   })
 
   mkdirSync(pluginDir, { recursive: true, mode: 0o700 })

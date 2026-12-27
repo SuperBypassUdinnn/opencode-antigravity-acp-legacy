@@ -114,6 +114,7 @@ src/
     │   ├── inbound.ts         # Inbound transform: display-side restore of masked session updates plus the cross-chunk placeholder restorer
     │   ├── scan.ts            # Strict-mode inbound scanner: restore-first with protected-span exclusion and non-placeholder marker masking
     │   ├── strict-settings.ts # Pure strict-mode defaults, source resolution, and extension list normalization
+    │   ├── strict-watch.ts    # Counter-only shim heartbeat watcher for strict mid-session failure diagnostics
     │   ├── shim-core.ts       # Pure PreToolUse/PostToolUse decisions plus heartbeat records
     │   └── shim.ts            # Executable shim entry: stdin JSON in, decision JSON out
     ├── expose/                    # tool-exposure phase A: capability adapters, stdio MCP aggregator (entry-guarded, allowlist from env), bridge entry builder
@@ -276,7 +277,12 @@ values stay readable; leaks outside restored spans are masked with
 once-per-session `warn` diagnostic via `onDiagnostic`), and `capabilities()`
 reports `mode: "strict"`, `denyRulesArmed: true`, and `inboundScanActive: true`
 (`partial` leaves the scanner off and reports `mode: "partial"` with both
-strict flags `false`).
+strict flags `false`). On turn completion, `AcpRuntime` invokes `postTurn` with
+the agy session id and a sink emitter: `createDeidActivation` clears and flushes
+only that session's chunk restorers (buffered tails are emitted as synthetic
+text updates so other concurrent sessions on the same profile stack are
+untouched and trailing marker prefixes are not dropped), then advances the
+heartbeat watch.
 
 On every turn, `AcpRuntime.establishAndDispatch` applies the activation's
 outbound transform immediately after `filterReasoningParts` and before session
@@ -492,8 +498,10 @@ ISO `lastEventAt`, `pre`/`post`/`deny`/`error` counts) and never contain
 payloads.
 
 In strict mode, `readShimDenyPolicy` parses `DEID_MEDIA_DENY` and
-`DEID_DENY_TOOLS` CSV env vars into normalized lists (returning `undefined`
-when both are unset or empty so partial-mode behavior is unchanged).
+`DEID_DENY_TOOLS` CSV env vars into normalized lists. A policy is armed
+whenever either env key is present, even with empty values, so strict mode with
+an empty media list still runs the built-in exfil deny; when both keys are
+unset (partial mode, where provisioning omits them) the deny layer stays off.
 `handlePreToolCall` evaluates `staticDenyDecision` first (case-insensitive
 force-deny tool names, then media extensions on any string or string-array
 element under `PATH_ARG_KEYS`, recursively across nested argument objects) even
@@ -509,7 +517,7 @@ heartbeat counters.
 `provisionHooksBundle` (`src/plugin/deid/provision.ts`) creates `<geminiRoot>/config/plugins/deid-adapter/`
 and the shim data dir (`DEID_SHIM_STATE`/`DEID_SHIM_HEARTBEAT` home) at mode 0700, writes
 `plugin.json` (`{ "name": "deid-adapter" }`) and `hooks.json` (PreToolUse/PostToolUse, matcher `*`,
-single-quoted `DEID_VAULT_PATH`/`DEID_SHIM_STATE`/`DEID_SHIM_HEARTBEAT`/`DEID_MEDIA_DENY`/`DEID_DENY_TOOLS`/`node` baked values, timeout 25)
+single-quoted `DEID_VAULT_PATH`/`DEID_SHIM_STATE`/`DEID_SHIM_HEARTBEAT`/`node` baked values plus, whenever the deny policy is armed (strict mode, including empty lists, or any non-empty deny list), single-quoted `DEID_MEDIA_DENY`/`DEID_DENY_TOOLS` CSV values; timeout 25)
 for the `sh -c` inline-env form, and resolves the shim via `resolveShimJsPath` (`dist/src/plugin/deid/shim.js`
 nearest the package.json ancestor of `import.meta.url`) and the root via `resolveGeminiRoot`
 (`acp_gemini_dir` for the custom scope; `managedGeminiDir()` —
@@ -519,7 +527,7 @@ across profiles — for the managed scope; `isolated`/`inherit` are rejected).
 createDeidActivation accepts an optional shimJsPath; when provided it is used
 verbatim (activation tests inject a stub so they never depend on the dist build
 artifact), otherwise resolveShimJsPath resolves dist/src/plugin/deid/shim.js.
-Rewrite is idempotent and byte-identical; `DEID_MEDIA_DENY` and `DEID_DENY_TOOLS` are baked at provisioning as lowercase CSV strings (empty when none, single quotes rejected) so `hooks.json` is rewritten only when a baked value changes. Activation tests are hermetic twice
+Rewrite is idempotent and byte-identical; `DEID_MEDIA_DENY` and `DEID_DENY_TOOLS` are baked at provisioning as lowercase CSV strings (empty when none, single quotes rejected) in strict mode and omitted in partial mode, so `hooks.json` is rewritten only when a baked value changes. Activation tests are hermetic twice
 over: the capability test pins a fixture vault via DEID_VAULT_PATH (a clean
 runner has no ambient vault) on top of the stub shim.
 

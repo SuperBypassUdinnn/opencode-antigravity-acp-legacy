@@ -235,8 +235,9 @@ carrying vault values or unrestorable placeholder shapes are denied. The host
 adds a defense-in-depth inbound scanner after display restore: raw vault values,
 unrestorable placeholder shapes, built-in credential patterns, and custom
 `secret_prefixes` matches in model/tool display text are replaced with
-`[REDACTED:deid]` (restored display values stay readable, and marker prefixes
-split across stream chunks are buffered). The runtime watches the shim heartbeat
+`[REDACTED:deid]` (restored display values stay readable; placeholder-marker
+prefixes split across stream chunks are buffered, while raw secrets split across
+separate stream chunks remain a residual gap). The runtime watches the shim heartbeat
 per turn and emits once-per-occurrence diagnostics for hook errors or silent
 hooks; doctor reports the strict posture (`denyRulesArmed`, `mediaListSource`,
 `mediaExtensionCount`, `inboundScan`). Residual gap: shell commands that

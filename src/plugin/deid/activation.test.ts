@@ -52,9 +52,9 @@ const baseOpts = {
   hostStateFile: "/state/profiles/alpha/home/deid/host-secret-state.jsonl",
 }
 
-function makeMessageChunk(text: string): AcpUpdate {
+function makeMessageChunk(text: string, sessionId = "s1"): AcpUpdate {
   return {
-    sessionId: "s1",
+    sessionId,
     update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text } },
   }
 }
@@ -343,7 +343,7 @@ describe("createDeidActivation", () => {
         sessionId: "s1",
         update: { sessionUpdate: "tool_call", title: "run" },
       })
-      strictAct!.postTurn()
+      strictAct!.postTurn("s1", () => {})
       expect(onDiagnostic).toHaveBeenCalledTimes(1)
       expect(onDiagnostic).toHaveBeenCalledWith(
         "warn",
@@ -357,11 +357,58 @@ describe("createDeidActivation", () => {
         sessionId: "s1",
         update: { sessionUpdate: "tool_call", title: "run" },
       })
-      partialAct!.postTurn()
+      partialAct!.postTurn("s1", () => {})
       expect(partialDiag).not.toHaveBeenCalled()
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }
+  })
+
+  it("strict postTurn scopes chunk buffers to the completed session and flushes buffered tails", () => {
+    vi.mocked(engineHost.detectVault).mockReturnValue("/vault.json")
+    const { engine, customPrefixes, restoredValue } = makeRealVaultEngine()
+    vi.mocked(engineHost.createHostEngine).mockReturnValue({
+      engine: () => engine,
+      vaultPath: "/vault.json",
+      customPrefixes,
+      mergeShimStates: vi.fn(),
+    })
+    const activation = createDeidActivation({ ...baseOpts, mode: "strict" })
+    expect(activation).not.toBe(null)
+
+    // Session A starts with a split placeholder; session B also has a held tail.
+    const aFirst = activation!.transformInbound(makeMessageChunk("hi \u00a7a1b2", "a"))
+    expect(aFirst.update.content).toEqual({ type: "text", text: "hi " })
+    const bFirst = activation!.transformInbound(makeMessageChunk("tail <<", "b"))
+    expect(bFirst.update.content).toEqual({ type: "text", text: "tail " })
+
+    // Completing session B must not clear session A's buffered marker prefix,
+    // and must flush B's held tail as a synthetic update instead of dropping it.
+    const flushedB: AcpUpdate[] = []
+    activation!.postTurn("b", (update) => flushedB.push(update))
+    expect(flushedB).toEqual([
+      {
+        sessionId: "b",
+        update: {
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "<<" },
+        },
+      },
+    ])
+
+    const aSecond = activation!.transformInbound(
+      makeMessageChunk("c3d4\u00a7 end", "a"),
+    )
+    expect(aSecond.update.content).toEqual({ type: "text", text: restoredValue + " end" })
+  })
+
+  it("partial mode postTurn is a no-op", () => {
+    vi.mocked(engineHost.detectVault).mockReturnValue("/vault.json")
+    const activation = createDeidActivation({ ...baseOpts, mode: "partial" })
+    expect(activation).not.toBe(null)
+    const emitted: AcpUpdate[] = []
+    activation!.postTurn("s1", (update) => emitted.push(update))
+    expect(emitted).toEqual([])
   })
 
   it("returns an activation whose capabilities are outboundMask+inboundDisplay+toolArgRestore+toolResultMask true (partial set)", () => {

@@ -27,7 +27,7 @@ export interface DeidActivation {
     contents: GeminiContent[]
   }
   transformInbound(update: AcpUpdate): AcpUpdate
-  postTurn(): void
+  postTurn(sessionId: string, emitUpdate: (update: AcpUpdate) => void): void
   capabilities(): DeidCapabilities
 }
 
@@ -72,6 +72,7 @@ export function createDeidActivation(opts: {
     dataDir,
     mediaExtensions: strictMedia.list,
     denyTools: strictDenyTools,
+    strict: isStrict,
   })
   const watch = isStrict
     ? createStrictWatch({
@@ -119,15 +120,25 @@ export function createDeidActivation(opts: {
     return cachedScanner
   }
 
-  const chunkRestorers = new Map<string, ReturnType<typeof createChunkRestorer>>()
-  function getChunkRestorer(sessionId: string, kind: string): ReturnType<typeof createChunkRestorer> {
+  interface ChunkRestorerEntry {
+    kind: "agent_message_chunk" | "agent_thought_chunk"
+    restorer: ReturnType<typeof createChunkRestorer>
+  }
+  const chunkRestorers = new Map<string, ChunkRestorerEntry>()
+  function getChunkRestorer(
+    sessionId: string,
+    kind: ChunkRestorerEntry["kind"],
+  ): ReturnType<typeof createChunkRestorer> {
     const key = `${sessionId}\0${kind}`
-    let restorer = chunkRestorers.get(key)
-    if (restorer === undefined) {
-      restorer = createChunkRestorer((text) => getScanner().restoreAndScan(text))
-      chunkRestorers.set(key, restorer)
+    let entry = chunkRestorers.get(key)
+    if (entry === undefined) {
+      entry = {
+        kind,
+        restorer: createChunkRestorer((text) => getScanner().restoreAndScan(text)),
+      }
+      chunkRestorers.set(key, entry)
     }
-    return restorer
+    return entry.restorer
   }
 
   function transformInbound(update: AcpUpdate): AcpUpdate {
@@ -136,7 +147,9 @@ export function createDeidActivation(opts: {
     }
     const kind = String(update.update["sessionUpdate"] ?? "")
     if (kind === "agent_message_chunk" || kind === "agent_thought_chunk") {
-      return transformInboundUpdateWith(update, (text) => getChunkRestorer(update.sessionId, kind).push(text))
+      return transformInboundUpdateWith(update, (text) =>
+        getChunkRestorer(update.sessionId, kind).push(text),
+      )
     }
     if (kind === "tool_call" || kind === "tool_call_update") {
       watch?.toolCallSeen()
@@ -145,12 +158,43 @@ export function createDeidActivation(opts: {
     return update
   }
 
-  function postTurn(): void {
-    if (watch === null) {
+  function flushSessionRestorers(sessionId: string, emitUpdate: (update: AcpUpdate) => void): void {
+    const prefix = `${sessionId}\0`
+    for (const [key, entry] of [...chunkRestorers.entries()]) {
+      if (!key.startsWith(prefix)) continue
+      chunkRestorers.delete(key)
+      let tail: string
+      try {
+        tail = entry.restorer.flush()
+      } catch {
+        // The inbound transform fails closed; a flush failure must not break
+        // the remaining session buffers or the post-turn heartbeat watch.
+        continue
+      }
+      if (tail.length === 0) continue
+      try {
+        emitUpdate({
+          sessionId,
+          update: {
+            sessionUpdate: entry.kind,
+            content: { type: "text", text: tail },
+          },
+        })
+      } catch {
+        // Update delivery failure must not break post-turn bookkeeping.
+      }
+    }
+  }
+
+  function postTurn(sessionId: string, emitUpdate: (update: AcpUpdate) => void): void {
+    if (!isStrict) {
       return
     }
-    chunkRestorers.clear()
-    watch.postTurn()
+    try {
+      flushSessionRestorers(sessionId, emitUpdate)
+    } finally {
+      watch?.postTurn()
+    }
   }
 
   function capabilities(): DeidCapabilities {

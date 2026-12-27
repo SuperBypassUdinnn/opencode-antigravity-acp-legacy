@@ -152,12 +152,16 @@ function parseCsvList(raw: string | undefined): string[] {
 }
 
 export function readShimDenyPolicy(env: NodeJS.ProcessEnv): ShimDenyPolicy | undefined {
-  const mediaExtensions = parseCsvList(env.DEID_MEDIA_DENY)
-  const forceDenyTools = parseCsvList(env.DEID_DENY_TOOLS)
-  if (mediaExtensions.length === 0 && forceDenyTools.length === 0) {
+  // Presence of either key distinguishes an armed strict-mode policy (even with
+  // both lists empty, so built-in exfil deny still runs) from partial mode,
+  // where provisioning omits both keys and the deny layer stays off.
+  if (env["DEID_MEDIA_DENY"] === undefined && env["DEID_DENY_TOOLS"] === undefined) {
     return undefined
   }
-  return { mediaExtensions, forceDenyTools }
+  return {
+    mediaExtensions: parseCsvList(env.DEID_MEDIA_DENY),
+    forceDenyTools: parseCsvList(env.DEID_DENY_TOOLS),
+  }
 }
 
 function matchMediaExtension(candidate: string, extensions: readonly string[]): string | null {

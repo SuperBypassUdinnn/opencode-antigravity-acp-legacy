@@ -24,7 +24,7 @@ export const DEFAULT_STRICT_MEDIA_EXTENSIONS: readonly string[] = [
   "tar",
 ]
 
-// pinned live in Task 10
+// Built-in exfil tool names; verify against live agy tool declarations when pinning.
 export const BUILTIN_EXFIL_TOOL_NAMES: readonly string[] = [
   "web_search",
   "web_fetch",

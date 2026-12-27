@@ -374,8 +374,17 @@ describe("static deny rules", () => {
 
   it("readShimDenyPolicy returns undefined when env unset", () => {
     expect(readShimDenyPolicy({})).toBeUndefined()
-    expect(readShimDenyPolicy({ DEID_MEDIA_DENY: "", DEID_DENY_TOOLS: "" })).toBeUndefined()
-    expect(readShimDenyPolicy({ DEID_MEDIA_DENY: " , ", DEID_DENY_TOOLS: "   " })).toBeUndefined()
+  })
+
+  it("readShimDenyPolicy keeps an empty-list strict policy armed", () => {
+    expect(readShimDenyPolicy({ DEID_MEDIA_DENY: "", DEID_DENY_TOOLS: "" })).toEqual({
+      mediaExtensions: [],
+      forceDenyTools: [],
+    })
+    expect(readShimDenyPolicy({ DEID_MEDIA_DENY: " , ", DEID_DENY_TOOLS: "   " })).toEqual({
+      mediaExtensions: [],
+      forceDenyTools: [],
+    })
   })
 
   it("staticDenyDecision denies a forced tool name", () => {
@@ -516,6 +525,25 @@ describe("static deny rules", () => {
       args: { path: "/tmp/notes.md" },
     })
     expect(failOpen).toEqual({})
+  })
+
+  it("handlePreToolCall denies a built-in exfil tool with empty strict deny lists", () => {
+    const dir = makeDir()
+    try {
+      writeVault(dir, [
+        { type: "name", value: "Alice Smith", token: tok("NAME", 1), placeholder: ph("a1b2c3d4") },
+      ])
+      const engine = buildShimEngine(join(dir, "vault.json"), join(dir, "state.jsonl"))
+      const decision = handlePreToolCall(
+        { mediaExtensions: [], forceDenyTools: [] },
+        engine,
+        { name: "web_search", args: { query: ph("a1b2c3d4") } },
+      )
+      expect(decision.decision).toBe("deny")
+      expect(decision.reason).not.toContain("Alice Smith")
+    } finally {
+      removeDir(dir)
+    }
   })
 
   it("handlePreToolCall restores args with an engine and no deny", () => {

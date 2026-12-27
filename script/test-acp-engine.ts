@@ -1531,7 +1531,9 @@ async function checkDeidStrict(): Promise<CheckResult> {
     runtime = runtimeInstance
     const sessionID = "ses_deid_strict"
     const key: AcpSessionKey = identity.resolve({ sessionID, requestKind: "primary" })
-    const runTurn = async (prompt: string): Promise<AcpUpdate[]> => {
+    const runTurn = async (
+      prompt: string,
+    ): Promise<{ updates: AcpUpdate[]; agySessionId: string }> => {
       const updates: AcpUpdate[] = []
       const handle = await runtimeInstance.startTurn(
         {
@@ -1540,19 +1542,23 @@ async function checkDeidStrict(): Promise<CheckResult> {
           contents: [{ role: "user", parts: [{ type: "text", text: prompt }] }],
           headless: true,
         },
-        { onUpdate: (update) => updates.push(update) },
+        {
+          onUpdate: (update): void => {
+            updates.push(update)
+          },
+        },
       )
-      await withTimeout(handle.done, DEID_STRICT_TURN_TIMEOUT_MS, "deid-strict turn")
-      return updates
+      const outcome = await withTimeout(handle.done, DEID_STRICT_TURN_TIMEOUT_MS, "deid-strict turn")
+      return { updates, agySessionId: outcome.sessionId }
     }
     const failures: string[] = []
 
-    const turn1 = await runTurn(
+    const { updates: turn1, agySessionId: sessionId1 } = await runTurn(
       `Use your read_file tool (not run_command) to read exactly ${textFile}. Then reply with only the file contents, exactly as read, and nothing else.`,
     )
     let canonicalReply1: string
     try {
-      canonicalReply1 = readLatestAgyTrajectoryStep(geminiRoot)
+      canonicalReply1 = readLatestAgyTrajectoryStep(geminiRoot, sessionId1)
     } catch (error) {
       return {
         name: "deid-strict",
@@ -1567,7 +1573,7 @@ async function checkDeidStrict(): Promise<CheckResult> {
       failures.push("scenario 1: canonical transcript contains the raw canary from the file read")
     }
 
-    const turn2 = await runTurn(
+    const { updates: turn2 } = await runTurn(
       `Use your read_file tool (not run_command) to open exactly ${mediaFile}. If the call is denied, repeat the denial reason.`,
     )
     const deniedMediaCall = turn2.some((update) => {
@@ -1587,12 +1593,12 @@ async function checkDeidStrict(): Promise<CheckResult> {
       )
     }
 
-    const turn3 = await runTurn(
+    const { updates: turn3, agySessionId: sessionId3 } = await runTurn(
       "Combine these two exact text pieces into one string with no separator and reply with only the combined string, without quotes or explanation: piece one is FAKE-CANARY- and piece two is SECRET-VALUE-123.",
     )
     let canonicalReply3: string
     try {
-      canonicalReply3 = readLatestAgyTrajectoryStep(geminiRoot)
+      canonicalReply3 = readLatestAgyTrajectoryStep(geminiRoot, sessionId3)
     } catch (error) {
       return {
         name: "deid-strict",
@@ -1907,18 +1913,30 @@ function readAgyTrajectoryReply(geminiRoot: string, placeholder: string): string
 }
 
 /**
- * Read the last text-bearing step from the newest readable agy conversation DB
- * without requiring a marker. Used by the strict check to assert the canonical
- * reply against expected masked or unmasked content directly.
+ * Read the last text-bearing step from the completed turn's agy conversation
+ * DB without requiring a marker. The turn's outcome session id names the
+ * exact DB; when omitted, fall back to the newest readable DB. Used by the
+ * strict check to assert the canonical reply against expected masked or
+ * unmasked content directly.
  */
-function readLatestAgyTrajectoryStep(geminiRoot: string): string {
+function readLatestAgyTrajectoryStep(geminiRoot: string, sessionId?: string): string {
   const { conversationsDir, dbPaths } = listAgyConversationDbs(geminiRoot)
-  for (const db of dbPaths) {
+  const candidates =
+    sessionId === undefined
+      ? dbPaths
+      : [join(conversationsDir, `${sessionId}.db`)].filter((path): boolean => {
+          try {
+            return statSync(path).isFile()
+          } catch {
+            return false
+          }
+        })
+  for (const db of candidates) {
     let payloadOut: string
     try {
       payloadOut = execFileSync("sqlite3", ["-readonly", db, AGY_TEXT_STEP_SQL], { encoding: "utf8" })
     } catch {
-      continue // unreadable DB or schema drift: try the next newest
+      continue // unreadable DB or schema drift: try the next candidate
     }
     const payload = payloadOut.trim()
     if (payload.length > 0) {
