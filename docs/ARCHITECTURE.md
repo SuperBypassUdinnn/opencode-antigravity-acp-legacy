@@ -52,6 +52,7 @@ src/
     │   ├── dialect.ts               # AcpNotice classification (tos/verification/license)
     │   ├── elicitation.ts           # agy elicitation to OpenCode form mapping
     │   ├── host/
+    │   │   ├── opencode-edit-attribution.ts  # content-free edit observation journals (P-20261227-01)
     │   │   ├── opencode-form-gateway.ts
     │   │   ├── opencode-mcp-catalog.ts
     │   │   ├── opencode-permission-gateway.ts
@@ -227,6 +228,27 @@ relativized against that workspace for display, so patch headers do not carry
 the `a//home/...` double-slash form. When agy sends no usable diff block (or the
 tool is not in the edit family), `complete()` runs without `metadata` so
 nothing is fabricated. The narration fallback is unchanged.
+
+#### Edit attribution observations (P-20261227-01)
+
+agy executes file tools itself, so ACP-runtime edits never pass through
+OpenCode's `tool.execute.before` hooks and the attribution plugins see nothing.
+The transport therefore also offers every tool observation to an
+`EditAttributionBridge` (ports.ts). The OpenCode adapter
+(`opencode-edit-attribution.ts`) records one content-free JSONL line per
+write/edit-family observation — session id, timestamp, tool call id, display
+tool, status, and the observed file paths only, never file contents — under
+`<stateDir>/edit-attribution/<sanitized session id>.jsonl`. The sink is scoped:
+turns without a session header are never recorded, unknown tool names and
+pathless observations are skipped, appends are serialized through a per-writer
+queue with size-based trimming, and every sink failure demotes to a debug
+diagnostic so attribution can never break turns, display, or narration. The
+bridge is independent of the tool-part capability and records in narration mode
+too. Journals are written asynchronously (fire-and-forget), so consumers poll
+rather than assume synchronous visibility. Consumers (the
+session-files/worktree-session attribution layer) read
+these journals as a fallback when their `OPENCODE_SESSION_ID` path yields
+nothing; the registry format and pre-commit hooks are unchanged.
 
 ### 9. Auxiliary session isolation
 
