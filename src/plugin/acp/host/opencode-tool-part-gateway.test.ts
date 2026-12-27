@@ -30,6 +30,7 @@ function recordingAPI(): { api: AcpToolPartAPI; calls: Array<{ method: string; i
 const reflect = (
   observation: AcpToolCallObservation,
   api = recordingAPI(),
+  options?: { workspaceRoot?: string },
 ) => {
   const diagnostics: Array<{ level: string; message: string }> = []
   const gateway = createOpencodeToolPartGateway({
@@ -37,6 +38,7 @@ const reflect = (
     onDiagnostic: (level, message) => {
       diagnostics.push({ level, message })
     },
+    ...(options?.workspaceRoot !== undefined ? { workspaceRoot: options.workspaceRoot } : {}),
   })
   return { result: gateway.reflect(observation, { openCodeSessionID: "ses_1" }), api, diagnostics }
 }
@@ -246,6 +248,30 @@ describe("createOpencodeToolPartGateway", () => {
     })
     expect(String(files[0]?.patch)).toContain("@@")
     expect(String(files[0]?.patch)).toContain("+new")
+  })
+
+  it("relativizes absolute diff paths against the gateway workspace root", async () => {
+    const api = recordingAPI()
+    const { result } = reflect(
+      {
+        toolCallId: "call_diff_abs",
+        name: "edit_file",
+        status: "completed",
+        content: [{ type: "diff", path: "/repo/src/a.ts", oldText: "old\n", newText: "new\n" }],
+      },
+      api,
+      { workspaceRoot: "/repo" },
+    )
+    expect(await result).toBe(true)
+    const completeInput = api.calls.find((call) => call.method === "complete")?.input as Record<string, unknown>
+    const files = (completeInput.metadata as { files: Array<Record<string, unknown>> }).files
+    expect(files[0]).toMatchObject({
+      type: "update",
+      relativePath: "src/a.ts",
+      filePath: "src/a.ts",
+    })
+    expect(String(files[0]?.patch)).toContain("--- a/src/a.ts")
+    expect(String(files[0]?.patch)).not.toContain("/repo")
   })
 
   it("omits metadata when a completed edit-family call has no diff blocks", async () => {

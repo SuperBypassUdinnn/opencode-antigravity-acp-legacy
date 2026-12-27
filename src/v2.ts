@@ -149,7 +149,11 @@ export const AntigravityV2Plugin = Plugin.define({
     const healthStore = createProfileHealthStore(ctx.storage)
     const toolPartAPI = detectToolPartAPI(ctx.session)
     const toolPartGateway = toolPartAPI
-      ? createOpencodeToolPartGateway({ toolPart: toolPartAPI, onDiagnostic })
+      ? createOpencodeToolPartGateway({
+          toolPart: toolPartAPI,
+          onDiagnostic,
+          workspaceRoot: ctx.location.directory,
+        })
       : undefined
     // Native tool parts are preferred automatically whenever the host
     // exposes the capability; text narration is the fallback. The display

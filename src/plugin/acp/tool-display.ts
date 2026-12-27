@@ -14,6 +14,7 @@
  * cores without the display-only tool-part API.
  */
 
+import { isAbsolute, relative } from "node:path"
 import type { AcpToolCallObservation } from "./ports"
 import type { AcpToolNarrationMode } from "./dialect"
 import type { ToolPartGateway } from "./ports"
@@ -212,6 +213,18 @@ export interface ToolDiffMetadata {
   files: ToolDiffFile[]
 }
 
+export interface BuildDiffMetadataOptions {
+  /** Absolute workspace root used to relativize display paths. */
+  readonly workspaceRoot?: string
+}
+
+/** Relativizes a display path against the workspace root, keeping it absolute when it escapes the root. */
+function displayPath(path: string, workspaceRoot: string | undefined): string {
+  if (!workspaceRoot || !isAbsolute(path)) return path
+  const relativePath = relative(workspaceRoot, path)
+  return relativePath.length > 0 && !relativePath.startsWith("..") ? relativePath : path
+}
+
 function splitDiffLines(text: string): string[] {
   if (text.length === 0) return []
   const normalized = text.endsWith("\n") ? text.slice(0, -1) : text
@@ -225,7 +238,10 @@ function splitDiffLines(text: string): string[] {
  * Returns `undefined` when no usable diff block is present so nothing is
  * fabricated.
  */
-export function buildDiffMetadata(observation: AcpToolCallObservation): ToolDiffMetadata | undefined {
+export function buildDiffMetadata(
+  observation: AcpToolCallObservation,
+  options?: BuildDiffMetadataOptions,
+): ToolDiffMetadata | undefined {
   const content = observation.content
   if (!content || content.length === 0) return undefined
   const rawPath = observation.rawInput?.path ?? observation.rawInput?.Path
@@ -233,8 +249,9 @@ export function buildDiffMetadata(observation: AcpToolCallObservation): ToolDiff
   const files: ToolDiffFile[] = []
   for (const chunk of content) {
     if (!chunk || chunk.type !== "diff") continue
-    const path = typeof chunk.path === "string" && chunk.path.length > 0 ? chunk.path : fallbackPath
-    if (!path) continue
+    const rawPathFromChunk = typeof chunk.path === "string" && chunk.path.length > 0 ? chunk.path : fallbackPath
+    if (!rawPathFromChunk) continue
+    const path = displayPath(rawPathFromChunk, options?.workspaceRoot)
     const hasOld = typeof chunk.oldText === "string"
     const hasNew = typeof chunk.newText === "string"
     if (!hasOld && !hasNew) continue

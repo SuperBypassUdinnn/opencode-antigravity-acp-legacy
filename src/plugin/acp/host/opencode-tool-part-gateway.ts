@@ -92,8 +92,9 @@ function displayName(observation: AcpToolCallObservation): string {
 export function createOpencodeToolPartGateway(options: {
   toolPart: AcpToolPartAPI
   onDiagnostic: (level: "warn" | "debug", message: string, fields?: Record<string, unknown>) => void
+  workspaceRoot?: string
 }): ToolPartGateway {
-  const { toolPart, onDiagnostic } = options
+  const { toolPart, onDiagnostic, workspaceRoot } = options
 
   async function reflect(
     observation: AcpToolCallObservation,
@@ -124,7 +125,7 @@ export function createOpencodeToolPartGateway(options: {
         // The first observation of a call may already be terminal, so make
         // sure the running part exists before settling it.
         await toolPart.start({ sessionID, id, name: displayName, input })
-        const metadata = spec.diff ? buildDiffMetadata(observation) : undefined
+        const metadata = spec.diff ? buildDiffMetadata(observation, { workspaceRoot }) : undefined
         return await toolPart.complete({
           sessionID,
           id,
