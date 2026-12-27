@@ -51,18 +51,25 @@ export function createChunkRestorer(restoreText: (s: string) => string): {
   return { push, flush }
 }
 
-function restoreString(engine: DeidEngine, value: string): { restored: string; changed: boolean } {
-  const restored = engine.restore(value, true)
+function applyString(
+  transform: (value: string) => string,
+  value: string,
+): { restored: string; changed: boolean } {
+  const restored = transform(value)
   return { restored, changed: restored !== value }
 }
 
-function restoreChunkText(engine: DeidEngine, update: AcpUpdate, key: string): AcpUpdate {
+function restoreChunkText(
+  transform: (value: string) => string,
+  update: AcpUpdate,
+  key: string,
+): AcpUpdate {
   const u = update.update
   const content = u[key]
   if (content === null || typeof content !== "object") return update
   const block = content as { text?: unknown }
   if (typeof block.text !== "string") return update
-  const { restored, changed } = restoreString(engine, block.text)
+  const { restored, changed } = applyString(transform, block.text)
   if (!changed) return update
   return {
     sessionId: update.sessionId,
@@ -70,7 +77,10 @@ function restoreChunkText(engine: DeidEngine, update: AcpUpdate, key: string): A
   }
 }
 
-function restoreToolCallDisplay(engine: DeidEngine, update: AcpUpdate): AcpUpdate {
+function restoreToolCallDisplay(
+  transform: (value: string) => string,
+  update: AcpUpdate,
+): AcpUpdate {
   const u = update.update
   let rewritten: Record<string, unknown> | undefined
 
@@ -83,7 +93,7 @@ function restoreToolCallDisplay(engine: DeidEngine, update: AcpUpdate): AcpUpdat
 
   const title = u["title"]
   if (typeof title === "string") {
-    const { restored, changed } = restoreString(engine, title)
+    const { restored, changed } = applyString(transform, title)
     if (changed) set("title", restored)
   }
 
@@ -91,7 +101,7 @@ function restoreToolCallDisplay(engine: DeidEngine, update: AcpUpdate): AcpUpdat
   if (Array.isArray(content)) {
     const blocks = content.map((block) => {
       if (block && typeof block === "object" && typeof (block as { text?: unknown }).text === "string") {
-        const { restored, changed } = restoreString(engine, (block as { text: string }).text)
+        const { restored, changed } = applyString(transform, (block as { text: string }).text)
         return changed ? { ...block, text: restored } : block
       }
       return block
@@ -109,7 +119,7 @@ function restoreToolCallDisplay(engine: DeidEngine, update: AcpUpdate): AcpUpdat
   for (const key of ["output", "rawOutput"]) {
     const value = u[key]
     if (typeof value === "string") {
-      const { restored, changed } = restoreString(engine, value)
+      const { restored, changed } = applyString(transform, value)
       if (changed) set(key, restored)
     }
   }
@@ -118,16 +128,19 @@ function restoreToolCallDisplay(engine: DeidEngine, update: AcpUpdate): AcpUpdat
   return { sessionId: update.sessionId, update: rewritten }
 }
 
-export function transformInboundUpdate(engine: DeidEngine, update: AcpUpdate): AcpUpdate {
+export function transformInboundUpdateWith(
+  update: AcpUpdate,
+  transformText: (value: string) => string,
+): AcpUpdate {
   try {
     const kind = String(update.update["sessionUpdate"] ?? "")
     switch (kind) {
       case "agent_message_chunk":
       case "agent_thought_chunk":
-        return restoreChunkText(engine, update, "content")
+        return restoreChunkText(transformText, update, "content")
       case "tool_call":
       case "tool_call_update":
-        return restoreToolCallDisplay(engine, update)
+        return restoreToolCallDisplay(transformText, update)
       default:
         return update
     }
@@ -135,4 +148,8 @@ export function transformInboundUpdate(engine: DeidEngine, update: AcpUpdate): A
     // Fail closed: return the original (masked) update, never fabricate restored text.
     return update
   }
+}
+
+export function transformInboundUpdate(engine: DeidEngine, update: AcpUpdate): AcpUpdate {
+  return transformInboundUpdateWith(update, (value) => engine.restore(value, true))
 }

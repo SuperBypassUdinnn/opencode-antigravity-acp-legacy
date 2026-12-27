@@ -71,6 +71,7 @@ function makeManager(overrides: {
   blockedVariables?: readonly string[]
   transportConfig?: Partial<AcpTransportConfig>
   autoCompactOverride?: string
+  onDiagnostic?: (level: "warn" | "debug", message: string, fields?: Record<string, unknown>) => void
 } = {}): {
   manager: ProfileRuntimeManager
   storage: { get: (key: string) => Promise<unknown>; set: (key: string, value: unknown) => Promise<void>; remove: (key: string) => Promise<void> }
@@ -116,6 +117,7 @@ function makeManager(overrides: {
     blockedVariables: overrides.blockedVariables,
     buildProfileEnvironment,
     autoCompactOverride: overrides.autoCompactOverride,
+    onDiagnostic: overrides.onDiagnostic,
   })
   return {
     manager,
@@ -485,6 +487,37 @@ describe("Deid activation wiring", () => {
       expect.objectContaining({ integrationEnabled: false }),
     )
     expect(vi.mocked(createDeidActivation)).toHaveReturnedWith(null)
+    await stack.transport.ensureConnection()
+    expect(manager.hasLiveRuntime("alpha")).toBe(true)
+    await manager.dispose()
+  })
+
+  it("forwards resolved strict media extensions, deny tools, and onDiagnostic into createDeidActivation", async () => {
+    const onDiagnostic = vi.fn()
+    const { manager } = makeManager({
+      onDiagnostic,
+      transportConfig: {
+        ...baseConfig,
+        acpDeidIntegration: true,
+        acpDeidMode: "strict",
+        acpDeidStrictMediaExtensions: ["png", "svg"],
+        acpDeidStrictDenyTools: ["custom_tool"],
+        mcpScope: "managed",
+        geminiDir: "",
+      },
+    })
+    const stack = manager.getStack(stackInfo("alpha", "/state/profiles/alpha/home"))
+    expect(vi.mocked(createDeidActivation)).toHaveBeenCalledWith(
+      expect.objectContaining({
+        integrationEnabled: true,
+        mode: "strict",
+        onDiagnostic,
+        strict: {
+          mediaExtensions: ["png", "svg"],
+          denyTools: ["custom_tool"],
+        },
+      }),
+    )
     await stack.transport.ensureConnection()
     expect(manager.hasLiveRuntime("alpha")).toBe(true)
     await manager.dispose()

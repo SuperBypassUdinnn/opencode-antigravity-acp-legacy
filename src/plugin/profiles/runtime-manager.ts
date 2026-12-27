@@ -28,6 +28,7 @@ import type { AcpRequestKind, FormGateway, McpCatalog, PermissionGateway, Sessio
 import { sessionKeyId } from "../acp/ports"
 import { createAuxiliaryToolGuard } from "../acp/aux-guard"
 import { createDeidActivation } from "../deid/activation"
+import { DEFAULT_STRICT_MEDIA_EXTENSIONS, resolveStrictMediaList } from "../deid/strict-settings"
 import { resolvePluginPaths } from "../paths"
 import { createSessionProfileStore, type SessionProfileStore } from "./store"
 import { buildProfileEnvironment } from "./dotfiles"
@@ -280,6 +281,9 @@ export class ProfileRuntimeManager {
     // values the stack passes to the transport; the shim state file lives next to
     // the heartbeat written by provisionHooksBundle under the same dataDir.
     const paths = resolvePluginPaths(this.baseEnv, profile.home)
+    const mediaList = resolveStrictMediaList(
+      config.acpDeidStrictMediaExtensions ?? DEFAULT_STRICT_MEDIA_EXTENSIONS,
+    )
     const activation = createDeidActivation({
       integrationEnabled: config.acpDeidIntegration ?? true,
       mode: config.acpDeidMode ?? "partial",
@@ -287,6 +291,11 @@ export class ProfileRuntimeManager {
       explicitGeminiDir: geminiDir,
       mcpScope,
       hostStateFile: join(paths.stateDir, "deid", "host-secret-state.jsonl"),
+      onDiagnostic: this.onDiagnostic,
+      strict: {
+        mediaExtensions: mediaList.list,
+        denyTools: config.acpDeidStrictDenyTools ?? [],
+      },
     })
     // AcpRuntime requires non-optional gateways; fall back to safe defaults
     // (deny-all permission, empty catalog) when the manager was built without

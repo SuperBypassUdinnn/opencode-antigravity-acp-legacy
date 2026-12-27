@@ -7,4 +7,7 @@ export interface DeidCapabilities {
   inboundDisplay: boolean
   toolArgRestore: boolean
   toolResultMask?: boolean
+  mode?: "partial" | "strict"
+  denyRulesArmed?: boolean
+  inboundScanActive?: boolean
 }

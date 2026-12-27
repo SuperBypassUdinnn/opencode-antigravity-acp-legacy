@@ -1,10 +1,10 @@
 // Purpose: Pin deid activation gating: integration flag, vault detection,
-// strict-mode phase-2 diagnostic, fail-closed provisioning, and the partial
-// capability set.
+// strict-mode fail-closed provisioning and scanner-composed inbound transform,
+// partial-mode unchanged behavior, and capability reporting.
 // Data & Logic Flow: vitest suites mock engine-host and provision so vault
 // presence, shim/gemini resolution, and bundle provisioning are controlled
-// without touching the real gemini root or filesystem; assert createDeidActivation
-// returns null / throws / returns an activation with the partial capability set.
+// without touching the real gemini root or filesystem, and also run real
+// in-memory engines to verify strict inbound scanning vs partial restore-only.
 // Key Components: createDeidActivation, DeidActivation, DeidActivationError
 
 import { describe, expect, it, vi, beforeEach, afterEach } from "vitest"
@@ -15,6 +15,15 @@ import { createDeidActivation, type DeidActivation } from "./activation"
 import * as engineHost from "./engine-host"
 import * as provision from "./provision"
 import { DeidActivationError } from "./engine-host"
+import { DEID_REDACTION_MARKER } from "./scan"
+import { compileSecretPrefixes } from "./secrets"
+import { DEFAULT_STRICT_MEDIA_EXTENSIONS } from "./strict-settings"
+import { buildEngine, type DeidEngine } from "./transform"
+import { buildMaps, type Vault } from "./vault"
+import type { AcpUpdate } from "../acp/types"
+
+const tok = (label: string, n: number): string => "<" + "<" + `${label}_${n}` + ">" + ">"
+const ph = (hex: string): string => "\u00a7" + hex + "\u00a7"
 
 vi.mock("./engine-host", async (importOriginal) => {
   const actual = await importOriginal<typeof import("./engine-host")>()
@@ -41,6 +50,13 @@ const baseOpts = {
   explicitGeminiDir: "",
   mcpScope: "managed" as const,
   hostStateFile: "/state/profiles/alpha/home/deid/host-secret-state.jsonl",
+}
+
+function makeMessageChunk(text: string): AcpUpdate {
+  return {
+    sessionId: "s1",
+    update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text } },
+  }
 }
 
 function mockEngineHost(): void {
@@ -76,6 +92,24 @@ function mockProvision(): void {
   })
 }
 
+function makeRealVaultEngine(secretPrefixes: string[] = []): {
+  engine: DeidEngine
+  customPrefixes: ReturnType<typeof compileSecretPrefixes>
+  restoredValue: string
+} {
+  const restoredValue = "Alice Smith"
+  const vault: Vault = {
+    version: 1,
+    values: [
+      { type: "name", value: restoredValue, token: tok("NAME", 1), placeholder: ph("a1b2c3d4") },
+    ],
+    ...(secretPrefixes.length > 0 ? { secret_prefixes: secretPrefixes } : {}),
+  }
+  const customPrefixes = compileSecretPrefixes(secretPrefixes)
+  const engine = buildEngine(buildMaps(vault), [], [], customPrefixes)
+  return { engine, customPrefixes, restoredValue }
+}
+
 beforeEach(() => {
   mockEngineHost()
   mockProvision()
@@ -101,15 +135,36 @@ describe("createDeidActivation", () => {
     expect(vi.mocked(engineHost.createHostEngine)).not.toHaveBeenCalled()
   })
 
-  it("throws the phase-2 diagnostic when mode is strict", () => {
+  it("strict activates without throwing when provisioning succeeds", () => {
     const detectSpy = vi.mocked(engineHost.detectVault)
     const provisionSpy = vi.mocked(provision.provisionHooksBundle)
+    detectSpy.mockReturnValue("/vault.json")
 
+    const activation = createDeidActivation({
+      ...baseOpts,
+      mode: "strict",
+      strict: {
+        mediaExtensions: ["png", "pdf"],
+        denyTools: ["custom_tool"],
+      },
+    })
+    expect(activation).not.toBe(null)
+    expect(detectSpy).toHaveBeenCalledTimes(1)
+    expect(provisionSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        mediaExtensions: ["png", "pdf"],
+        denyTools: ["custom_tool"],
+      }),
+    )
+    expect(vi.mocked(engineHost.createHostEngine)).toHaveBeenCalledTimes(1)
+  })
+
+  it("strict activation failure throws DeidActivationError", () => {
+    vi.mocked(engineHost.detectVault).mockReturnValue("/vault.json")
+    vi.mocked(provision.provisionHooksBundle).mockImplementation(() => {
+      throw new DeidActivationError("deid activation failed: provisioning failed")
+    })
     expect(() => createDeidActivation({ ...baseOpts, mode: "strict" })).toThrow(DeidActivationError)
-    // Strict fails before any provisioning: vault detection is not reached.
-    expect(detectSpy).not.toHaveBeenCalled()
-    expect(provisionSpy).not.toHaveBeenCalled()
-    expect(vi.mocked(engineHost.createHostEngine)).not.toHaveBeenCalled()
   })
 
   it("throws DeidActivationError when shim resolution or provisioning fails, and writes no partial bundle state that later reads as active", () => {
@@ -138,6 +193,135 @@ describe("createDeidActivation", () => {
     expect(provisionSpy).toHaveBeenCalledTimes(1)
   })
 
+  it("strict capabilities report the armed set with mode strict", () => {
+    vi.mocked(engineHost.detectVault).mockReturnValue("/vault.json")
+    const activation = createDeidActivation({ ...baseOpts, mode: "strict" })
+    expect(activation).not.toBe(null)
+    expect(activation!.capabilities()).toEqual({
+      outboundMask: true,
+      inboundDisplay: true,
+      toolArgRestore: true,
+      toolResultMask: true,
+      mode: "strict",
+      denyRulesArmed: true,
+      inboundScanActive: true,
+    })
+    expect(vi.mocked(provision.provisionHooksBundle)).toHaveBeenCalledWith(
+      expect.objectContaining({
+        mediaExtensions: DEFAULT_STRICT_MEDIA_EXTENSIONS,
+        denyTools: [],
+      }),
+    )
+  })
+
+  it("partial capabilities are unchanged except mode partial and false strict flags", () => {
+    vi.mocked(engineHost.detectVault).mockReturnValue("/vault.json")
+    const activation = createDeidActivation(baseOpts)
+    expect(activation).not.toBe(null)
+    expect(activation!.capabilities()).toEqual({
+      outboundMask: true,
+      inboundDisplay: true,
+      toolArgRestore: true,
+      toolResultMask: true,
+      mode: "partial",
+      denyRulesArmed: false,
+      inboundScanActive: false,
+    })
+  })
+
+  it("strict transformInbound masks a pattern leak in an agent_message_chunk", () => {
+    vi.mocked(engineHost.detectVault).mockReturnValue("/vault.json")
+    const { engine, customPrefixes } = makeRealVaultEngine(["FAKECANARY-"])
+    vi.mocked(engineHost.createHostEngine).mockReturnValue({
+      engine: () => engine,
+      vaultPath: "/vault.json",
+      customPrefixes,
+      mergeShimStates: vi.fn(),
+    })
+
+    const activation = createDeidActivation({ ...baseOpts, mode: "strict" })
+    expect(activation).not.toBe(null)
+    const awsKey = "AKIA" + "B".repeat(16)
+    const out = activation!.transformInbound(makeMessageChunk(`leaked ${awsKey} and Alice Smith`))
+    expect(out.update.content).toEqual({
+      type: "text",
+      text: `leaked ${DEID_REDACTION_MARKER} and ${DEID_REDACTION_MARKER}`,
+    })
+  })
+
+  it("strict transformInbound keeps a restored value readable", () => {
+    vi.mocked(engineHost.detectVault).mockReturnValue("/vault.json")
+    const { engine, customPrefixes, restoredValue } = makeRealVaultEngine()
+    vi.mocked(engineHost.createHostEngine).mockReturnValue({
+      engine: () => engine,
+      vaultPath: "/vault.json",
+      customPrefixes,
+      mergeShimStates: vi.fn(),
+    })
+
+    const activation = createDeidActivation({ ...baseOpts, mode: "strict" })
+    expect(activation).not.toBe(null)
+    const out = activation!.transformInbound(makeMessageChunk(`hello ${ph("a1b2c3d4")}!`))
+    expect(out.update.content).toEqual({
+      type: "text",
+      text: `hello ${restoredValue}!`,
+    })
+  })
+
+  it("partial transformInbound never masks raw values", () => {
+    vi.mocked(engineHost.detectVault).mockReturnValue("/vault.json")
+    const { engine, customPrefixes } = makeRealVaultEngine(["FAKECANARY-"])
+    vi.mocked(engineHost.createHostEngine).mockReturnValue({
+      engine: () => engine,
+      vaultPath: "/vault.json",
+      customPrefixes,
+      mergeShimStates: vi.fn(),
+    })
+
+    const activation = createDeidActivation(baseOpts)
+    expect(activation).not.toBe(null)
+    const awsKey = "AKIA" + "B".repeat(16)
+    const text = `raw Alice Smith and ${awsKey}`
+    const out = activation!.transformInbound(makeMessageChunk(text))
+    expect(out.update.content).toEqual({ type: "text", text })
+  })
+
+  it("a scanner failure degrades to restore-only once per session", () => {
+    vi.mocked(engineHost.detectVault).mockReturnValue("/vault.json")
+    const { engine: base, customPrefixes, restoredValue } = makeRealVaultEngine()
+    const failingEngine: DeidEngine = {
+      pseudonymize: (s) => base.pseudonymize(s),
+      restore: (s, c) => base.restore(s, c),
+      restoreShape: (s, c) => base.restoreShape(s, c),
+      hasUnknownTokens: (s) => base.hasUnknownTokens(s),
+      findValueSpans: () => {
+        throw new Error("scan boom")
+      },
+    }
+    vi.mocked(engineHost.createHostEngine).mockReturnValue({
+      engine: () => failingEngine,
+      vaultPath: "/vault.json",
+      customPrefixes,
+      mergeShimStates: vi.fn(),
+    })
+    const onDiagnostic = vi.fn()
+    const activation = createDeidActivation({ ...baseOpts, mode: "strict", onDiagnostic })
+    expect(activation).not.toBe(null)
+    const input = makeMessageChunk(`hi ${ph("a1b2c3d4")} raw Alice Smith`)
+    const first = activation!.transformInbound(input)
+    const second = activation!.transformInbound(input)
+    expect(first.update.content).toEqual({
+      type: "text",
+      text: `hi ${restoredValue} raw Alice Smith`,
+    })
+    expect(second.update.content).toEqual({
+      type: "text",
+      text: `hi ${restoredValue} raw Alice Smith`,
+    })
+    expect(onDiagnostic).toHaveBeenCalledTimes(1)
+    expect(onDiagnostic).toHaveBeenCalledWith("warn", expect.stringContaining("scanner"))
+  })
+
   it("returns an activation whose capabilities are outboundMask+inboundDisplay+toolArgRestore+toolResultMask true (partial set)", () => {
     const root = mkdtempSync(join(tmpdir(), "deid-act-cap-"))
     const shimJsPath = join(root, "stub-shim.js")
@@ -163,6 +347,9 @@ describe("createDeidActivation", () => {
         inboundDisplay: true,
         toolArgRestore: true,
         toolResultMask: true,
+        mode: "partial",
+        denyRulesArmed: false,
+        inboundScanActive: false,
       })
       expect(vi.mocked(provision.provisionHooksBundle)).toHaveBeenCalledTimes(1)
       expect(vi.mocked(engineHost.createHostEngine)).toHaveBeenCalledTimes(1)

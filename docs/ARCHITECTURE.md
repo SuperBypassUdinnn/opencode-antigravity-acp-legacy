@@ -262,10 +262,21 @@ custom text back to `<question>_other`, matching agy's requested schema.
 When `acp_deid_integration` is enabled and `detectVault` finds a deid vault,
 `ProfileRuntimeManager.createStack` runs `createDeidActivation` before
 constructing the transport/runtime (fail-closed: a `DeidActivationError` on
-strict mode or a provisioning failure prevents stack creation). The activation
-provisions the agy hooks-adapter bundle into the persistent gemini root and
-builds the host engine whose shim-state file lives next to the heartbeat under
-`<geminiRoot>/antigravity-cli/plugin_data/deid-adapter/`.
+provisioning failure prevents stack creation). Both `partial` and `strict`
+modes activate through the same provisioning path under the persistent gemini
+root and build the host engine whose shim-state file lives next to the
+heartbeat under `<geminiRoot>/antigravity-cli/plugin_data/deid-adapter/`. In
+`strict` mode, `ProfileRuntimeManager` forwards the resolved
+`acp_deid_strict_media_extensions` (via `resolveStrictMediaList`) and
+`acp_deid_strict_deny_tools` lists into `createDeidActivation` to bake into the
+hooks bundle, `transformInbound` composes `createChunkRestorer` hold-back (for
+message/thought chunks) with `createDeidScanner.restoreAndScan` (restored
+values stay readable; leaks outside restored spans are masked with
+`[REDACTED:deid]`; scanner failures degrade to restore-only and emit a
+once-per-session `warn` diagnostic via `onDiagnostic`), and `capabilities()`
+reports `mode: "strict"`, `denyRulesArmed: true`, and `inboundScanActive: true`
+(`partial` leaves the scanner off and reports `mode: "partial"` with both
+strict flags `false`).
 
 On every turn, `AcpRuntime.establishAndDispatch` applies the activation's
 outbound transform immediately after `filterReasoningParts` and before session

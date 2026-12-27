@@ -382,7 +382,7 @@ export const SETTINGS: readonly SettingDefinition[] = [
     status: "verified",
     since: "1.6.3",
     scope: "both",
-    description: "Deid delivery mode: partial (best-effort, default) or strict. strict requires the phase-2 delivery and currently fails activation with an explicit diagnostic; the hooks adapter requires a persistent gemini root (managed default via acp_mcp_scope managed, or custom acp_gemini_dir).",
+    description: "Deid delivery mode: partial (best-effort, default) or strict. strict enables fail-closed activation with static shim deny rules and host-side inbound scanning; the hooks adapter requires a persistent gemini root (managed default via acp_mcp_scope managed, or custom acp_gemini_dir).",
   },
   {
     key: "acp_deid_strict_media_extensions",

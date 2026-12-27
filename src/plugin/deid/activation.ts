@@ -1,19 +1,21 @@
 // Purpose: Deid activation gate: integration flag plus vault detection, then
 // provision the hooks bundle and build the host engine fail-closed.
 // Data & Logic Flow: createDeidActivation returns null when integration is off
-// or detectVault finds no vault; throws DeidActivationError when mode is
-// "strict" (phase-2 diagnostic, before any provisioning) or when shim
-// resolution / gemini root resolution / provisioning fail; on success it has
-// provisioned the bundle and built the host engine with
-// shimStateFiles: [<geminiRoot>/antigravity-cli/plugin_data/deid-adapter/state.jsonl].
+// or detectVault finds no vault; throws DeidActivationError when shim
+// resolution, gemini root resolution, or provisioning fail; in strict mode it
+// bakes the resolved media/deny lists into the hooks bundle and composes the
+// inbound restore-and-scan transform with cross-chunk hold-back.
 // Key Components: createDeidActivation, DeidActivation
 
 import { join } from "node:path"
 
-import { createHostEngine, detectVault, type DeidHostEngine, DeidActivationError } from "./engine-host"
+import { createHostEngine, detectVault, type DeidHostEngine } from "./engine-host"
 import { resolveGeminiRoot, provisionHooksBundle, resolveShimJsPath } from "./provision"
 import { transformOutboundContents, transformOutboundSystemPrompt } from "./outbound"
-import { transformInboundUpdate } from "./inbound"
+import { createChunkRestorer, transformInboundUpdate, transformInboundUpdateWith } from "./inbound"
+import { createDeidScanner } from "./scan"
+import { DEFAULT_STRICT_MEDIA_EXTENSIONS, resolveStrictMediaList } from "./strict-settings"
+import type { DeidEngine } from "./transform"
 import type { DeidCapabilities } from "./contract"
 import type { AcpUpdate } from "../acp/types"
 import type { GeminiContent } from "../acp/session-map"
@@ -24,6 +26,7 @@ export interface DeidActivation {
     contents: GeminiContent[]
   }
   transformInbound(update: AcpUpdate): AcpUpdate
+  postTurn(): void
   capabilities(): DeidCapabilities
 }
 
@@ -35,14 +38,14 @@ export function createDeidActivation(opts: {
   mcpScope: string
   hostStateFile: string
   shimJsPath?: string
+  strict?: {
+    mediaExtensions?: readonly string[]
+    denyTools?: readonly string[]
+  }
+  onDiagnostic?: (level: "warn" | "debug", message: string, fields?: Record<string, unknown>) => void
 }): DeidActivation | null {
   if (!opts.integrationEnabled) {
     return null
-  }
-  if (opts.mode === "strict") {
-    throw new DeidActivationError(
-      "deid activation failed: acp_deid_mode=strict requires phase-2 delivery; keep acp_deid_mode=partial or disable acp_deid_integration",
-    )
   }
   const vaultPath = detectVault()
   if (vaultPath === null) {
@@ -56,13 +59,18 @@ export function createDeidActivation(opts: {
     mcpScope: opts.mcpScope,
   })
   const dataDir = join(geminiRoot, "antigravity-cli", "plugin_data", "deid-adapter")
+  const isStrict = opts.mode === "strict"
+  const strictMedia = isStrict
+    ? resolveStrictMediaList(opts.strict?.mediaExtensions ?? DEFAULT_STRICT_MEDIA_EXTENSIONS)
+    : { list: [] as readonly string[], source: "off" as const }
+  const strictDenyTools = isStrict ? [...(opts.strict?.denyTools ?? [])] : []
   provisionHooksBundle({
     geminiRoot,
     shimJsPath,
     vaultPath,
     dataDir,
-    mediaExtensions: [],
-    denyTools: [],
+    mediaExtensions: strictMedia.list,
+    denyTools: strictDenyTools,
   })
   const shimStateFiles = [join(dataDir, "state.jsonl")]
   const host: DeidHostEngine = createHostEngine({
@@ -83,13 +91,78 @@ export function createDeidActivation(opts: {
     return { systemPrompt: maskedSystem, contents: maskedContents }
   }
 
+  let scanFailureReported = false
+  function reportScanFailure(): void {
+    if (scanFailureReported) return
+    scanFailureReported = true
+    opts.onDiagnostic?.(
+      "warn",
+      "deid strict: inbound scanner failed; degraded to restore-only for this session",
+    )
+  }
+
+  let cachedEngine: DeidEngine | null = null
+  let cachedScanner: ReturnType<typeof createDeidScanner> | null = null
+  function getScanner(): ReturnType<typeof createDeidScanner> {
+    const engine = host.engine()
+    if (cachedScanner === null || cachedEngine !== engine) {
+      cachedEngine = engine
+      cachedScanner = createDeidScanner(engine, host.customPrefixes, reportScanFailure)
+    }
+    return cachedScanner
+  }
+
+  const chunkRestorers = new Map<string, ReturnType<typeof createChunkRestorer>>()
+  function getChunkRestorer(sessionId: string, kind: string): ReturnType<typeof createChunkRestorer> {
+    const key = `${sessionId}\0${kind}`
+    let restorer = chunkRestorers.get(key)
+    if (restorer === undefined) {
+      restorer = createChunkRestorer((text) => getScanner().restoreAndScan(text))
+      chunkRestorers.set(key, restorer)
+    }
+    return restorer
+  }
+
   function transformInbound(update: AcpUpdate): AcpUpdate {
-    return transformInboundUpdate(host.engine(), update)
+    if (!isStrict) {
+      return transformInboundUpdate(host.engine(), update)
+    }
+    const kind = String(update.update["sessionUpdate"] ?? "")
+    if (kind === "agent_message_chunk" || kind === "agent_thought_chunk") {
+      return transformInboundUpdateWith(update, (text) => getChunkRestorer(update.sessionId, kind).push(text))
+    }
+    if (kind === "tool_call" || kind === "tool_call_update") {
+      return transformInboundUpdateWith(update, (text) => getScanner().restoreAndScan(text))
+    }
+    return update
+  }
+
+  function postTurn(): void {
+    // Wired to the shim heartbeat watcher in strict mode (Task 8).
   }
 
   function capabilities(): DeidCapabilities {
-    return { outboundMask: true, inboundDisplay: true, toolArgRestore: true, toolResultMask: true }
+    if (isStrict) {
+      return {
+        outboundMask: true,
+        inboundDisplay: true,
+        toolArgRestore: true,
+        toolResultMask: true,
+        mode: "strict",
+        denyRulesArmed: true,
+        inboundScanActive: true,
+      }
+    }
+    return {
+      outboundMask: true,
+      inboundDisplay: true,
+      toolArgRestore: true,
+      toolResultMask: true,
+      mode: "partial",
+      denyRulesArmed: false,
+      inboundScanActive: false,
+    }
   }
 
-  return { transformOutbound, transformInbound, capabilities }
+  return { transformOutbound, transformInbound, postTurn, capabilities }
 }
