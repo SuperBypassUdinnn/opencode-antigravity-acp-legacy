@@ -29,6 +29,11 @@ import { sessionKeyId } from "../acp/ports"
 import { createAuxiliaryToolGuard } from "../acp/aux-guard"
 import { createDeidActivation } from "../deid/activation"
 import { DEFAULT_STRICT_MEDIA_EXTENSIONS, resolveStrictMediaList } from "../deid/strict-settings"
+import {
+  provisionSubagentReporter,
+  resolveSubagentGeminiRoot,
+  subagentReporterPaths,
+} from "../acp/host/subagent-reporter-provision"
 import { resolvePluginPaths } from "../paths"
 import { createSessionProfileStore, type SessionProfileStore } from "./store"
 import { buildProfileEnvironment } from "./dotfiles"
@@ -65,6 +70,10 @@ export interface ProfileRuntimeManagerOptions {
   // The validated acp_auto_compact_override text (e.g. "85%"). Applied only
   // through the profile stack spawn environment, never process-wide.
   autoCompactOverride?: string
+  // When true, each profile stack provisions the agy subagent-reporter hook
+  // bundle under its persistent gemini root (option 3b). Provisioning is
+  // fail-open: a failure degrades the shadow bridge to ACP-only signals.
+  provisionSubagentReporter?: boolean
 }
 
 /**
@@ -90,6 +99,9 @@ export class ProfileRuntimeManager {
   private readonly blockedVariables: readonly string[]
   private autoCompactOverride: string
   private readonly healthStore: ProfileHealthStore | undefined
+  private readonly provisionSubagentReporter: boolean
+  // Per-profile gemini roots backing the subagent-reporter bundle (option 3b).
+  private readonly subagentRoots = new Map<string, string>()
   private disposed = false
   // The compaction env value last used to create each profile's stack, so a
   // change to the effective override disposes and recreates the stack.
@@ -111,6 +123,7 @@ export class ProfileRuntimeManager {
     this.blockedVariables = opts.blockedVariables ?? []
     this.autoCompactOverride = opts.autoCompactOverride ?? ""
     this.healthStore = opts.healthStore
+    this.provisionSubagentReporter = opts.provisionSubagentReporter ?? false
   }
 
   getStack(profile: ProfileInfo): ProfileStack {
@@ -200,6 +213,19 @@ export class ProfileRuntimeManager {
     return stack !== undefined && stack.runtime.isActive()
   }
 
+  /**
+   * Resolves the subagent-reporter events journal for the session's bound
+   * profile (option 3b). Undefined when the session has no bound profile or
+   * the profile has no persistent gemini root (ACP-only degradation).
+   */
+  async subagentEventsPath(sessionID: string): Promise<string | undefined> {
+    const profileID = await this.sessionBindings.get(sessionID).catch(() => undefined)
+    if (profileID === undefined) return undefined
+    const root = this.subagentRoots.get(profileID)
+    if (root === undefined) return undefined
+    return subagentReporterPaths(root).eventsPath
+  }
+
   async hasStoredSession(profileID: string, sessionID: string): Promise<boolean> {
     const store = this.stores.get(profileID)
     if (store === undefined) {
@@ -238,6 +264,7 @@ export class ProfileRuntimeManager {
     const stacks = [...this.stacks.values()]
     this.stacks.clear()
     this.stores.clear()
+    this.subagentRoots.clear()
     await Promise.all(stacks.map((stack) => stack.dispose().catch(() => undefined)))
   }
 
@@ -275,6 +302,23 @@ export class ProfileRuntimeManager {
     if (!explicitGeminiDir && !profile.builtin) {
       mcpScope = "inherit"
       geminiDir = ""
+    }
+    // Subagent reporter (option 3b): resolve this profile's persistent gemini
+    // root and provision the hook bundle fail-open. A failure (or an
+    // unresolvable root) degrades shadow sessions to ACP-only signals.
+    const subagentRoot = resolveSubagentGeminiRoot({ explicitGeminiDir: geminiDir, mcpScope })
+    if (subagentRoot !== undefined) {
+      this.subagentRoots.set(profile.id, subagentRoot)
+      if (this.provisionSubagentReporter) {
+        try {
+          provisionSubagentReporter({ geminiRoot: subagentRoot })
+        } catch (error) {
+          this.onDiagnostic("debug", "ACP: subagent reporter provisioning failed; shadow sessions degrade to ACP-only signals", {
+            profileID: profile.id,
+            error: error instanceof Error ? error.message : String(error),
+          })
+        }
+      }
     }
     const config: AcpTransportConfig = { ...this.transportConfig, spawnEnv, mcpScope, geminiDir }
     // Deid activation is wired before the transport/runtime are constructed so a

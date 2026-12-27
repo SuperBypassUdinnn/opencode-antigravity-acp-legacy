@@ -56,6 +56,7 @@ import type {
   PermissionGateway,
   SessionIdentity,
   SessionStore,
+  SubagentSessionBridge,
   ToolPartGateway,
 } from "./ports"
 import { createOpencodePermissionGateway } from "./host/opencode-permission-gateway"
@@ -266,6 +267,10 @@ export interface AcpTransportConfig {
   // even when tool parts are unavailable; turns without a session header are
   // never recorded. Recording never affects display or narration.
   editAttribution?: EditAttributionBridge
+  // Shadow external child sessions for agy subagents (option 3b): mirrors
+  // invoke_subagent tool calls into read-only OpenCode child sessions with
+  // standard subagent metadata. Recording never affects display or narration.
+  subagentSessions?: SubagentSessionBridge
   // The `thought_level` applied when a turn carries no variant thinking tier;
   // unset leaves agy's own default in place and never sends `session/set_config_option`.
   acp_thought_level?: string
@@ -434,6 +439,7 @@ export class AcpTransport {
 
     const toolParts = this.config.toolParts
     const editAttribution = this.config.editAttribution
+    const subagentSessions = this.config.subagentSessions
     const promptEstimateTokens = estimatePromptTokens(systemPrompt, contents)
     const synthesizer = new SseSynthesizer({
       modelId,
@@ -445,10 +451,11 @@ export class AcpTransport {
       // nothing to attribute either, so the bridge stays silent (P-20261227-01
       // scoping). With a session, the bridge records path-only observations
       // alongside the reflection and never influences its narration result.
-      ...(sessionID && (toolParts || editAttribution)
+      ...(sessionID && (toolParts || editAttribution || subagentSessions)
         ? {
             onToolObservation: async (observation: AcpToolCallObservation) => {
               if (editAttribution) editAttribution.record(observation, { openCodeSessionID: sessionID })
+              if (subagentSessions) subagentSessions.record(observation, { openCodeSessionID: sessionID })
               if (!toolParts) return false
               return toolParts.reflect(observation, { openCodeSessionID: sessionID })
             },

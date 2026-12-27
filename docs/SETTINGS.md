@@ -39,6 +39,7 @@ confirmation before saving in the settings editor.
 | `acp_deid_strict_deny_tools` | `[]` | acp-config | turn | verified | 1.6.3 | both | - | Strict-mode force-deny list (deid): agy built-in or MCP tool names always denied in strict mode, added on top of the built-in exfil rules. Built-in rules cannot be disabled. Baked into the shim env at provisioning. |
 | `acp_tool_expose` | `false` | acp-config | turn | verified | 1.6.3 | both | - | Opt-in bridge of allowlisted OpenCode-owned capabilities as MCP tools for agy. Default off; empty allowlist exposes nothing. Calls are permission-gated through the existing gateway. Auxiliary sessions never see bridged tools. |
 | `acp_tool_expose_allowlist` | `[]` | acp-config | turn | verified | 1.6.3 | both | - | Allowlist of OpenCode-owned capability names bridged as MCP tools for agy when acp_tool_expose is on. Empty allowlist exposes nothing. Calls are permission-gated through the existing gateway. Auxiliary sessions never see bridged tools. |
+| `acp_subagent_shadow_sessions` | `true` | acp-config | turn | verified | 1.6.4 | both | - | Mirror agy invoke_subagent tool calls into read-only shadow OpenCode child sessions (metadata source subagent) and correlate the child conversation id and final report through the provisioned subagent-reporter hook bundle. Set false to disable shadow sessions and reporter provisioning. |
 | `debug` | `false` | dashboard | dashboard | verified | 1.6.0 | both | - | Enable debug logging to plugin-owned state. No secrets are logged. |
 
 ## Obsolete keys
