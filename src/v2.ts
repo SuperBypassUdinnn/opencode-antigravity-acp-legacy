@@ -10,6 +10,10 @@ import { createOpencodeFormGateway } from "./plugin/acp/host/opencode-form-gatew
 import { activeFetch, clearActiveRouter, DISPOSED_MESSAGE, setActiveRouter } from "./plugin/acp/active-router"
 import { createOpencodeToolPartGateway, detectToolPartAPI } from "./plugin/acp/host/opencode-tool-part-gateway"
 import { createOpencodeEditAttributionWriter } from "./plugin/acp/host/opencode-edit-attribution"
+import {
+  createOpencodeShadowSubagentBridge,
+  detectShadowSessionAPI,
+} from "./plugin/acp/host/opencode-shadow-subagent"
 import { selectToolDisplay } from "./plugin/acp/tool-display"
 import { createOpencodeMcpCatalog } from "./plugin/acp/host/opencode-mcp-catalog"
 import { createOpencodePermissionGateway } from "./plugin/acp/host/opencode-permission-gateway"
@@ -165,6 +169,29 @@ export const AntigravityV2Plugin = Plugin.define({
       stateDir: paths.stateDir,
       onDiagnostic,
     })
+    // Shadow external child sessions for agy subagents (option 3b): agy runs
+    // subagents inside its own conversations, invisible to OpenCode's session
+    // tree. The bridge mirrors invoke_subagent tool calls into read-only
+    // shadow child sessions with standard subagent metadata; correlation with
+    // the child conversation id and its final report comes from the
+    // subagent-reporter hook bundle the stacks provision.
+    const shadowSessionApi = detectShadowSessionAPI(ctx.session)
+    const subagentShadowEnabled = acpConfig.acp_subagent_shadow_sessions !== false
+    // The events resolver depends on the runtime manager (session -> profile
+    // -> gemini root), which is constructed below; the slot is filled right
+    // after so the bridge resolves lazily per observation.
+    let resolveSubagentEvents:
+      | ((sessionID: string) => Promise<string | undefined>)
+      | undefined
+    const subagentSessions = createOpencodeShadowSubagentBridge({
+      sessionApi: shadowSessionApi,
+      enabled: subagentShadowEnabled,
+      eventsPathFor: (sessionID) =>
+        resolveSubagentEvents !== undefined
+          ? resolveSubagentEvents(sessionID)
+          : Promise.resolve(undefined),
+      onDiagnostic,
+    })
     // Native tool parts are preferred automatically whenever the host
     // exposes the capability; text narration is the fallback. The display
     // mode is pure and never mutates requests or forwards tool definitions.
@@ -291,6 +318,7 @@ export const AntigravityV2Plugin = Plugin.define({
       },
       ...(toolParts ? { toolParts } : {}),
       editAttribution,
+      subagentSessions,
       formsAvailable,
       onDiagnostic,
     }
@@ -309,8 +337,12 @@ export const AntigravityV2Plugin = Plugin.define({
       baseEnv: process.env,
       blockedVariables: S1_BLOCKED_ENV_VARIABLES,
       autoCompactOverride: acpConfig.acp_auto_compact_override,
+      provisionSubagentReporter: subagentShadowEnabled && shadowSessionApi !== undefined,
       healthStore,
     })
+    // The manager resolves session -> profile -> persistent gemini root, so it
+    // backs the shadow bridge's events lookups from here on.
+    resolveSubagentEvents = (sessionID) => manager.subagentEventsPath(sessionID)
     const profileService = new ProfileService({
       paths,
       realHome: process.env.HOME ?? homedir(),

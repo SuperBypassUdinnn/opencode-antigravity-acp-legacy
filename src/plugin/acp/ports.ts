@@ -139,6 +139,17 @@ export interface EditAttributionBridge {
   record(observation: AcpToolCallObservation, meta: { openCodeSessionID: string }): void
 }
 
+/**
+ * External child session bridge for agy subagents (option 3b): observes
+ * invoke_subagent tool calls on the ACP wire and mirrors them into shadow
+ * OpenCode child sessions (metadata `source: "subagent"`), read-only and
+ * non-continuable, execution still owned by agy. Implementations must never
+ * throw and must not affect display, narration, or turn flow.
+ */
+export interface SubagentSessionBridge {
+  record(observation: AcpToolCallObservation, meta: { openCodeSessionID: string }): void
+}
+
 export interface PromptPolicy {
   systemParts(parts: AcpSystemPart[]): AcpSystemPart[]
   filterContents(contents: GeminiContent[]): GeminiContent[]

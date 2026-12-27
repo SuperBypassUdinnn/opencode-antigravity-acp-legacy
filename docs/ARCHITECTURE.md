@@ -53,6 +53,9 @@ src/
     │   ├── elicitation.ts           # agy elicitation to OpenCode form mapping
     │   ├── host/
     │   │   ├── opencode-edit-attribution.ts  # content-free edit observation journals (P-20261227-01)
+    │   │   ├── opencode-shadow-subagent.ts   # shadow external child sessions for agy subagents (option 3b)
+    │   │   ├── agy-subagent-reporter.ts      # executable agy hook reporter for subagent events (option 3b)
+    │   │   ├── subagent-reporter-provision.ts # subagent-reporter bundle provisioning + gemini root resolution
     │   │   ├── opencode-form-gateway.ts
     │   │   ├── opencode-mcp-catalog.ts
     │   │   ├── opencode-permission-gateway.ts
@@ -361,6 +364,43 @@ throws, and a failed append or an unusable directory is dropped silently.
 ### 16. Invariant guardrails (tool exposure)
 
 `src/plugin/expose/**` performs no permission handling and registers no native inference surface (`ctx.tool.transform`, `ctx.aisdk`, provider-stream hooks); `session/request_permission` is handled only through the gateway in `src/plugin/acp/runtime.ts`, `AUX_PERMISSIONS_DENY` covers `mcp(*)` for auxiliary sessions, and the aggregator error path fails with a bounded CapabilityError instead of hanging (the I6 guardrail asserts a 9-14 s window under a 15 s vitest timeout).
+
+### 17. Shadow subagent sessions (option 3b)
+
+agy runs subagents inside its own conversations, invisible to OpenCode's
+session tree, and the ACP wire carries no child identity (probe
+`~/.local/state/opencode-work/acp-subagent-probe/FINDINGS.md`). When
+`acp_subagent_shadow_sessions` is on (default), the plugin mirrors agy
+subagents into read-only shadow OpenCode child sessions with standard
+subagent metadata (`source: "subagent"`, `agent`, `state`, `external: "agy"`):
+
+- On an `invoke_subagent` tool call start, the bridge (`opencode-shadow-subagent.ts`)
+  creates a shadow session under the parent (`ctx.session.create` with
+  `parentID`) named from the call's `TypeName`/`Role` input fields; prompt
+  text is never copied. Repeated observations are idempotent per tool call id.
+- When the parent tool call settles, the bridge updates the shadow metadata
+  (`state`), then correlates hook evidence for a bounded window (90 s): the
+  provisioned `subagent-reporter` hook bundle records agy `PreToolUse` /
+  `PostToolUse` events — including child-side events carrying
+  `conversationId` / `rootConversationId` and the child's final `send_message`
+  report — into `<gemini root>/antigravity-cli/plugin_data/subagent-reporter/events.jsonl`.
+  The bridge attaches the child conversation id as `childID`, posts the
+  child's report into the shadow session, and posts a compact notice line
+  into the parent with the standard subagent metadata (queue delivery,
+  `resume: false`, so the active ACP turn is never woken or steered).
+- Completion of the parent `invoke_subagent` call precedes the subagent
+  finishing, so shadow `state` values describe the observed phase (`running`,
+  `completed` for the parent tool, `reporting` once child evidence arrives),
+  never a fabricated child result. Without hook evidence (hooks not
+  provisioned, unknown scope) the shadow session degrades to start plus
+  parent-tool completion and no output is invented.
+- Shadow sessions are non-continuable by construction: the plugin never
+  prompts them; execution stays owned by agy. Host-side read-only enforcement
+  is a fork concern. Provisioning happens per profile stack under the same
+  persistent gemini root semantics as deid (explicit `acp_gemini_dir` wins,
+  managed scope uses the managed gemini dir, other scopes degrade to
+  ACP-only signals) and is fail-open: a provisioning failure only disables
+  hook correlation, never the stack.
 
 ## Request Flow
 

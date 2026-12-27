@@ -213,6 +213,11 @@
       },
       "description": "Allowlist of OpenCode-owned capability names bridged as MCP tools for agy when acp_tool_expose is on. Empty allowlist exposes nothing. Calls are permission-gated through the existing gateway. Auxiliary sessions never see bridged tools."
     },
+    "acp_subagent_shadow_sessions": {
+      "default": true,
+      "type": "boolean",
+      "description": "Mirror agy invoke_subagent tool calls into read-only shadow OpenCode child sessions (metadata source subagent) and correlate the child conversation id and final report through the provisioned subagent-reporter hook bundle. Set false to disable shadow sessions and reporter provisioning."
+    },
     "debug": {
       "default": false,
       "type": "boolean",

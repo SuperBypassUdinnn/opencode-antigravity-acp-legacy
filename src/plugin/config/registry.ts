@@ -86,6 +86,7 @@ const acpMaxConcurrentChildrenSchema = z.number().int().min(1).default(4);
 const acpThoughtLevelSchema = z.enum(["low", "medium", "high", "xhigh"]).optional();
 const acpToolNarrationSchema = z.enum(["summary", "full", "off"]).default("summary");
 const acpDeidIntegrationSchema = z.boolean().default(true);
+const acpSubagentShadowSessionsSchema = z.boolean().default(true);
 const acpDeidModeSchema = z.enum(["partial", "strict"]).default("partial");
 const acpDeidStrictMediaExtensionsSchema = z.array(z.string()).default([...DEFAULT_STRICT_MEDIA_EXTENSIONS]);
 const acpDeidStrictDenyToolsSchema = z.array(z.string()).default([]);
@@ -123,6 +124,7 @@ export const AntigravityConfigSchema = z.object({
   acp_deid_strict_deny_tools: acpDeidStrictDenyToolsSchema,
   acp_tool_expose: acpToolExposeSchema,
   acp_tool_expose_allowlist: acpToolExposeAllowlistSchema,
+  acp_subagent_shadow_sessions: acpSubagentShadowSessionsSchema,
   debug: debugSchema,
 });
 
@@ -427,6 +429,17 @@ export const SETTINGS: readonly SettingDefinition[] = [
     since: "1.6.3",
     scope: "both",
     description: "Allowlist of OpenCode-owned capability names bridged as MCP tools for agy when acp_tool_expose is on. Empty allowlist exposes nothing. Calls are permission-gated through the existing gateway. Auxiliary sessions never see bridged tools.",
+  },
+  {
+    key: "acp_subagent_shadow_sessions",
+    schema: acpSubagentShadowSessionsSchema,
+    defaultValue: true,
+    channel: "acp-config",
+    applies: "turn",
+    status: "verified",
+    since: "1.6.4",
+    scope: "both",
+    description: "Mirror agy invoke_subagent tool calls into read-only shadow OpenCode child sessions (metadata source subagent) and correlate the child conversation id and final report through the provisioned subagent-reporter hook bundle. Set false to disable shadow sessions and reporter provisioning.",
   },
   {
     key: "debug",

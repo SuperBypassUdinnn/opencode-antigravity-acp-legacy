@@ -8,7 +8,9 @@
  * Each scenario runs a turn whose prompt makes agy execute one shell command,
  * then inspects the session transcript over the server API. The edit
  * attribution scenario additionally proves the P-20261227-01 bridge records a
- * path-only, per-session observation journal for agy write tool calls.
+ * path-only, per-session observation journal for agy write tool calls, and the
+ * shadow subagent scenario proves option 3b mirrors an agy invoke_subagent
+ * call into a read-only OpenCode child session with subagent metadata.
  *
  * Usage:
  *   node script/test-acp-tool-parts.mjs
@@ -527,6 +529,53 @@ async function scenarioEditAttributionRecorded() {
   })
 }
 
+async function scenarioShadowSubagentSession() {
+  const name = "shadow subagents: an agy invoke_subagent call creates a read-only shadow child session"
+  const sessionID = "ses_acp_shadow_subagent"
+  await withServer(undefined, async () => {
+    try {
+      await api("POST", "/api/session", { id: sessionID, location: { directory: workspaceDir } })
+      const turn = await runTurn(
+        sessionID,
+        `Use the invoke_subagent tool with Role "probe" and prompt "Reply with exactly SHADOW_OK and nothing else." Then reply with exactly: dispatched-ok.`,
+      )
+      if (turn.code !== 0) {
+        throw new Error(`turn exited ${turn.code}: ${(turn.errors + turn.output).slice(-500)}`)
+      }
+      // Poll the session list for a shadow child session parented to this session.
+      let child = null
+      const deadline = Date.now() + 60_000
+      while (Date.now() < deadline && child === null) {
+        const list = await apiJson("GET", "/api/session")
+        const sessions = Array.isArray(list?.data) ? list.data : Array.isArray(list) ? list : []
+        child = sessions.find(
+          (candidate) =>
+            candidate?.parentID === sessionID &&
+            candidate?.metadata?.source === "subagent" &&
+            candidate?.metadata?.external === "agy",
+        )
+        if (child === null) await new Promise((accept) => setTimeout(accept, 1_000))
+      }
+      if (child === null) {
+        return recordFinding(name, "FAIL", `no shadow child session appeared for ${sessionID} with subagent metadata`, "GET /api/session")
+      }
+      if (child.metadata?.state !== "running" && child.metadata?.state !== "completed" && child.metadata?.state !== "reporting") {
+        return recordFinding(name, "FAIL", `unexpected shadow state: ${JSON.stringify(child.metadata)}`, child.id)
+      }
+      // Read-only/non-continuable: the shadow session never receives prompts.
+      const messages = await apiJson("GET", `/api/session/${child.id}/message?limit=50`)
+      const items = Array.isArray(messages) ? messages : (messages?.data ?? [])
+      const userMessages = items.filter((message) => message?.role === "user" || message?.type === "user")
+      if (userMessages.length > 0) {
+        return recordFinding(name, "FAIL", `shadow session received prompts (${userMessages.length})`, child.id)
+      }
+      return recordFinding(name, "PASS", `agy subagent mirrored into shadow child session ${child.id} (state=${child.metadata?.state})`)
+    } catch (error) {
+      return recordFinding(name, "NOT PERFORMED", `scenario aborted: ${String(error)}`)
+    }
+  })
+}
+
 async function main() {
   if (!existsSync(distEntry)) {
     recordFinding("@setup", "NOT PERFORMED", `plugin build missing: ${distEntry} (run npm run build first)`)
@@ -537,6 +586,7 @@ async function main() {
   await scenarioEditToolPartDisplayed()
   await scenarioWriteToolPartDisplayed()
   await scenarioEditAttributionRecorded()
+  await scenarioShadowSubagentSession()
   return finish()
 }
 
