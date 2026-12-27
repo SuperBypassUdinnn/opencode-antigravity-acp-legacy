@@ -5,7 +5,7 @@
 import { existsSync } from "node:fs"
 import { buildEngine, type DeidEngine } from "./transform"
 import { buildMaps, compileSecretIgnores, type Vault, vaultPath, loadVaultFrom } from "./vault"
-import { compileSecretPrefixes } from "./secrets"
+import { compileSecretPrefixes, type CompiledSecretPrefix } from "./secrets"
 import { appendSecretShape, loadSecretShapes, type SecretShapeEntry } from "./secret-state"
 
 export function detectVault(override?: string): string | null {
@@ -37,6 +37,7 @@ export class DeidActivationError extends Error {
 export interface DeidHostEngine {
   engine(): DeidEngine
   vaultPath: string
+  customPrefixes: CompiledSecretPrefix[]
   mergeShimStates(): void
 }
 
@@ -48,6 +49,7 @@ export function createHostEngine(opts: {
   const { vaultPath: vaultFile, hostStateFile, shimStateFiles } = opts
   const shimEntries: SecretShapeEntry[] = []
   let live: DeidEngine | null = null
+  let compiledPrefixes: CompiledSecretPrefix[] = []
 
   for (const file of shimStateFiles) {
     try {
@@ -91,6 +93,7 @@ export function createHostEngine(opts: {
     } catch (err) {
       throw new DeidTurnError(vaultFile, "secret-prefixes", err)
     }
+    compiledPrefixes = secretPrefixes
     return buildEngine(maps, vault.extra_patterns ?? [], secretIgnores, secretPrefixes, {
       initial: shimEntries,
       onNewShape: (entry) => {
@@ -126,5 +129,15 @@ export function createHostEngine(opts: {
     live = null
   }
 
-  return { engine, vaultPath: vaultFile, mergeShimStates }
+  return {
+    engine,
+    vaultPath: vaultFile,
+    get customPrefixes(): CompiledSecretPrefix[] {
+      if (live === null) {
+        live = build()
+      }
+      return compiledPrefixes
+    },
+    mergeShimStates,
+  }
 }

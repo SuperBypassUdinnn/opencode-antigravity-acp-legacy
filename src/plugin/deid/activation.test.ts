@@ -62,6 +62,7 @@ function mockEngineHost(): void {
   vi.mocked(engineHost.createHostEngine).mockReturnValue({
     engine: vi.fn(() => fakeEngine),
     vaultPath: "/vault.json",
+    customPrefixes: [],
     mergeShimStates: vi.fn(),
   })
 }

@@ -112,6 +112,7 @@ src/
     │   ├── engine-host.ts     # Host engine lifecycle: vault detection, shim state merge, fail-closed errors
     │   ├── outbound.ts        # Outbound transform: system prompt and contents masking for ACP turns
     │   ├── inbound.ts         # Inbound transform: display-side restore of masked session updates plus the cross-chunk placeholder restorer
+    │   ├── scan.ts            # Strict-mode inbound scanner: restore-first with protected-span exclusion and non-placeholder marker masking
     │   ├── strict-settings.ts # Pure strict-mode defaults, source resolution, and extension list normalization
     │   ├── shim-core.ts       # Pure PreToolUse/PostToolUse decisions plus heartbeat records
     │   └── shim.ts            # Executable shim entry: stdin JSON in, decision JSON out
@@ -281,6 +282,8 @@ degrades to the original masked update with a diagnostic on failure; permission
 server requests never pass through it. The live E2E check `deid` in `script/test-acp-engine.ts` drives a real `agy acp` turn against a disposable vault and gemini root and verifies the four spec section 10 observables: the masked prompt reaches agy, the restored tool call executes on real values, the tool result is masked before the model sees it, and the display is restored while the canonical stays masked.
 
 Deid bookkeeping: `buildMaps` entries carry `value.token` (restored upstream semantics), and Doctor's deid `integration` flag on an empty report is read from effective configuration where reachable (`acp_deid_integration`) rather than inferred from vault presence. Pure strict-mode defaults and resolution live in `src/plugin/deid/strict-settings.ts` (`DEFAULT_STRICT_MEDIA_EXTENSIONS`, `BUILTIN_EXFIL_TOOL_NAMES`, `resolveStrictMediaList`, `normalizeExtensionList`). `DeidEngine.findValueSpans` exposes non-overlapping, sorted, case-insensitive vault value match spans (longest value preferred at equal start indexes) for host-side inbound scanning.
+
+Strict-mode inbound scanning lives in `src/plugin/deid/scan.ts` (`DEID_REDACTION_MARKER = "[REDACTED:deid]"`, `createDeidScanner`). In a single pure pass, `restoreAndScan` locates well-formed and loose placeholder shapes left-to-right (mirroring `shim-core.ts`), restores recognized shapes with `engine.restoreShape(shape, true)` while tracking their output intervals as protected spans, collects vault value spans (`engine.findValueSpans`), built-in and custom secret spans (`findSecretSpans` using `DeidHostEngine.customPrefixes` compiled from `vault.secret_prefixes`), and remaining unrestorable shape spans on the restored text, drops matches overlapping protected spans, merges remaining overlaps, and replaces them right-to-left with `[REDACTED:deid]`. The marker never matches any placeholder shape pattern, and any throw inside `restoreAndScan` invokes `onScanFailure` at most once and degrades to `engine.restore(text, true)`.
 
 Plugin observability: `configureFileSink` wires an always-on JSONL diagnostics
 file at `<stateDir>/logs/diagnostics.log` (directory 0700, file 0600). Every
