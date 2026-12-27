@@ -3,16 +3,10 @@
 // Key Components: DEID_REDACTION_MARKER, createDeidScanner
 
 import { findSecretSpans, type CompiledSecretPrefix } from "./secrets"
+import { looseShapeRegex, wellFormedShapeRegex } from "./shape-patterns"
 import type { DeidEngine } from "./transform"
 
 export const DEID_REDACTION_MARKER = "[REDACTED:deid]"
-
-// Well-formed token/placeholder shape (strict, mirrors shim-core.ts tokenShapeRe
-// and transform.ts tokenShape; keep in sync).
-const TOKEN_SHAPE_RE = /<<[A-Z][A-Z0-9_]*_\d+>>|\u00a7[0-9a-f]+\u00a7/g
-// Loose / malformed placeholder shape (mirrors shim-core.ts looseShapeRe;
-// keep in sync).
-const LOOSE_SHAPE_RE = /<<[A-Z0-9_]+>>|\u00a7[^\u00a7\r\n]{1,80}\u00a7/g
 
 interface Span {
   start: number
@@ -38,8 +32,8 @@ function collectRegexSpans(text: string, re: RegExp, out: Span[]): void {
 
 function locateShapes(text: string): Span[] {
   const candidates: Span[] = []
-  collectRegexSpans(text, TOKEN_SHAPE_RE, candidates)
-  collectRegexSpans(text, LOOSE_SHAPE_RE, candidates)
+  collectRegexSpans(text, wellFormedShapeRegex(), candidates)
+  collectRegexSpans(text, looseShapeRegex(), candidates)
   if (candidates.length === 0) return []
   candidates.sort((a, b) => a.start - b.start || b.end - a.end)
   const result: Span[] = []
@@ -53,12 +47,14 @@ function locateShapes(text: string): Span[] {
 }
 
 function mergeSpans(spans: Span[]): Span[] {
-  if (spans.length === 0) return []
   spans.sort((a, b) => a.start - b.start || b.end - a.end)
-  const merged: Span[] = [{ start: spans[0]!.start, end: spans[0]!.end }]
+  const first = spans[0]
+  if (first === undefined) return []
+  const merged: Span[] = [{ start: first.start, end: first.end }]
   for (let i = 1; i < spans.length; i += 1) {
-    const next = spans[i]!
-    const last = merged[merged.length - 1]!
+    const next = spans[i]
+    const last = merged[merged.length - 1]
+    if (next === undefined || last === undefined) continue
     if (next.start < last.end) {
       if (next.end > last.end) {
         last.end = next.end
@@ -145,7 +141,8 @@ export function createDeidScanner(
       const merged = mergeSpans(filtered)
       let result = working
       for (let i = merged.length - 1; i >= 0; i -= 1) {
-        const span = merged[i]!
+        const span = merged[i]
+        if (span === undefined) continue
         result = result.slice(0, span.start) + DEID_REDACTION_MARKER + result.slice(span.end)
       }
       return result

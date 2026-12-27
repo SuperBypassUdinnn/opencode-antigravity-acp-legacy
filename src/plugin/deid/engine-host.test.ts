@@ -100,7 +100,7 @@ describe("createHostEngine", () => {
     rmSync(dir, { recursive: true, force: true })
   })
 
-  it("exposes customPrefixes compiled from vault.secret_prefixes", () => {
+  it("exposes customPrefixes() compiled from vault.secret_prefixes", () => {
     const dir = tempDir()
     const vaultFile = writeVault(dir, [], ["FAKECANARY-"])
     const host = createHostEngine({
@@ -108,8 +108,9 @@ describe("createHostEngine", () => {
       hostStateFile: join(dir, "host-shapes.jsonl"),
       shimStateFiles: [],
     })
-    expect(host.customPrefixes).toHaveLength(1)
-    expect(host.customPrefixes[0]?.prefixLength).toBe("FAKECANARY-".length)
+    const prefixes = host.customPrefixes()
+    expect(prefixes).toHaveLength(1)
+    expect(prefixes[0]?.prefixLength).toBe("FAKECANARY-".length)
     rmSync(dir, { recursive: true, force: true })
   })
 })

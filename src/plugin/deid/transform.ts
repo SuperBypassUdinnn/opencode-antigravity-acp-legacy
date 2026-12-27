@@ -6,6 +6,7 @@
 import { PLACEHOLDER_RE, placeholderFor } from "./vault"
 import { findSecretSpans } from "./secrets"
 import type { CompiledSecretPrefix } from "./secrets"
+import { wellFormedShapeRegex } from "./shape-patterns"
 import type { SecretShapeEntry } from "./secret-state"
 
 export interface DeidEngine {
@@ -136,12 +137,12 @@ export function buildEngine(
   // Same alternation as tokenShape, but a separate instance so hasUnknownTokens
   // keeps its own lastIndex. Unguarded: a shape adjacent to word characters
   // (for example id_<shape>.pem) still resolves.
-  const restoreRegex = /<<[A-Z][A-Z0-9_]*_\d+>>|\u00a7[0-9a-f]+\u00a7/g;
+  const restoreRegex = wellFormedShapeRegex();
 
   // Matches both the legacy token shape (<<LABEL_N>>) and the placeholder shape
   // (marker-wrapped lowercase hex, \u00a7<hex>\u00a7). A match absent from byToken means a
   // value the engine cannot restore, so restore fails closed.
-  const tokenShape = /<<[A-Z][A-Z0-9_]*_\d+>>|\u00a7[0-9a-f]+\u00a7/g;
+  const tokenShape = wellFormedShapeRegex();
 
   function recordVariant(
     entry: { type: string; model: string; value: string },

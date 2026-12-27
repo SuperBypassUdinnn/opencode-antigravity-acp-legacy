@@ -37,7 +37,7 @@ export class DeidActivationError extends Error {
 export interface DeidHostEngine {
   engine(): DeidEngine
   vaultPath: string
-  customPrefixes: CompiledSecretPrefix[]
+  customPrefixes(): CompiledSecretPrefix[]
   mergeShimStates(): void
 }
 
@@ -129,15 +129,15 @@ export function createHostEngine(opts: {
     live = null
   }
 
+  function customPrefixes(): CompiledSecretPrefix[] {
+    engine()
+    return compiledPrefixes
+  }
+
   return {
     engine,
     vaultPath: vaultFile,
-    get customPrefixes(): CompiledSecretPrefix[] {
-      if (live === null) {
-        live = build()
-      }
-      return compiledPrefixes
-    },
+    customPrefixes,
     mergeShimStates,
   }
 }

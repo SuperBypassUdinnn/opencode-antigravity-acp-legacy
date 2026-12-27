@@ -1,13 +1,13 @@
 // Purpose: Provision the agy hooks-adapter plugin bundle under a persistent gemini root, and resolve the shim path and gemini root for activation.
-// Data & Logic Flow: resolveShimJsPath walks import.meta.url ancestors to the nearest package.json and asserts dist/src/plugin/deid/shim.js exists; resolveGeminiRoot selects explicitGeminiDir or <profileHome>/.gemini for the managed scope and rejects isolated/inherit; provisionHooksBundle creates config/plugins/deid-adapter/ and dataDir at mode 0700, writes plugin.json and hooks.json with single-quoted baked paths (timeout 25), and returns the plugin dir and heartbeat path.
-// Key Components: resolveShimJsPath, resolveGeminiRoot, provisionHooksBundle, DeidActivationError
+// Data & Logic Flow: resolveShimJsPath walks import.meta.url ancestors to the nearest package.json and asserts dist/src/plugin/deid/shim.js exists; resolveGeminiRoot selects explicitGeminiDir or <profileHome>/.gemini for the managed scope and rejects isolated/inherit; deidAdapterPaths and shimStatePath compute the shared bundle/data/heartbeat/state paths; provisionHooksBundle creates config/plugins/deid-adapter/ and dataDir at mode 0700, writes plugin.json and hooks.json with single-quoted baked paths (timeout 25), and returns the plugin dir and heartbeat path.
+// Key Components: resolveShimJsPath, resolveGeminiRoot, deidAdapterPaths, shimStatePath, provisionHooksBundle, DeidActivationError
 
 import { existsSync, mkdirSync, readFileSync, writeFileSync, chmodSync } from "node:fs"
 import { fileURLToPath } from "node:url"
 import { dirname, join } from "node:path"
 import { managedGeminiDir } from "../config/schema"
 import { DeidActivationError } from "./engine-host"
-import { normalizeExtensionList } from "./strict-settings"
+import { normalizeStringList } from "./strict-settings"
 export { DeidActivationError }
 
 const PLUGIN_DIR_NAME = "deid-adapter"
@@ -56,29 +56,36 @@ export function resolveGeminiRoot(opts: {
   )
 }
 
+export function shimStatePath(dataDir: string): string {
+  return join(dataDir, "shim-state.jsonl")
+}
+
 /**
  * The deid-adapter sub-paths under a persistent gemini root, computed in one
- * place so the doctor's read-only probes mirror activation's layout exactly
- * (plugin bundle at <root>/config/plugins/deid-adapter, heartbeat at
- * <root>/antigravity-cli/plugin_data/deid-adapter/heartbeat.jsonl). No writes.
+ * place so the doctor's read-only probes and activation mirror provisioning's
+ * layout exactly (plugin bundle at <root>/config/plugins/deid-adapter, shim
+ * state and heartbeat under <root>/antigravity-cli/plugin_data/deid-adapter/).
+ * No writes.
  */
 export function deidAdapterPaths(geminiRoot: string): {
   pluginDir: string
   dataDir: string
   heartbeatPath: string
+  statePath: string
 } {
   const dataDir = join(geminiRoot, "antigravity-cli", "plugin_data", PLUGIN_DIR_NAME)
   return {
     pluginDir: join(geminiRoot, "config", "plugins", PLUGIN_DIR_NAME),
     dataDir,
     heartbeatPath: join(dataDir, "heartbeat.jsonl"),
+    statePath: shimStatePath(dataDir),
   }
 }
 
 const PLUGIN_JSON = JSON.stringify({ name: PLUGIN_DIR_NAME }, null, 2) + "\n"
 
 function formatDenyCsv(values: readonly string[], label: string): string {
-  const csv = normalizeExtensionList(values).join(",")
+  const csv = normalizeStringList(values).join(",")
   if (csv.includes("'")) {
     throw new DeidActivationError(
       `deid activation failed: ${label} must not contain single quotes`,
@@ -136,7 +143,7 @@ export function provisionHooksBundle(input: {
 }): { pluginDir: string; heartbeatPath: string } {
   const { geminiRoot, shimJsPath, vaultPath, dataDir, mediaExtensions, denyTools, strict } = input
   const pluginDir = join(geminiRoot, "config", "plugins", PLUGIN_DIR_NAME)
-  const statePath = join(dataDir, "shim-state.jsonl")
+  const statePath = shimStatePath(dataDir)
   const heartbeatPath = join(dataDir, "heartbeat.jsonl")
 
   const nextPluginJson = PLUGIN_JSON

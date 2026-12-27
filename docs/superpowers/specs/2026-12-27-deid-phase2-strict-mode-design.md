@@ -1,7 +1,7 @@
 # deid Phase 2: strict mode Design
 
 - Date: 2026-12-27
-- Status: draft for review
+- Status: implemented — phase 2 strict mode delivered 2026-12-27; final review cleanup applied
 - Repository: opencode-antigravity-acp
 - Supersedes: the phase-2 placeholder in `src/plugin/deid/activation.ts` (the `acp_deid_mode=strict` throws a diagnostic today)
 - Related: `docs/superpowers/specs/2026-12-25-agy-neutral-plugin-contract-design.md` (sections 4.2, 5, 6, 7; phase 1 delivered 2026-12-26), `docs/superpowers/plans/2026-12-26-deid-phase1-acp-middleware-and-hooks-adapter.md`, `docs/analysis/2026-12-25-agy-hooks-plugin-spike.md`
@@ -16,17 +16,20 @@ enforcement design that does not trust fail-open agy hooks:
 
 1. `acp_deid_mode=strict` activates fail-closed: vault detected, hooks adapter
    provisioned, host engine built; any provisioning failure throws
-   `DeidActivationError` and the turn fails before reaching agy.
+   `DeidActivationError` and the turn fails before reaching agy. Without a
+   detected vault, activation returns `null` (inactive) and doctor reports
+   `deid: acp_deid_mode=strict requires a detected vault`.
 2. Static deny rules inside agy (shim) reject media-path tool calls and
    exfil-shaped tool calls even when the vault or engine is unavailable to the
    hook invocation.
 3. A host-side inbound scan masks raw secret material in model output before it
    reaches the OpenCode transcript, closing the residual `afterToolResult`
    fail-open leak path.
-4. A mid-session hook failure produces an inline diagnostic and doctor
-   visibility; the session continues on the remaining layers.
-5. Doctor reports the strict posture: mode, deny rules, media list, scan status,
-   heartbeat.
+4. A mid-session hook failure emits a diagnostic through the plugin
+   `onDiagnostic` log sink and increments heartbeat counters visible in doctor;
+   the session continues on the remaining layers.
+5. Doctor reports the strict posture fields approved in the plan (deny armed
+   flag, media list source/count, inbound scan status) plus heartbeat records.
 6. A live acceptance check (`deid-strict`) exercises masking, media deny, and
    scan masking against real agy.
 7. `partial` mode behavior is unchanged and remains the default.
@@ -67,9 +70,10 @@ resolution, hooks bundle provisioning, host engine build) and additionally
 requires the strict capability set: `outboundMask`, `inboundDisplay`,
 `toolArgRestore`, `toolResultMask`, deny rules armed, and the inbound scanner
 active. Any provisioning failure throws `DeidActivationError`; the turn fails
-closed with an explicit diagnostic (existing posture, unchanged). `capabilities()`
-reports the strict set so doctor and the runtime can surface uncovered
-requirements. Partial mode code paths are untouched.
+closed with an explicit diagnostic (existing posture, unchanged). When no vault
+is detected, strict activation returns `null` and doctor reports the missing
+vault. `capabilities()` reports the strict set so doctor and the runtime can
+surface uncovered requirements. Partial mode code paths are untouched.
 
 ### 3.2 Static deny rules in the shim (inside agy)
 
@@ -85,10 +89,13 @@ restore/overwrite logic. Two rule families, compiled into the shim:
   vault: when the engine build fails, the shim still evaluates this family and
   the force-deny list, records the engine failure in the heartbeat, and skips
   only value-dependent matching.
-- **Exfil deny** (engine-dependent): a built-in network/search tool whose
-  arguments, after restore, contain a vault value or an unrestorable
-  placeholder shape is denied with a reason. The default rule set names the
-  known built-ins (pinned live during acceptance) and is not user-disableable.
+- **Exfil deny** (engine-dependent): a built-in network/search/browser tool
+  whose arguments, after restore, contain a vault value (`engine.findValueSpans`,
+  a pure non-mutating check) or an unrestorable placeholder shape is denied
+  with a reason. The default rule set names the known built-ins (pinned against
+  the agy 1.6.x binary strings and native tool capture: `search_web` and
+  `read_url_content`, plus OpenCode-style aliases `web_search`, `web_fetch`,
+  `browser_open`, `read_url`, and `open_url`) and is not user-disableable.
   When the engine is unavailable this family is skipped; the host-side inbound
   scan remains the backstop for that window.
 
@@ -132,32 +139,47 @@ ours to define (unlike agy hooks):
   marker (`[REDACTED:deid]`). The marker is never placeholder-shaped, so the
   next outbound re-mask pass cannot classify it as an unrestorable shape
   (which would fail the turn), and it is idempotent under re-masking.
-- **Chunking**: the scanner buffers across chunk boundaries with the same
-  hold-back discipline as the SSE frame restorer, so a secret split across two
-  updates is still matched.
+- **Chunking**: the scanner buffers placeholder-marker prefixes across chunk
+  boundaries with the same hold-back discipline as the SSE frame restorer, so a
+  placeholder split across two updates is still matched. Raw vault values or
+  credential patterns split across two stream chunks are not buffered and
+  remain a documented residual gap (`README.md`).
 - **Failure semantics**: a scanner failure degrades to restore-only behavior,
-  emits a once-per-session inline diagnostic, and records a doctor entry; text
-  is never fabricated.
+  emits a once-per-session `warn` diagnostic through `onDiagnostic` (written to
+  the plugin diagnostic log sink), and exposes the corresponding shim heartbeat
+  error counters in doctor; text is never fabricated. Runtime degradation is not
+  stored as a separate doctor field or injected as inline tool content.
 
 ### 3.5 Mid-session failure semantics (strict)
 
-- Shim heartbeat errors or a silent hook (no events) produce an inline
-  tool-content diagnostic (once per occurrence) and doctor visibility; the
-  session continues. Static deny rules and the host-side inbound scan remain
-  active as backstops.
+- Shim heartbeat errors or a silent hook (no events) emit a `warn` diagnostic
+  through `onDiagnostic` once per occurrence; heartbeat `pre`/`post`/`deny`/
+  `error` counters are visible in doctor. Diagnostics go to the plugin log
+  sink, not inline tool content; the session continues. Static deny rules and
+  the host-side inbound scan remain active as backstops.
 - A vault change that makes previously restored text unrestorable fails the
   turn with an explicit error (existing contract, unchanged).
 
 ### 3.6 Doctor
 
-The existing `deid` doctor section is extended, keeping its pagination:
+The existing `deid` doctor section is extended per the approved plan task 9
+contract, keeping its pagination:
 
-- active mode (`partial` | `strict`) and whether strict requirements are
-  covered;
-- deny rules armed: count and source (`builtin`, `setting`);
-- active media deny list and its source (`default`, `setting`, `off`);
-- inbound scan status (`active` | `degraded`);
-- shim heartbeat (existing) and any strict diagnostics.
+- `deid.mode` (`partial` | `strict`), `deid.integration`, `deid.active`
+  (`integration && vaultDetected && mode === "partial"`), and vault detection /
+  readability flags;
+- `deid.strict` as the narrowed strict posture object: `denyRulesArmed`
+  (armed only when `integration && vaultDetected && mode === "strict"`),
+  `mediaListSource` (`default` | `setting` | `off`), `mediaExtensionCount`, and
+  `inboundScan` (`active` | `off`);
+- `deid.hooks[]` with optional `geminiRoot` (omitted when no persistent root
+  resolves), `provisioned`, and the existing heartbeat records;
+- `deid.diagnostics`, including the strict-without-vault diagnostic.
+
+The delivered contract intentionally omits per-family rule counts or sources,
+the full media list, a runtime `"degraded"` scan state, and residual-gap prose
+inside doctor; those remain documented in `docs/ARCHITECTURE.md` and
+`README.md`.
 
 ### 3.7 Live acceptance (`deid-strict`)
 
@@ -170,6 +192,11 @@ discipline. Against real agy with a throwaway profile and a canary-only vault
 2. a tool call targeting a media-extension path is denied with a reason;
 3. the model echoing the canary value reaches the transcript masked by the
    inbound scan.
+
+Built-in exfil tool names are pinned against the agy 1.6.x binary and the
+native tool-declaration capture (`search_web`, `read_url_content`, plus
+OpenCode-style aliases); the live check currently exercises media-path deny
+with `read_file`, while exfil-deny behavior is covered by unit tests.
 
 The check reports NOT PERFORMED with the blocker when `agy`, a signed-in
 profile, or a vault is unavailable; it never uses real credential material.
@@ -203,22 +230,22 @@ status line updated to point at this spec.
 
 | Decision | Choice |
 | --- | --- |
-| Media/binary policy | Deny by path extension in the shim; non-file media stays a documented gap surfaced by doctor |
+| Media/binary policy | Deny by path extension in the shim; non-file media stays a documented gap in README |
 | Deny layering | Static rules in the shim plus the host-side inbound scan as backstop; no reliance on hook success |
 | Inbound scan depth | Full ephemeral detection (vault values, shapes, built-in patterns); false positives accepted |
-| Mid-session hook failure | Inline diagnostic + doctor, session continues |
+| Mid-session hook failure | `onDiagnostic` warn log entry plus heartbeat doctor visibility, session continues |
 | Media list surface | Built-in default plus plugin setting; replace semantics; empty list disables |
 | Force-deny surface | Additive `acp_deid_strict_deny_tools`; built-in rules non-disableable |
 | Spec home | This separate spec; phase-1 spec only updates its status line |
 | Live acceptance | New `deid-strict` engine check with canary vault |
-| Doctor surface | Extend the existing deid section |
+| Doctor surface | Extend the existing deid section with the narrowed strict posture contract |
 
 ## 5. Non-goals
 
 - Media from non-file sources (clipboard, generated images) remains a
   documented masking gap pending upstream support.
 - Shell commands redirecting into media paths are not covered by the path deny
-  (residual, documented in doctor and README).
+  (residual, documented in `README.md`; not machine-enforced in doctor).
 - No change to `partial` mode behavior; the default mode stays `partial`.
 - No host-side (fork) AISDK cache invalidation changes; the scanner lives in
   the plugin process.
@@ -229,8 +256,10 @@ status line updated to point at this spec.
 
 - Full ephemeral detection masks model-generated example keys (accepted
   contract trade-off; visible, reversible by the user disabling strict).
-- Built-in tool names for the exfil deny are pinned live at acceptance; an agy
-  rename silently disarms an entry (doctor shows the armed count and sources).
+- Built-in tool names for the exfil deny were pinned against agy 1.6.x binary
+  strings and the native declaration capture; an agy rename silently disarms an
+  entry (doctor shows the armed flag, media list source, and media count, not
+  per-name coverage).
 - Settings baked at provisioning apply on the next session; the spec documents
   this delay rather than adding a hot-reload path.
 

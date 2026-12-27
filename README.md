@@ -231,18 +231,21 @@ inside agy before tool execution: a tool call whose path argument ends with a
 configured media extension (`acp_deid_strict_media_extensions`, default
 images/binaries/archives such as `.png` and `.pdf`) is denied with a reason, and
 force-denied tool names (`acp_deid_strict_deny_tools`) and built-in exfil tools
-carrying vault values or unrestorable placeholder shapes are denied. The host
+carrying vault values or unrestorable placeholder shapes are denied. Built-in
+exfil names are pinned against the agy 1.6.x native tool set (`search_web`,
+`read_url_content`) plus OpenCode-style aliases (`web_search`, `web_fetch`,
+`browser_open`, `read_url`, `open_url`). The host
 adds a defense-in-depth inbound scanner after display restore: raw vault values,
 unrestorable placeholder shapes, built-in credential patterns, and custom
 `secret_prefixes` matches in model/tool display text are replaced with
 `[REDACTED:deid]` (restored display values stay readable; placeholder-marker
 prefixes split across stream chunks are buffered, while raw secrets split across
 separate stream chunks remain a residual gap). The runtime watches the shim heartbeat
-per turn and emits once-per-occurrence diagnostics for hook errors or silent
-hooks; doctor reports the strict posture (`denyRulesArmed`, `mediaListSource`,
-`mediaExtensionCount`, `inboundScan`). Residual gap: shell commands that
-redirect into media paths bypass the path-argument deny rule. The shim never
-logs payload contents.
+per turn and emits once-per-occurrence diagnostics through the plugin diagnostic
+log sink for hook errors or silent hooks; doctor reports the strict posture
+(`denyRulesArmed`, `mediaListSource`, `mediaExtensionCount`, `inboundScan`) and
+shim heartbeat counters. Residual gap: shell commands that redirect into media
+paths bypass the path-argument deny rule. The shim never logs payload contents.
 
 ## Tool exposure bridge (Phase A)
 

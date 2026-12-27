@@ -3,17 +3,12 @@
 // Key Components: buildShimEngine, readShimDenyPolicy, PATH_ARG_KEYS, staticDenyDecision, exfilDenyDecision, handlePreToolCall, handlePreToolUse, handlePostToolUse, recordHeartbeat, readHeartbeat
 
 import { closeSync, openSync, readFileSync, renameSync, writeSync } from "node:fs"
-import { BUILTIN_EXFIL_TOOL_NAMES, normalizeExtensionList } from "./strict-settings"
+import { BUILTIN_EXFIL_TOOL_NAMES, normalizeStringList } from "./strict-settings"
+import { looseShapeRegex, wellFormedShapeRegex } from "./shape-patterns"
 import { buildEngine, type DeidEngine } from "./transform"
 import { buildMaps, compileSecretIgnores, DeidVaultError, loadVaultFrom } from "./vault"
 import { compileSecretPrefixes } from "./secrets"
 import { appendSecretShape, loadSecretShapes, type SecretShapeEntry } from "./secret-state"
-
-// Well-formed token/placeholder shape (strict, mirrors transform.ts tokenShape).
-const tokenShapeRe = /<<[A-Z][A-Z0-9_]*_\d+>>|\u00a7[0-9a-f]+\u00a7/g
-// Loose / malformed placeholder shape no entry can restore (mirrors the upstream
-// deid plugin's looseShape detection, P-20261207-02).
-const looseShapeRe = /<<[A-Z0-9_]+>>|\u00a7[^\u00a7\r\n]{1,80}\u00a7/g
 
 export function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value)
@@ -69,7 +64,7 @@ export function buildShimEngine(vaultFile: string, stateFile?: string): DeidEngi
 function deepRestoreObject(engine: DeidEngine, value: Record<string, unknown>): Record<string, unknown> {
   const out: Record<string, unknown> = {}
   for (const key of Object.keys(value)) {
-    out[key] = deepRestore(engine, value[key]!)
+    out[key] = deepRestore(engine, value[key])
   }
   return out
 }
@@ -93,7 +88,7 @@ function findUnrestorableShape(value: unknown, engine: DeidEngine): string | nul
   }
   if (isPlainObject(value)) {
     for (const key of Object.keys(value)) {
-      const found = findUnrestorableShape(value[key]!, engine)
+      const found = findUnrestorableShape(value[key], engine)
       if (found !== null) return found
     }
     return null
@@ -104,21 +99,19 @@ function findUnrestorableShape(value: unknown, engine: DeidEngine): string | nul
 function scanString(s: string, engine: DeidEngine): string | null {
   // Well-formed unknown token first (covers the engine.hasUnknownTokens contract).
   if (engine.hasUnknownTokens(s)) {
-    const re = /<<[A-Z][A-Z0-9_]*_\d+>>|\u00a7[0-9a-f]+\u00a7/g
-    re.lastIndex = 0
+    const re = wellFormedShapeRegex()
     let match: RegExpExecArray | null
     while ((match = re.exec(s)) !== null) {
-      const shape = match[0]!
-      if (engine.restoreShape(shape) === shape) return shape
+      const shape = match[0]
+      if (shape !== undefined && engine.restoreShape(shape) === shape) return shape
     }
   }
   // Loose / malformed placeholder shape no entry can restore.
-  const loose = /<<[A-Z0-9_]+>>|\u00a7[^\u00a7\r\n]{1,80}\u00a7/g
-  loose.lastIndex = 0
+  const loose = looseShapeRegex()
   let match: RegExpExecArray | null
   while ((match = loose.exec(s)) !== null) {
-    const shape = match[0]!
-    if (engine.restoreShape(shape) === shape) return shape
+    const shape = match[0]
+    if (shape !== undefined && engine.restoreShape(shape) === shape) return shape
   }
   return null
 }
@@ -148,7 +141,7 @@ const EXFIL_TOOL_NAME_SET: ReadonlySet<string> = new Set(
 
 function parseCsvList(raw: string | undefined): string[] {
   if (raw === undefined || raw.length === 0) return []
-  return normalizeExtensionList(raw.split(","))
+  return normalizeStringList(raw.split(","))
 }
 
 export function readShimDenyPolicy(env: NodeJS.ProcessEnv): ShimDenyPolicy | undefined {
@@ -228,11 +221,13 @@ export function staticDenyDecision(
   return null
 }
 
-function hasSensitiveValue(value: unknown, engine: DeidEngine): boolean {
-  if (typeof value === "string") return engine.pseudonymize(value) !== value
-  if (Array.isArray(value)) return value.some((item) => hasSensitiveValue(item, engine))
+function hasVaultValue(value: unknown, engine: DeidEngine): boolean {
+  if (typeof value === "string") return engine.findValueSpans(value).length > 0
+  if (Array.isArray(value)) return value.some((item) => hasVaultValue(item, engine))
   if (isPlainObject(value)) {
-    return Object.keys(value).some((key) => hasSensitiveValue(value[key]!, engine))
+    for (const key of Object.keys(value)) {
+      if (hasVaultValue(value[key], engine)) return true
+    }
   }
   return false
 }
@@ -252,10 +247,10 @@ export function exfilDenyDecision(
       reason: `deid strict: deny tool ${call.name}: unmatched shape ${unrestorable}`,
     }
   }
-  if (hasSensitiveValue(restored, engine)) {
+  if (hasVaultValue(restored, engine)) {
     return {
       decision: "deny",
-      reason: `deid strict: deny tool ${call.name}: sensitive value in exfil tool arguments`,
+      reason: `deid strict: deny tool ${call.name}: vault value in exfil tool arguments`,
     }
   }
   return null

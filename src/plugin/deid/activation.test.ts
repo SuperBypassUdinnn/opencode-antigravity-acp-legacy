@@ -78,7 +78,7 @@ function mockEngineHost(): void {
   vi.mocked(engineHost.createHostEngine).mockReturnValue({
     engine: vi.fn(() => fakeEngine),
     vaultPath: "/vault.json",
-    customPrefixes: [],
+    customPrefixes: () => [],
     mergeShimStates: vi.fn(),
   })
 }
@@ -235,7 +235,7 @@ describe("createDeidActivation", () => {
     vi.mocked(engineHost.createHostEngine).mockReturnValue({
       engine: () => engine,
       vaultPath: "/vault.json",
-      customPrefixes,
+      customPrefixes: () => customPrefixes,
       mergeShimStates: vi.fn(),
     })
 
@@ -255,7 +255,7 @@ describe("createDeidActivation", () => {
     vi.mocked(engineHost.createHostEngine).mockReturnValue({
       engine: () => engine,
       vaultPath: "/vault.json",
-      customPrefixes,
+      customPrefixes: () => customPrefixes,
       mergeShimStates: vi.fn(),
     })
 
@@ -274,7 +274,7 @@ describe("createDeidActivation", () => {
     vi.mocked(engineHost.createHostEngine).mockReturnValue({
       engine: () => engine,
       vaultPath: "/vault.json",
-      customPrefixes,
+      customPrefixes: () => customPrefixes,
       mergeShimStates: vi.fn(),
     })
 
@@ -301,7 +301,7 @@ describe("createDeidActivation", () => {
     vi.mocked(engineHost.createHostEngine).mockReturnValue({
       engine: () => failingEngine,
       vaultPath: "/vault.json",
-      customPrefixes,
+      customPrefixes: () => customPrefixes,
       mergeShimStates: vi.fn(),
     })
     const onDiagnostic = vi.fn()
@@ -320,6 +320,37 @@ describe("createDeidActivation", () => {
     })
     expect(onDiagnostic).toHaveBeenCalledTimes(1)
     expect(onDiagnostic).toHaveBeenCalledWith("warn", expect.stringContaining("scanner"))
+  })
+
+  it("strict transformInbound reports once and returns the original update when host.engine fails", () => {
+    vi.mocked(engineHost.detectVault).mockReturnValue("/vault.json")
+    vi.mocked(engineHost.createHostEngine).mockReturnValue({
+      engine: () => {
+        throw new Error("vault unavailable")
+      },
+      vaultPath: "/vault.json",
+      customPrefixes: () => [],
+      mergeShimStates: vi.fn(),
+    })
+    const onDiagnostic = vi.fn()
+    const activation = createDeidActivation({ ...baseOpts, mode: "strict", onDiagnostic })
+    expect(activation).not.toBe(null)
+    const update = makeMessageChunk("raw Alice Smith")
+    expect(activation!.transformInbound(update)).toEqual(update)
+    expect(activation!.transformInbound(update)).toEqual(update)
+    expect(onDiagnostic).toHaveBeenCalledTimes(1)
+    expect(onDiagnostic).toHaveBeenCalledWith("warn", expect.stringContaining("scanner"))
+  })
+
+  it("passes the provisioned shim-state path to the host engine", () => {
+    vi.mocked(engineHost.detectVault).mockReturnValue("/vault.json")
+    const activation = createDeidActivation({ ...baseOpts, mode: "strict" })
+    expect(activation).not.toBe(null)
+    expect(vi.mocked(engineHost.createHostEngine)).toHaveBeenCalledWith(
+      expect.objectContaining({
+        shimStateFiles: ["/gemini/antigravity-cli/plugin_data/deid-adapter/shim-state.jsonl"],
+      }),
+    )
   })
 
   it("strict mode watches heartbeat on postTurn after tool_call updates and partial postTurn is a no-op", () => {
@@ -370,7 +401,7 @@ describe("createDeidActivation", () => {
     vi.mocked(engineHost.createHostEngine).mockReturnValue({
       engine: () => engine,
       vaultPath: "/vault.json",
-      customPrefixes,
+      customPrefixes: () => customPrefixes,
       mergeShimStates: vi.fn(),
     })
     const activation = createDeidActivation({ ...baseOpts, mode: "strict" })

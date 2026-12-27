@@ -3,7 +3,7 @@
 // Key Components: handlePreToolUse, handlePostToolUse, recordHeartbeat, readHeartbeat, buildShimEngine, main
 
 import { describe, expect, it } from "vitest"
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { tmpdir } from "node:os"
 import {
@@ -481,11 +481,42 @@ describe("static deny rules", () => {
       expect(deniedShape?.decision).toBe("deny")
       expect(deniedShape?.reason).toContain(tok("UNKNOWN", 7))
 
+      const deniedNativeSearch = exfilDenyDecision(engine, {
+        name: "search_web",
+        args: { query: "canary " + ph("a1b2c3d4") },
+      })
+      expect(deniedNativeSearch?.decision).toBe("deny")
+
+      const deniedNativeUrl = exfilDenyDecision(engine, {
+        name: "read_url_content",
+        args: { url: "https://example.com/" + ph("a1b2c3d4") },
+      })
+      expect(deniedNativeUrl?.decision).toBe("deny")
+
       const clean = exfilDenyDecision(engine, {
         name: "web_search",
         args: { query: "vitest documentation" },
       })
       expect(clean).toBeNull()
+    } finally {
+      removeDir(dir)
+    }
+  })
+
+  it("exfilDenyDecision checks vault values without mutating engine state", () => {
+    const dir = makeDir()
+    try {
+      writeVault(dir, [
+        { type: "name", value: "Alice Smith", token: tok("NAME", 1), placeholder: ph("a1b2c3d4") },
+      ])
+      const state = join(dir, "state.jsonl")
+      const engine = buildShimEngine(join(dir, "vault.json"), state)
+      const denied = exfilDenyDecision(engine, {
+        name: "search_web",
+        args: { query: "profile " + ph("a1b2c3d4") },
+      })
+      expect(denied?.decision).toBe("deny")
+      expect(existsSync(state)).toBe(false)
     } finally {
       removeDir(dir)
     }

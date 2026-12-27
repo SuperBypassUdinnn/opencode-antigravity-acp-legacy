@@ -60,7 +60,7 @@ describe("createDeidScanner", () => {
     )
   })
 
-  it("a secret split across two chunks is masked when fed through the chunk restorer", () => {
+  it("a placeholder marker split across two chunks is masked when fed through the chunk restorer", () => {
     const engine = buildEngine(buildMaps(makeVault()), [])
     const scanner = createDeidScanner(engine, [])
     const restorer = createChunkRestorer((t) => scanner.restoreAndScan(t))

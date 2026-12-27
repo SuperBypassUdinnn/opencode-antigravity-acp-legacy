@@ -15,7 +15,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { fileURLToPath } from "node:url"
 import { managedGeminiDir } from "../config/schema"
-import { DeidActivationError, provisionHooksBundle, resolveGeminiRoot, resolveShimJsPath } from "./provision"
+import { DeidActivationError, deidAdapterPaths, provisionHooksBundle, resolveGeminiRoot, resolveShimJsPath, shimStatePath } from "./provision"
 
 let originalXdgDataHome: string | undefined
 
@@ -232,6 +232,13 @@ describe("provisionHooksBundle", () => {
     } finally {
       rmSync(root, { recursive: true, force: true })
     }
+  })
+
+  it("deidAdapterPaths and shimStatePath agree with the provisioned shim state path", () => {
+    const paths = deidAdapterPaths("/gemini")
+    expect(paths.dataDir).toBe("/gemini/antigravity-cli/plugin_data/deid-adapter")
+    expect(paths.statePath).toBe(shimStatePath(paths.dataDir))
+    expect(paths.statePath).toBe("/gemini/antigravity-cli/plugin_data/deid-adapter/shim-state.jsonl")
   })
 
   it("empty lists bake empty csv values in strict mode", () => {

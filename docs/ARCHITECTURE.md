@@ -113,7 +113,8 @@ src/
     │   ├── outbound.ts        # Outbound transform: system prompt and contents masking for ACP turns
     │   ├── inbound.ts         # Inbound transform: display-side restore of masked session updates plus the cross-chunk placeholder restorer
     │   ├── scan.ts            # Strict-mode inbound scanner: restore-first with protected-span exclusion and non-placeholder marker masking
-    │   ├── strict-settings.ts # Pure strict-mode defaults, source resolution, and extension list normalization
+    │   ├── shape-patterns.ts  # Shared placeholder-shape regex sources and fresh matcher factories
+    │   ├── strict-settings.ts # Pure strict-mode defaults, posture projection, and list normalization
     │   ├── strict-watch.ts    # Counter-only shim heartbeat watcher for strict mid-session failure diagnostics
     │   ├── shim-core.ts       # Pure PreToolUse/PostToolUse decisions plus heartbeat records
     │   └── shim.ts            # Executable shim entry: stdin JSON in, decision JSON out
@@ -265,8 +266,9 @@ When `acp_deid_integration` is enabled and `detectVault` finds a deid vault,
 constructing the transport/runtime (fail-closed: a `DeidActivationError` on
 provisioning failure prevents stack creation). Both `partial` and `strict`
 modes activate through the same provisioning path under the persistent gemini
-root and build the host engine whose shim-state file lives next to the
-heartbeat under `<geminiRoot>/antigravity-cli/plugin_data/deid-adapter/`. In
+root and build the host engine whose `shim-state.jsonl` file is resolved through
+the same `deidAdapterPaths`/`shimStatePath` helpers as provisioning, next to
+the heartbeat under `<geminiRoot>/antigravity-cli/plugin_data/deid-adapter/`. In
 `strict` mode, `ProfileRuntimeManager` forwards the resolved
 `acp_deid_strict_media_extensions` (via `resolveStrictMediaList`) and
 `acp_deid_strict_deny_tools` lists into `createDeidActivation` to bake into the
@@ -298,9 +300,9 @@ connection-synthetic updates). The transform restores only display fields and
 degrades to the original masked update with a diagnostic on failure; permission
 server requests never pass through it. The live E2E check `deid` in `script/test-acp-engine.ts` drives a real `agy acp` turn against a disposable vault and gemini root and verifies the four spec section 10 observables: the masked prompt reaches agy, the restored tool call executes on real values, the tool result is masked before the model sees it, and the display is restored while the canonical stays masked. The live E2E check `deid-strict` in the same suite drives real `agy acp` turns through strict activation with a canary vault to verify three observables: a text-file read reaches the canonical transcript masked, a `.png` `read_file` call is denied by the shim's static media rule with its reason in the tool-call display, and an echoed raw canary is redacted with `[REDACTED:deid]` by the inbound scanner.
 
-Deid bookkeeping: `buildMaps` entries carry `value.token` (restored upstream semantics), and Doctor's deid `integration` flag on an empty report is read from effective configuration where reachable (`acp_deid_integration`) rather than inferred from vault presence. Pure strict-mode defaults and resolution live in `src/plugin/deid/strict-settings.ts` (`DEFAULT_STRICT_MEDIA_EXTENSIONS`, `BUILTIN_EXFIL_TOOL_NAMES`, `resolveStrictMediaList`, `normalizeExtensionList`). `DeidEngine.findValueSpans` exposes non-overlapping, sorted, case-insensitive vault value match spans (longest value preferred at equal start indexes) for host-side inbound scanning.
+Deid bookkeeping: `buildMaps` entries carry `value.token` (restored upstream semantics), and Doctor's deid `integration` flag on an empty report is read from effective configuration where reachable (`acp_deid_integration`) rather than inferred from vault presence. Pure strict-mode defaults, `buildStrictPosture`, and list normalization live in `src/plugin/deid/strict-settings.ts` (`DEFAULT_STRICT_MEDIA_EXTENSIONS`, `BUILTIN_EXFIL_TOOL_NAMES`, `resolveStrictMediaList`, `normalizeStringList`). `DeidEngine.findValueSpans` exposes non-overlapping, sorted, case-insensitive vault value match spans (longest value preferred at equal start indexes) for host-side inbound scanning; `DeidHostEngine.customPrefixes()` returns the compiled vault custom prefixes explicitly after the engine is built.
 
-Strict-mode inbound scanning lives in `src/plugin/deid/scan.ts` (`DEID_REDACTION_MARKER = "[REDACTED:deid]"`, `createDeidScanner`). In a single pure pass, `restoreAndScan` locates well-formed and loose placeholder shapes left-to-right (mirroring `shim-core.ts`), restores recognized shapes with `engine.restoreShape(shape, true)` while tracking their output intervals as protected spans, collects vault value spans (`engine.findValueSpans`), built-in and custom secret spans (`findSecretSpans` using `DeidHostEngine.customPrefixes` compiled from `vault.secret_prefixes`), and remaining unrestorable shape spans on the restored text, drops matches overlapping protected spans, merges remaining overlaps, and replaces them right-to-left with `[REDACTED:deid]`. The marker never matches any placeholder shape pattern, and any throw inside `restoreAndScan` invokes `onScanFailure` at most once and degrades to `engine.restore(text, true)`. In strict mode, `src/plugin/deid/strict-watch.ts` (`createStrictWatch`) diffs counter-only shim heartbeat records in `postTurn()` (invoked once per dispatched turn completion from `AcpRuntime` in a `finally` block) to emit single-shot `warn` diagnostics when hook errors increase or tool calls occur without the `pre` counter advancing, while staying quiet on deny-only updates and missing files.
+Strict-mode inbound scanning lives in `src/plugin/deid/scan.ts` (`DEID_REDACTION_MARKER = "[REDACTED:deid]"`, `createDeidScanner`). In a single pure pass, `restoreAndScan` locates well-formed and loose placeholder shapes left-to-right using `src/plugin/deid/shape-patterns.ts` (shared with `shim-core.ts` and `transform.ts`), restores recognized shapes with `engine.restoreShape(shape, true)` while tracking their output intervals as protected spans, collects vault value spans (`engine.findValueSpans`), built-in and custom secret spans (`findSecretSpans` using `DeidHostEngine.customPrefixes()` compiled from `vault.secret_prefixes`), and remaining unrestorable shape spans on the restored text, drops matches overlapping protected spans, merges remaining overlaps, and replaces them right-to-left with `[REDACTED:deid]`. The marker never matches any placeholder shape pattern, and any throw inside `restoreAndScan` (or an engine-build failure while obtaining the scanner) invokes `onScanFailure` at most once per activation and degrades to the original masked update. In strict mode, `src/plugin/deid/strict-watch.ts` (`createStrictWatch`) diffs counter-only shim heartbeat records in `postTurn()` (invoked once per dispatched turn completion from `AcpRuntime` in a `finally` block) to emit single-shot `warn` diagnostics when hook errors increase or tool calls occur without the `pre` counter advancing, while staying quiet on deny-only updates and missing files.
 
 Plugin observability: `configureFileSink` wires an always-on JSONL diagnostics
 file at `<stateDir>/logs/diagnostics.log` (directory 0700, file 0600). Every
@@ -510,9 +512,10 @@ records an `error` heartbeat and continues with `engine = null` so static deny
 still runs, while `post` mode still fails open immediately without an engine.
 When an engine and policy are both present, `exfilDenyDecision` also denies
 `BUILTIN_EXFIL_TOOL_NAMES` calls whose restored arguments contain an
-unrestorable shape or change under `engine.pseudonymize`. Deny reasons never
-include path or vault values; denied calls increment both `pre` and `deny`
-heartbeat counters.
+unrestorable shape or vault value spans (pure `engine.findValueSpans`; no
+`pseudonymize` mutation or shape persistence). Deny reasons never include path
+or vault values; denied calls increment both `pre` and `deny` heartbeat
+counters.
 
 `provisionHooksBundle` (`src/plugin/deid/provision.ts`) creates `<geminiRoot>/config/plugins/deid-adapter/`
 and the shim data dir (`DEID_SHIM_STATE`/`DEID_SHIM_HEARTBEAT` home) at mode 0700, writes
@@ -565,7 +568,7 @@ Legacy `antigravity-accounts.json` is deleted only after a verified `0600` backu
 and valid effective config; failures preserve the original and backups are never
 deleted automatically. `collectDoctorReport` reports config diagnostics,
 ignored keys, provenance, stale session mappings, benched profiles, legacy
-backups and artifacts, tool-part mode, tool exposure (enabled, allowlist, bridge injected, capabilities), rename warnings, and deid activation/vault/hook/strict state, with no secrets. Deid hook entries carry an optional `geminiRoot` — omitted when no persistent root resolves (isolated/inherit scope, with the diagnostic reason retained) — plus `provisioned` and `heartbeat`; collection is read-only and never provisions or writes. The `deid.strict` object reports `denyRulesArmed`, `mediaListSource` (`default` | `setting` | `off`), `mediaExtensionCount`, and `inboundScan` (`active` | `off`); `denyRulesArmed` is true and `inboundScan` is `active` when `integration && vaultDetected && mode === "strict"`, while `deid.active` stays `integration && vaultDetected && mode === "partial"` (strict sessions report active via the runtime). When `acp_deid_mode=strict` is set without a detected vault, diagnostics include `deid: acp_deid_mode=strict requires a detected vault` (the phase-2 placeholder diagnostic is removed).
+backups and artifacts, tool-part mode, tool exposure (enabled, allowlist, bridge injected, capabilities), rename warnings, and deid activation/vault/hook/strict state, with no secrets. Deid hook entries carry an optional `geminiRoot` — omitted when no persistent root resolves (isolated/inherit scope, with the diagnostic reason retained) — plus `provisioned` and `heartbeat`; collection is read-only and never provisions or writes. The `deid.strict` object reports `denyRulesArmed`, `mediaListSource` (`default` | `setting` | `off`), `mediaExtensionCount`, and `inboundScan` (`active` | `off`) via the shared `buildStrictPosture` helper; `denyRulesArmed` is true and `inboundScan` is `active` when `integration && vaultDetected && mode === "strict"`, while `deid.active` stays `integration && vaultDetected && mode === "partial"` (strict sessions report active via the runtime). When `acp_deid_mode=strict` is set without a detected vault, diagnostics include `deid: acp_deid_mode=strict requires a detected vault` (the phase-2 placeholder diagnostic is removed).
 `runStartup` loads config, runs legacy cleanup once when usable, and starts the
 agy capability probe without awaiting it so startup never blocks on agy.
 Doctor builds a fresh report on demand through collectDoctorReport (spec 5.3:

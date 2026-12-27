@@ -27,7 +27,7 @@ import type { PluginPaths } from "./paths"
 import { readHeartbeat, type ShimHeartbeat } from "./deid/shim-core"
 import { detectVault } from "./deid/engine-host"
 import { deidAdapterPaths, resolveGeminiRoot } from "./deid/provision"
-import { DEFAULT_STRICT_MEDIA_EXTENSIONS, resolveStrictMediaList, type StrictMediaSource } from "./deid/strict-settings"
+import { DEFAULT_STRICT_MEDIA_EXTENSIONS, buildStrictPosture, type StrictMediaSource } from "./deid/strict-settings"
 import { parseCompactionOverride, type ParsedOverride } from "./compaction/override"
 import { normalizeAllowlist } from "./expose/aggregator"
 import { detectToolPartAPI } from "./acp/host/opencode-tool-part-gateway"
@@ -304,10 +304,11 @@ async function collectDeid(loaded: LoadedConfig): Promise<DoctorReport["deid"]> 
   }
 
   const active = integration && vaultDetected && mode === "partial"
-  const strictMedia = resolveStrictMediaList(
-    loaded.config.acp_deid_strict_media_extensions ?? DEFAULT_STRICT_MEDIA_EXTENSIONS,
-  )
   const strictArmed = integration && vaultDetected && mode === "strict"
+  const strict = buildStrictPosture(
+    loaded.config.acp_deid_strict_media_extensions ?? DEFAULT_STRICT_MEDIA_EXTENSIONS,
+    strictArmed,
+  )
 
   return {
     integration,
@@ -317,12 +318,7 @@ async function collectDeid(loaded: LoadedConfig): Promise<DoctorReport["deid"]> 
     vaultReadable,
     hooks,
     diagnostics,
-    strict: {
-      denyRulesArmed: strictArmed,
-      mediaListSource: strictMedia.source,
-      mediaExtensionCount: strictMedia.list.length,
-      inboundScan: strictArmed ? "active" : "off",
-    },
+    strict,
   }
 }
 

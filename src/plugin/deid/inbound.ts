@@ -1,6 +1,6 @@
 // Purpose: Canonical deid display restore for ACP session updates.
-// Data & Logic Flow: only display fields restored; errors degrade to the original.
-// Key Components: transformInboundUpdate, createChunkRestorer
+// Data & Logic Flow: only display fields restored; errors degrade to the original; update classification is shared with strict activation.
+// Key Components: transformInboundUpdate, transformInboundUpdateWith, createChunkRestorer, classifyInboundUpdate
 
 import type { AcpUpdate } from "../acp/types"
 import type { DeidEngine } from "./transform"
@@ -15,12 +15,25 @@ const MAX_HOLD_BACK = 48
 // digits, or "<<" plus an optional token preamble (label, "_", digits).
 const MARKER_PREFIX_TAIL = /^(\u00a7[0-9a-f]*|<<(?:[A-Z](?:[A-Z0-9_]*_\d*)?)?)$/
 
-const DISPLAY_KINDS = new Set([
-  "agent_message_chunk",
-  "agent_thought_chunk",
-  "tool_call",
-  "tool_call_update",
-])
+export type InboundUpdateKind =
+  | "agent_message_chunk"
+  | "agent_thought_chunk"
+  | "tool_call"
+  | "tool_call_update"
+  | "other"
+
+export function classifyInboundUpdate(update: AcpUpdate): InboundUpdateKind {
+  const kind = String(update.update["sessionUpdate"] ?? "")
+  switch (kind) {
+    case "agent_message_chunk":
+    case "agent_thought_chunk":
+    case "tool_call":
+    case "tool_call_update":
+      return kind
+    default:
+      return "other"
+  }
+}
 
 function splitHoldBack(combined: string): { emit: string; hold: string } {
   const limit = Math.min(combined.length, MAX_HOLD_BACK)
@@ -133,7 +146,7 @@ export function transformInboundUpdateWith(
   transformText: (value: string) => string,
 ): AcpUpdate {
   try {
-    const kind = String(update.update["sessionUpdate"] ?? "")
+    const kind = classifyInboundUpdate(update)
     switch (kind) {
       case "agent_message_chunk":
       case "agent_thought_chunk":

@@ -31,7 +31,7 @@ import { writeUserConfig } from "./plugin/config/writer"
 import { resolvePluginPaths } from "./plugin/paths"
 import { runStartup } from "./plugin/startup"
 import { collectDoctorReport, type DoctorReport } from "./plugin/doctor"
-import { DEFAULT_STRICT_MEDIA_EXTENSIONS, resolveStrictMediaList } from "./plugin/deid/strict-settings"
+import { DEFAULT_STRICT_MEDIA_EXTENSIONS, buildStrictPosture } from "./plugin/deid/strict-settings"
 import { ProfileRequestRouter } from "./plugin/profiles/router"
 import { ProfileRuntimeManager } from "./plugin/profiles/runtime-manager"
 import { ProfileService, type ProfileInfo } from "./plugin/profiles/service"
@@ -349,9 +349,6 @@ export const AntigravityV2Plugin = Plugin.define({
       env: process.env,
     })
     const emptyDoctorReport = (): DoctorReport => {
-      const strictMedia = resolveStrictMediaList(
-        acpConfig.acp_deid_strict_media_extensions ?? DEFAULT_STRICT_MEDIA_EXTENSIONS,
-      )
       return {
         agy: { path: acpConfig.agy_path, reachable: false },
         acp: { available: false, capabilities: [] },
@@ -365,12 +362,10 @@ export const AntigravityV2Plugin = Plugin.define({
           vaultReadable: false,
           hooks: [],
           diagnostics: [],
-          strict: {
-            denyRulesArmed: false,
-            mediaListSource: strictMedia.source,
-            mediaExtensionCount: strictMedia.list.length,
-            inboundScan: "off",
-          },
+          strict: buildStrictPosture(
+            acpConfig.acp_deid_strict_media_extensions ?? DEFAULT_STRICT_MEDIA_EXTENSIONS,
+            false,
+          ),
         },
         migrationBackups: [],
         legacyArtifacts: [],

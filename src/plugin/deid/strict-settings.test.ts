@@ -1,12 +1,13 @@
-// Purpose: Unit tests for strict deid settings resolution and extension list normalization.
-// Data & Logic Flow: vitest cases import constants and helpers from strict-settings.ts and verify default resolution, empty-list disable, replacement semantics, and trim/lowercase/dedupe normalization.
-// Key Components: DEFAULT_STRICT_MEDIA_EXTENSIONS, resolveStrictMediaList, normalizeExtensionList
+// Purpose: Unit tests for strict deid settings resolution, strict posture summary, and list normalization.
+// Data & Logic Flow: vitest cases import constants and helpers from strict-settings.ts and verify default resolution, empty-list disable, replacement semantics, posture projection, and trim/lowercase/leading-dot/dedupe normalization.
+// Key Components: DEFAULT_STRICT_MEDIA_EXTENSIONS, BUILTIN_EXFIL_TOOL_NAMES, resolveStrictMediaList, buildStrictPosture, normalizeStringList
 
 import { describe, expect, it } from "vitest"
 import {
   BUILTIN_EXFIL_TOOL_NAMES,
   DEFAULT_STRICT_MEDIA_EXTENSIONS,
-  normalizeExtensionList,
+  buildStrictPosture,
+  normalizeStringList,
   resolveStrictMediaList,
 } from "./strict-settings"
 
@@ -37,6 +38,10 @@ describe("strict-settings", () => {
       "web_search",
       "web_fetch",
       "browser_open",
+      "search_web",
+      "read_url_content",
+      "read_url",
+      "open_url",
     ])
     const resolved = resolveStrictMediaList([...DEFAULT_STRICT_MEDIA_EXTENSIONS])
     expect(resolved).toEqual({
@@ -61,9 +66,30 @@ describe("strict-settings", () => {
     })
   })
 
-  it("normalizeExtensionList trims lowercases and dedupes", () => {
+  it("normalizeStringList trims lowercases strips leading dots and dedupes", () => {
     expect(
-      normalizeExtensionList(["  PNG ", "", "jpg", "   ", "png", "JPG", "WebP"]),
-    ).toEqual(["png", "jpg", "webp"])
+      normalizeStringList(["  PNG ", "", ".jpg", "   ", "png", "JPG", "..WebP", "web_search"]),
+    ).toEqual(["png", "jpg", "webp", "web_search"])
+  })
+
+  it("buildStrictPosture projects the media source, count, and armed scan status", () => {
+    expect(buildStrictPosture(DEFAULT_STRICT_MEDIA_EXTENSIONS, true)).toEqual({
+      denyRulesArmed: true,
+      mediaListSource: "default",
+      mediaExtensionCount: DEFAULT_STRICT_MEDIA_EXTENSIONS.length,
+      inboundScan: "active",
+    })
+    expect(buildStrictPosture(["png"], false)).toEqual({
+      denyRulesArmed: false,
+      mediaListSource: "setting",
+      mediaExtensionCount: 1,
+      inboundScan: "off",
+    })
+    expect(buildStrictPosture([], false)).toEqual({
+      denyRulesArmed: false,
+      mediaListSource: "off",
+      mediaExtensionCount: 0,
+      inboundScan: "off",
+    })
   })
 })

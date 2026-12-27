@@ -7,12 +7,15 @@
 // inbound restore-and-scan transform with cross-chunk hold-back.
 // Key Components: createDeidActivation, DeidActivation
 
-import { join } from "node:path"
-
 import { createHostEngine, detectVault, type DeidHostEngine } from "./engine-host"
-import { resolveGeminiRoot, provisionHooksBundle, resolveShimJsPath } from "./provision"
+import { deidAdapterPaths, resolveGeminiRoot, provisionHooksBundle, resolveShimJsPath } from "./provision"
 import { transformOutboundContents, transformOutboundSystemPrompt } from "./outbound"
-import { createChunkRestorer, transformInboundUpdate, transformInboundUpdateWith } from "./inbound"
+import {
+  classifyInboundUpdate,
+  createChunkRestorer,
+  transformInboundUpdate,
+  transformInboundUpdateWith,
+} from "./inbound"
 import { createDeidScanner } from "./scan"
 import { DEFAULT_STRICT_MEDIA_EXTENSIONS, resolveStrictMediaList } from "./strict-settings"
 import { createStrictWatch } from "./strict-watch"
@@ -59,7 +62,8 @@ export function createDeidActivation(opts: {
     explicitGeminiDir: opts.explicitGeminiDir,
     mcpScope: opts.mcpScope,
   })
-  const dataDir = join(geminiRoot, "antigravity-cli", "plugin_data", "deid-adapter")
+  const adapterPaths = deidAdapterPaths(geminiRoot)
+  const dataDir = adapterPaths.dataDir
   const isStrict = opts.mode === "strict"
   const strictMedia = isStrict
     ? resolveStrictMediaList(opts.strict?.mediaExtensions ?? DEFAULT_STRICT_MEDIA_EXTENSIONS)
@@ -80,7 +84,7 @@ export function createDeidActivation(opts: {
         onDiagnostic: (message) => opts.onDiagnostic?.("warn", message),
       })
     : null
-  const shimStateFiles = [join(dataDir, "state.jsonl")]
+  const shimStateFiles = [adapterPaths.statePath]
   const host: DeidHostEngine = createHostEngine({
     vaultPath,
     hostStateFile: opts.hostStateFile,
@@ -112,10 +116,16 @@ export function createDeidActivation(opts: {
   let cachedEngine: DeidEngine | null = null
   let cachedScanner: ReturnType<typeof createDeidScanner> | null = null
   function getScanner(): ReturnType<typeof createDeidScanner> {
-    const engine = host.engine()
+    let engine: DeidEngine
+    try {
+      engine = host.engine()
+    } catch (error) {
+      reportScanFailure()
+      throw error
+    }
     if (cachedScanner === null || cachedEngine !== engine) {
       cachedEngine = engine
-      cachedScanner = createDeidScanner(engine, host.customPrefixes, reportScanFailure)
+      cachedScanner = createDeidScanner(engine, host.customPrefixes(), reportScanFailure)
     }
     return cachedScanner
   }
@@ -145,7 +155,7 @@ export function createDeidActivation(opts: {
     if (!isStrict) {
       return transformInboundUpdate(host.engine(), update)
     }
-    const kind = String(update.update["sessionUpdate"] ?? "")
+    const kind = classifyInboundUpdate(update)
     if (kind === "agent_message_chunk" || kind === "agent_thought_chunk") {
       return transformInboundUpdateWith(update, (text) =>
         getChunkRestorer(update.sessionId, kind).push(text),
