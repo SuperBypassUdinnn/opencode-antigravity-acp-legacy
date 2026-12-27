@@ -1,5 +1,5 @@
 // Purpose: Map agy elicitation schemas to OpenCode form fields and map submitted answers back to elicitation content.
-// Data & Logic Flow: mapElicitationSchema maps properties: oneOf to string select, array.anyOf to multiselect, string to plain.
+// Data & Logic Flow: mapElicitationSchema folds a plain `<base>_other` string companion into its options field as an inline custom row, then maps oneOf to string select, array.anyOf to multiselect, string to plain; mapFormAnswer routes custom answers back to `<base>_other`.
 // Key Components: AcpFormField interface, mapElicitationSchema, mapProperty, mapConstOption, mapFormAnswer.
 
 export interface AcpFormField {
@@ -9,6 +9,7 @@ export interface AcpFormField {
   description?: string
   required?: boolean
   options?: { value: string; label: string }[]
+  custom?: boolean
 }
 
 /**
@@ -21,6 +22,10 @@ export interface AcpFormField {
  *   field with the same option mapping;
  * - any other `string` property becomes a plain `string` field;
  * - any other type reports `{ error: "unsupported schema" }` instead of guessing.
+ *
+ * A plain `string` property keyed `<base>_other` whose `<base>` sibling maps to
+ * an options field is folded into that field as its inline custom row
+ * (`custom: true`) so the free-text answer stays on the same question screen.
  *
  * A property listed in `requestedSchema.required` is marked `required: true`.
  */
@@ -57,7 +62,18 @@ export function mapElicitationSchema(
     }
     fields.push(field)
   }
-  return { fields }
+  const byKey = new Map(fields.map((field) => [field.key, field]))
+  const folded = new Set<string>()
+  for (const field of fields) {
+    if (field.type !== "string" || field.options !== undefined) continue
+    if (!field.key.endsWith("_other")) continue
+    const base = byKey.get(field.key.slice(0, -"_other".length))
+    if (base?.options === undefined || base.options.length === 0) continue
+    base.custom = true
+    folded.add(field.key)
+  }
+  if (folded.size === 0) return { fields }
+  return { fields: fields.filter((field) => !folded.has(field.key)) }
 }
 
 function mapProperty(
@@ -144,9 +160,32 @@ export function mapFormAnswer(
 ): Record<string, unknown> {
   const content: Record<string, unknown> = {}
   for (const field of fields) {
-    if (field.key in answer) {
-      content[field.key] = answer[field.key]
+    if (!(field.key in answer)) continue
+    const value = answer[field.key]
+    if (!field.custom || field.options === undefined) {
+      content[field.key] = value
+      continue
     }
+    const optionValues = new Set(field.options.map((option) => option.value))
+    if (field.type === "multiselect") {
+      const items = Array.isArray(value) ? value : []
+      const selected = items.filter((item) => typeof item === "string" && optionValues.has(item))
+      const customText = items
+        .filter((item) => typeof item === "string" && !optionValues.has(item))
+        .join(", ")
+      if (selected.length > 0) content[field.key] = selected
+      if (customText) content[`${field.key}_other`] = customText
+      continue
+    }
+    if (typeof value !== "string") {
+      content[field.key] = value
+      continue
+    }
+    if (optionValues.has(value)) {
+      content[field.key] = value
+      continue
+    }
+    if (value) content[`${field.key}_other`] = value
   }
   return content
 }

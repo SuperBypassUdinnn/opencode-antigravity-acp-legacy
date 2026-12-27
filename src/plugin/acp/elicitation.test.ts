@@ -57,6 +57,77 @@ describe("mapElicitationSchema", () => {
     expect(result.fields[0]).toMatchObject({ key: "q3_other", type: "string" })
   })
 
+  it("folds a single-select Other companion into an inline custom row", () => {
+    const result = mapElicitationSchema({
+      type: "object",
+      properties: {
+        q1: {
+          type: "string",
+          title: "Pick one",
+          oneOf: [{ const: "a", title: "A" }, { const: "b", title: "B" }],
+        },
+        q1_other: { type: "string", title: "Other" },
+      },
+    })
+    expect(result).toEqual({
+      fields: [
+        {
+          key: "q1",
+          type: "string",
+          title: "Pick one",
+          required: false,
+          options: [
+            { value: "a", label: "A" },
+            { value: "b", label: "B" },
+          ],
+          custom: true,
+        },
+      ],
+    })
+  })
+
+  it("folds a multiselect Other companion into an inline custom row", () => {
+    const result = mapElicitationSchema({
+      type: "object",
+      properties: {
+        q2: {
+          type: "array",
+          title: "Pick many",
+          items: { anyOf: [{ const: "x", title: "X" }] },
+        },
+        q2_other: { type: "string", title: "Other" },
+      },
+    })
+    expect(result).toEqual({
+      fields: [
+        {
+          key: "q2",
+          type: "multiselect",
+          title: "Pick many",
+          required: false,
+          options: [{ value: "x", label: "X" }],
+          custom: true,
+        },
+      ],
+    })
+  })
+
+  it("does not fold an Other companion when the base property has no options", () => {
+    const result = mapElicitationSchema({
+      type: "object",
+      properties: {
+        q1: { type: "string", title: "Free text" },
+        q1_other: { type: "string", title: "Other" },
+      },
+    })
+    expect(result).toEqual({
+      fields: [
+        { key: "q1", type: "string", title: "Free text", required: false },
+        { key: "q1_other", type: "string", title: "Other", required: false },
+      ],
+    })
+  })
+
   it("reports an unsupported schema instead of guessing", () => {
     const result = mapElicitationSchema({ type: "object", properties: { q4: { type: "number" } } })
     expect("error" in result).toBe(true)
@@ -80,5 +151,21 @@ describe("mapFormAnswer", () => {
   it("drops answer entries for unknown keys", () => {
     const fields: AcpFormField[] = [{ key: "q1", type: "string" }]
     expect(mapFormAnswer(fields, { q1: "a", q2: "ignored" })).toEqual({ q1: "a" })
+  })
+
+  it("routes a folded single-select custom answer to its companion key", () => {
+    const fields: AcpFormField[] = [
+      { key: "q1", type: "string", options: [{ value: "a", label: "A" }], custom: true },
+    ]
+    expect(mapFormAnswer(fields, { q1: "typed" })).toEqual({ q1_other: "typed" })
+    expect(mapFormAnswer(fields, { q1: "a" })).toEqual({ q1: "a" })
+  })
+
+  it("splits a folded multiselect custom answer into options and its companion key", () => {
+    const fields: AcpFormField[] = [
+      { key: "q2", type: "multiselect", options: [{ value: "x", label: "X" }], custom: true },
+    ]
+    expect(mapFormAnswer(fields, { q2: ["x", "typed"] })).toEqual({ q2: ["x"], q2_other: "typed" })
+    expect(mapFormAnswer(fields, { q2: ["typed"] })).toEqual({ q2_other: "typed" })
   })
 })
