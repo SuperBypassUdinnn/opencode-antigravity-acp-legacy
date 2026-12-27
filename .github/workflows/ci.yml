@@ -56,7 +56,7 @@ jobs:
       - name: Build
         run: npm run build
 
-      - name: Verify npm package with OpenCode 2.1.2
+      - name: Verify npm package with latest OpenCode release
         timeout-minutes: 10
         env:
           TMPDIR: ${{ runner.temp }}

@@ -69,12 +69,15 @@ const permissionParams = (sessionId, callId, command) => ({
   options: [permissionOption("allow", "Allow"), permissionOption("deny", "Deny")],
 })
 const sessionCatalog = {
+  // Advertise the family the packaged round trip selects
+  // (antigravity-acp/gemini-helium#high, available on the free account) so the
+  // tiered-first set_model path is exercised.
   availableModels: [
-    { modelId: "gemini-4-neon-high", name: "Gemini 4 Neon (High)" },
-    { modelId: "gemini-4-neon-medium", name: "Gemini 4 Neon (Medium)" },
-    { modelId: "gemini-4-neon-low", name: "Gemini 4 Neon (Low)" },
+    { modelId: "gemini-helium-high", name: "Gemini Helium (High)" },
+    { modelId: "gemini-helium-medium", name: "Gemini Helium (Medium)" },
+    { modelId: "gemini-helium-low", name: "Gemini Helium (Low)" },
   ],
-  currentModelId: "gemini-4-neon-high",
+  currentModelId: "gemini-helium-high",
 }
 
 function handle(message) {
