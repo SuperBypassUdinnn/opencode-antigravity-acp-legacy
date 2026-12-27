@@ -172,7 +172,10 @@ rejects out-of-window values with an `above-window` reason; ineffective override
 send no `AGY_CLI_AUTO_COMPACT_OVERRIDE` env. `deriveCompactionPlan` guarantees
 `triggerTokens <= advertisedWindow <= modelWindow`. S3-derived constants
 (`AGY_DEFAULT_COMPACTION_TOKENS`, `AGY_DEFAULT_COMPACTION_MARGIN_TOKENS`,
-`OPENCODE_COMPACTION_RATIO`) pin the measured agy threshold minus margin.
+`OPENCODE_COMPACTION_RATIO`) pin the measured agy threshold minus margin. The
+profile stack clears any stale host-provided `AGY_CLI_AUTO_COMPACT_OVERRIDE`
+before applying the manager-controlled value, so the host environment cannot
+leak into the agy child.
 
 ### 6. Session-map commit on success
 

@@ -393,7 +393,10 @@ describe("ProfileRuntimeManager getStackForModel", () => {
   }
 
   it("spawns the stack with AGY_CLI_AUTO_COMPACT_OVERRIDE and reuses it for the same model", async () => {
-    const { manager, getSpawnCount, getSpawnedEnvs } = makeManager({ autoCompactOverride: "85%" })
+    const { manager, getSpawnCount, getSpawnedEnvs } = makeManager({
+      autoCompactOverride: "85%",
+      baseEnv: { PATH: "/bin", AGY_CLI_AUTO_COMPACT_OVERRIDE: "50%" },
+    })
     const stack1 = await manager.getStackForModel(alphaInfo(), "gemini-4-neon-high")
     const stack2 = await manager.getStackForModel(alphaInfo(), "gemini-4-neon-high")
     expect(stack1).toBe(stack2)
@@ -404,7 +407,10 @@ describe("ProfileRuntimeManager getStackForModel", () => {
   })
 
   it("does not send the override when it is above the model window", async () => {
-    const { manager, getSpawnCount, getSpawnedEnvs } = makeManager({ autoCompactOverride: "2000000" })
+    const { manager, getSpawnCount, getSpawnedEnvs } = makeManager({
+      autoCompactOverride: "2000000",
+      baseEnv: { PATH: "/bin", AGY_CLI_AUTO_COMPACT_OVERRIDE: "85%" },
+    })
     const stack = await manager.getStackForModel(alphaInfo(), "gemini-4-neon-high")
     await stack.transport.ensureConnection()
     expect(getSpawnCount()).toBe(1)
