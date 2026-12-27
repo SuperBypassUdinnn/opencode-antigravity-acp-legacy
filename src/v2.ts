@@ -31,6 +31,7 @@ import { writeUserConfig } from "./plugin/config/writer"
 import { resolvePluginPaths } from "./plugin/paths"
 import { runStartup } from "./plugin/startup"
 import { collectDoctorReport, type DoctorReport } from "./plugin/doctor"
+import { DEFAULT_STRICT_MEDIA_EXTENSIONS, buildStrictPosture } from "./plugin/deid/strict-settings"
 import { ProfileRequestRouter } from "./plugin/profiles/router"
 import { ProfileRuntimeManager } from "./plugin/profiles/runtime-manager"
 import { ProfileService, type ProfileInfo } from "./plugin/profiles/service"
@@ -268,6 +269,8 @@ export const AntigravityV2Plugin = Plugin.define({
       auxRequests: acpConfig.acp_aux_requests,
       acpDeidIntegration: acpConfig.acp_deid_integration,
       acpDeidMode: acpConfig.acp_deid_mode,
+      acpDeidStrictMediaExtensions: acpConfig.acp_deid_strict_media_extensions,
+      acpDeidStrictDenyTools: acpConfig.acp_deid_strict_deny_tools,
       toolExposure: {
         enabled: acpConfig.acp_tool_expose,
         allowlist: acpConfig.acp_tool_expose_allowlist,
@@ -345,21 +348,35 @@ export const AntigravityV2Plugin = Plugin.define({
       configDirectory: paths.configDir,
       env: process.env,
     })
-    const emptyDoctorReport = (): DoctorReport => ({
-      agy: { path: acpConfig.agy_path, reachable: false },
-      acp: { available: false, capabilities: [] },
-      benches: [],
-      config: { usable: true, diagnostics: [], ignoredKeys: [], provenance: {} },
-      deid: { integration: Boolean(acpConfig.acp_deid_integration), mode: "partial", active: false, vaultDetected: false, vaultReadable: false, hooks: [], diagnostics: [] },
-      migrationBackups: [],
-      legacyArtifacts: [],
-      compaction: { configured: acpConfig.acp_auto_compact_override, bounds: { percentMin: 50, percentMax: 95, tokenFloor: 131072 } },
-      toolParts: { mode: "narration", narration: acpConfig.acp_tool_narration },
-      expose: { enabled: false, allowlist: [], bridgeInjected: false, capabilities: [] },
-      staleSessionMappings: [],
-      renameWarnings: [],
-      incidents: [],
-    })
+    const emptyDoctorReport = (): DoctorReport => {
+      return {
+        agy: { path: acpConfig.agy_path, reachable: false },
+        acp: { available: false, capabilities: [] },
+        benches: [],
+        config: { usable: true, diagnostics: [], ignoredKeys: [], provenance: {} },
+        deid: {
+          integration: Boolean(acpConfig.acp_deid_integration),
+          mode: "partial",
+          active: false,
+          vaultDetected: false,
+          vaultReadable: false,
+          hooks: [],
+          diagnostics: [],
+          strict: buildStrictPosture(
+            acpConfig.acp_deid_strict_media_extensions ?? DEFAULT_STRICT_MEDIA_EXTENSIONS,
+            false,
+          ),
+        },
+        migrationBackups: [],
+        legacyArtifacts: [],
+        compaction: { configured: acpConfig.acp_auto_compact_override, bounds: { percentMin: 50, percentMax: 95, tokenFloor: 131072 } },
+        toolParts: { mode: "narration", narration: acpConfig.acp_tool_narration },
+        expose: { enabled: false, allowlist: [], bridgeInjected: false, capabilities: [] },
+        staleSessionMappings: [],
+        renameWarnings: [],
+        incidents: [],
+      }
+    }
 
     // Build a fresh doctor report on demand (spec 5.3): reads current config,
     // calls probeAgy once, and reflects current agy/ACP/tool-part state rather

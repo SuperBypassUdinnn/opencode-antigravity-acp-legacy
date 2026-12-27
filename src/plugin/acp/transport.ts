@@ -262,9 +262,11 @@ export interface AcpTransportConfig {
   // The `thought_level` applied when a turn carries no variant thinking tier;
   // unset leaves agy's own default in place and never sends `session/set_config_option`.
   acp_thought_level?: string
-  // Deid integration gating, read from acp_deid_integration / acp_deid_mode.
+  // Deid integration gating, read from acp_deid_integration / acp_deid_mode / acp_deid_strict_*.
   acpDeidIntegration?: boolean
   acpDeidMode?: "partial" | "strict"
+  acpDeidStrictMediaExtensions?: string[]
+  acpDeidStrictDenyTools?: string[]
   // Tool exposure resolved from acp_tool_expose / acp_tool_expose_allowlist.
   toolExposure?: { enabled: boolean; allowlist: string[] }
   onDiagnostic?: (level: "warn" | "debug", message: string, fields?: Record<string, unknown>) => void

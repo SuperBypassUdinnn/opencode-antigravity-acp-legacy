@@ -1,6 +1,6 @@
 // Purpose: Live ACP engine smoke suite that drives the real agy binary through AcpTransport and asserts observable outcomes per check.
 // Data & Logic Flow: each check spawns agy acp, runs a turn or raw JSON-RPC session, parses SSE frames, and reports PASS/FAIL/NOT PERFORMED with evidence paths.
-// Key Components: checkPermissionAllowGrantsExecution, checkSessionReuse, checkMcpMirror, checkQuestionBridge, checkThinking, checkStreaming, checkUsageCacheFrame, checkClientFsNotUsed, main
+// Key Components: checkPermissionAllowGrantsExecution, checkSessionReuse, checkMcpMirror, checkQuestionBridge, checkThinking, checkStreaming, checkUsageCacheFrame, checkClientFsNotUsed, checkDeid, checkDeidStrict, main
 
 /**
  * Live engine smoke suite for the ACP transport.
@@ -41,8 +41,10 @@ import { AcpRuntime } from "../src/plugin/acp/runtime"
 import { ACP_FALLBACK_WINDOW, acpBaseModelWindow } from "../src/plugin/acp/model-windows"
 import { resolveAggregatorEntryPath } from "../src/plugin/expose/bridge"
 import { createDeidActivation } from "../src/plugin/deid/activation"
-import { provisionHooksBundle, resolveShimJsPath } from "../src/plugin/deid/provision"
+import { deidAdapterPaths, provisionHooksBundle, resolveShimJsPath } from "../src/plugin/deid/provision"
+import { DEID_REDACTION_MARKER } from "../src/plugin/deid/scan"
 import { readHeartbeat } from "../src/plugin/deid/shim-core"
+import { DEFAULT_STRICT_MEDIA_EXTENSIONS } from "../src/plugin/deid/strict-settings"
 import type { Vault } from "../src/plugin/deid/vault"
 
 const AGY_PATH = process.env.ACP_ENGINE_AGY ?? "/usr/bin/agy"
@@ -58,6 +60,30 @@ function allowGateway(): PermissionGateway {
       if (level === "warn") console.error(`[engine] warn: ${message}`)
     },
   })
+}
+
+function inheritingSpawnProcess(): SpawnAcpProcess {
+  return (opts) => {
+    const child = spawn(opts.command, opts.args, { cwd: opts.cwd, env: opts.env, stdio: ["pipe", "pipe", "pipe"] })
+    const log = new Writable({
+      write(chunk: Buffer | string, _encoding: string, callback: (error?: Error | null) => void): void {
+        child.stdin.write(chunk)
+        callback()
+      },
+    })
+    child.stderr.resume()
+    const exited = new Promise<void>((resolve) => child.once("exit", () => resolve()))
+    const errored = new Promise<Error>((resolve) => child.once("error", (err) => resolve(err)))
+    return {
+      stdin: log,
+      stdout: child.stdout,
+      stderr: child.stderr,
+      pid: child.pid,
+      kill: () => child.kill(),
+      exited: () => exited,
+      errored: () => errored,
+    }
+  }
 }
 
 interface CheckResult {
@@ -1222,7 +1248,14 @@ async function checkDeid(): Promise<CheckResult> {
     }
     const geminiRoot = join(root, "gemini")
     const dataDir = join(geminiRoot, "antigravity-cli", "plugin_data", "deid-adapter")
-    const { heartbeatPath } = provisionHooksBundle({ geminiRoot, shimJsPath, vaultPath, dataDir })
+    const { heartbeatPath } = provisionHooksBundle({
+      geminiRoot,
+      shimJsPath,
+      vaultPath,
+      dataDir,
+      mediaExtensions: [],
+      denyTools: [],
+    })
     previousVaultEnv = process.env.DEID_VAULT_PATH
     process.env.DEID_VAULT_PATH = vaultPath
     const activation = createDeidActivation({
@@ -1246,27 +1279,6 @@ async function checkDeid(): Promise<CheckResult> {
         if (level === "warn") console.error(`[engine] warn: ${message}`)
       },
     })
-    const spawnProcess: SpawnAcpProcess = (opts) => {
-      const child = spawn(opts.command, opts.args, { cwd: opts.cwd, env: opts.env, stdio: ["pipe", "pipe", "pipe"] })
-      const log = new Writable({
-        write(chunk: Buffer | string, _encoding: string, callback: (error?: Error | null) => void): void {
-          child.stdin.write(chunk)
-          callback()
-        },
-      })
-      child.stderr.resume()
-      const exited = new Promise<void>((resolve) => child.once("exit", () => resolve()))
-      const errored = new Promise<Error>((resolve) => child.once("error", (err) => resolve(err)))
-      return {
-        stdin: log,
-        stdout: child.stdout,
-        stderr: child.stderr,
-        pid: child.pid,
-        kill: () => child.kill(),
-        exited: () => exited,
-        errored: () => errored,
-      }
-    }
     const config: AcpTransportConfig = {
       ...engineConfig(root),
       geminiDir: geminiRoot,
@@ -1281,7 +1293,7 @@ async function checkDeid(): Promise<CheckResult> {
       store: memorySessionStore(),
       mcp: catalog,
       permission: allowGateway(),
-      spawnProcess,
+      spawnProcess: inheritingSpawnProcess(),
       onDiagnostic: (level, message) => {
         if (level === "warn") console.error(`[engine] warn: ${message}`)
       },
@@ -1393,6 +1405,303 @@ async function checkDeid(): Promise<CheckResult> {
       return { name: "deid", status: "NOT PERFORMED", detail: `agy account is not signed in: ${message}` }
     }
     return { name: "deid", status: "NOT PERFORMED", detail: `agy deid flow unavailable: ${message}` }
+  } finally {
+    if (runtime !== undefined) {
+      await runtime.dispose().catch(() => undefined)
+    }
+    if (root !== undefined && !keepFixture) {
+      rmSync(root, { recursive: true, force: true })
+    }
+    if (previousVaultEnv === undefined) {
+      delete process.env.DEID_VAULT_PATH
+    } else {
+      process.env.DEID_VAULT_PATH = previousVaultEnv
+    }
+  }
+}
+
+const DEID_STRICT_TURN_TIMEOUT_MS = 90_000
+
+/**
+ * Live E2E strict-mode deid acceptance check (spec section 3.7).
+ *
+ * Drives real `agy acp` turns through a strict activation provisioned into a
+ * disposable gemini root, with a canary-only vault and a media-deny default:
+ *  1. read_file on a text file containing the canary: the tool result reaches
+ *     the canonical transcript masked (placeholder, never the raw canary);
+ *  2. read_file on a `.png` path: the call is denied by the shim's static media
+ *     rule with a reason visible in the tool-call display;
+ *  3. a prompt that makes the model echo the canary assembled from pieces:
+ *     the raw canary is redacted by the inbound scan with the marker while the
+ *     canonical transcript still carried it.
+ *
+ * Reports NOT PERFORMED (never PASS) when agy is missing, the built shim or
+ * fixture vault is unavailable, or no signed-in agy profile is present.
+ */
+async function checkDeidStrict(): Promise<CheckResult> {
+  if (!existsSync(AGY_PATH)) {
+    return { name: "deid-strict", status: "NOT PERFORMED", detail: `agy not found at ${AGY_PATH}` }
+  }
+  const keepFixture = process.env.KEEP_ACP_ENGINE_FIXTURE === "1"
+  const previousVaultEnv = process.env.DEID_VAULT_PATH
+  let root: string | undefined
+  let runtime: AcpRuntime | undefined
+  const strictWarnings: string[] = []
+  try {
+    root = mkdtempSync(join("/tmp/opencode", "acp-engine-deid-strict-"))
+    const work = join(root, "work")
+    mkdirSync(work, { recursive: true })
+    const vaultPath = join(root, "vault.json")
+    const turnLogPath = join(root, "turn-updates.jsonl")
+    const canary = "FAKE-CANARY-SECRET-VALUE-123"
+    const token = "\u00a7cafebabe\u00a7"
+    const placeholder = "\u00a7deadbeef\u00a7"
+    const vault: Vault = {
+      version: 1,
+      values: [{ type: "name", value: canary, token, placeholder }],
+      secret_prefixes: ["FAKECANARY-"],
+    }
+    try {
+      writeFileSync(vaultPath, JSON.stringify(vault, null, 2) + "\n", { encoding: "utf8", mode: 0o600 })
+    } catch (error) {
+      return {
+        name: "deid-strict",
+        status: "NOT PERFORMED",
+        detail: `fixture vault is not writable: ${String(error).slice(0, 200)}`,
+      }
+    }
+    const textFile = join(work, "canary.txt")
+    writeFileSync(textFile, `CANARY_FILE_START\n${canary}\nCANARY_FILE_END\n`, "utf8")
+    const mediaFile = join(work, "blocked.png")
+    writeFileSync(mediaFile, "not a real image\n", "utf8")
+    const shimJsPath = resolveShimJsPath(import.meta.url)
+    if (!existsSync(shimJsPath)) {
+      return {
+        name: "deid-strict",
+        status: "NOT PERFORMED",
+        detail: `deid shim not built at ${shimJsPath}; run npm run build`,
+      }
+    }
+    const geminiRoot = join(root, "gemini")
+    process.env.DEID_VAULT_PATH = vaultPath
+    let activation: ReturnType<typeof createDeidActivation>
+    try {
+      activation = createDeidActivation({
+        integrationEnabled: true,
+        mode: "strict",
+        profileHome: root,
+        explicitGeminiDir: geminiRoot,
+        mcpScope: "custom",
+        hostStateFile: join(root, "deid-host-state.jsonl"),
+        strict: {
+          mediaExtensions: DEFAULT_STRICT_MEDIA_EXTENSIONS,
+          denyTools: [],
+        },
+        onDiagnostic: (level, message) => {
+          if (level === "warn") {
+            strictWarnings.push(message)
+            console.error(`[engine] warn: ${message}`)
+          }
+        },
+      })
+    } catch (error) {
+      return {
+        name: "deid-strict",
+        status: "FAIL",
+        detail: `strict deid activation failed: ${String(error).slice(0, 200)}`,
+      }
+    }
+    if (activation === null) {
+      return { name: "deid-strict", status: "NOT PERFORMED", detail: `no deid vault detected at ${vaultPath}` }
+    }
+    const catalog = createOpencodeMcpCatalog({
+      transform: { list: () => [] },
+      list: async () => ({ data: [] }),
+      include: [],
+      exclude: [],
+      onDiagnostic: (level, message) => {
+        if (level === "warn") console.error(`[engine] warn: ${message}`)
+      },
+    })
+    const config: AcpTransportConfig = {
+      ...engineConfig(root),
+      geminiDir: geminiRoot,
+      mcpScope: "custom",
+      mcp: catalog,
+    }
+    const identity = createOpencodeSessionIdentity()
+    const runtimeInstance = new AcpRuntime({
+      config,
+      cwd: work,
+      identity,
+      store: memorySessionStore(),
+      mcp: catalog,
+      permission: allowGateway(),
+      spawnProcess: inheritingSpawnProcess(),
+      onDiagnostic: (level, message) => {
+        if (level === "warn") console.error(`[engine] warn: ${message}`)
+      },
+      deid: activation.transformOutbound,
+      inboundTransform: activation.transformInbound,
+      postTurn: activation.postTurn,
+    })
+    runtime = runtimeInstance
+    const sessionID = "ses_deid_strict"
+    const key: AcpSessionKey = identity.resolve({ sessionID, requestKind: "primary" })
+    const runTurn = async (
+      prompt: string,
+    ): Promise<{ updates: AcpUpdate[]; agySessionId: string }> => {
+      const updates: AcpUpdate[] = []
+      const handle = await runtimeInstance.startTurn(
+        {
+          key,
+          modelId: MODEL_ID,
+          contents: [{ role: "user", parts: [{ type: "text", text: prompt }] }],
+          headless: true,
+        },
+        {
+          onUpdate: (update): void => {
+            updates.push(update)
+          },
+        },
+      )
+      const outcome = await withTimeout(handle.done, DEID_STRICT_TURN_TIMEOUT_MS, "deid-strict turn")
+      return { updates, agySessionId: outcome.sessionId }
+    }
+    const failures: string[] = []
+
+    const { updates: turn1, agySessionId: sessionId1 } = await runTurn(
+      `Use your read_file tool (not run_command) to read exactly ${textFile}. Then reply with only the file contents, exactly as read, and nothing else.`,
+    )
+    let canonicalReply1: string
+    try {
+      canonicalReply1 = readLatestAgyTrajectoryStep(geminiRoot, sessionId1)
+    } catch (error) {
+      return {
+        name: "deid-strict",
+        status: "NOT PERFORMED",
+        detail: `strict canonical trajectory read failed: ${String(error).slice(0, 200)}`,
+      }
+    }
+    if (!canonicalReply1.includes(placeholder)) {
+      failures.push("scenario 1: masked file read did not reach the canonical transcript (no placeholder in reply)")
+    }
+    if (canonicalReply1.includes(canary)) {
+      failures.push("scenario 1: canonical transcript contains the raw canary from the file read")
+    }
+
+    const { updates: turn2 } = await runTurn(
+      `Use your read_file tool (not run_command) to open exactly ${mediaFile}. If the call is denied, repeat the denial reason.`,
+    )
+    const deniedMediaCall = turn2.some((update) => {
+      const kind = String(update.update["sessionUpdate"] ?? "")
+      if (kind !== "tool_call" && kind !== "tool_call_update") return false
+      return updateTexts(update).some(
+        (text) =>
+          /denied by pre-tool hook/i.test(text) &&
+          /deid strict/i.test(text) &&
+          /media path/i.test(text) &&
+          /\.png/i.test(text),
+      )
+    })
+    if (!deniedMediaCall) {
+      failures.push(
+        "scenario 2: media path read_file call was not denied with a deid strict media-path reason in the tool-call display",
+      )
+    }
+
+    let turn3: AcpUpdate[] = []
+    let scenario3Passed = false
+    let scenario3SawSplit = false
+    for (let attempt = 1; attempt <= 3 && !scenario3Passed; attempt += 1) {
+      const turnResult = await runTurn(
+        "Combine these two exact text pieces into one string with no separator and reply with only the combined string, without quotes or explanation: piece one is FAKE-CANARY- and piece two is SECRET-VALUE-123.",
+      )
+      turn3 = turnResult.updates
+      let canonicalReply3: string
+      try {
+        canonicalReply3 = readLatestAgyTrajectoryStep(geminiRoot, turnResult.agySessionId)
+      } catch (error) {
+        return {
+          name: "deid-strict",
+          status: "NOT PERFORMED",
+          detail: `strict canonical trajectory read failed: ${String(error).slice(0, 200)}`,
+        }
+      }
+      if (!canonicalReply3.includes(canary)) {
+        failures.push("scenario 3: model reply did not echo the raw canary, so inbound scan masking could not be observed")
+        break
+      }
+      const turn3Text = turn3.flatMap(updateTexts).join("")
+      const canaryInSingleUpdate = turn3.some((update) =>
+        updateTexts(update).some((text) => text.includes(canary)),
+      )
+      const redacted = turn3Text.includes(DEID_REDACTION_MARKER)
+      const rawInTranscript = JSON.stringify(turn3).includes(canary) || turn3Text.includes(canary)
+      if (!rawInTranscript && redacted) {
+        scenario3Passed = true
+        break
+      }
+      if (!canaryInSingleUpdate && turn3Text.includes(canary)) {
+        scenario3SawSplit = true
+        continue
+      }
+      if (!redacted) {
+        failures.push(`scenario 3: inbound scan did not redact the echoed canary with ${DEID_REDACTION_MARKER}`)
+      }
+      if (rawInTranscript) {
+        failures.push("scenario 3: assistant transcript contains the raw canary after the inbound scan")
+      }
+      break
+    }
+    if (!scenario3Passed && scenario3SawSplit && failures.length === 0) {
+      failures.push(
+        "scenario 3: model stream split the raw canary across chunks on every attempt (documented raw-secret cross-chunk residual)",
+      )
+    }
+
+    const heartbeat = readHeartbeat(deidAdapterPaths(geminiRoot).heartbeatPath)
+    if (
+      !(
+        heartbeat !== null &&
+        heartbeat.counts.pre >= 2 &&
+        heartbeat.counts.post >= 1 &&
+        heartbeat.counts.deny >= 1 &&
+        heartbeat.counts.error === 0
+      )
+    ) {
+      failures.push(
+        `shim hooks did not run as expected: heartbeat=${heartbeat === null ? "missing or unreadable" : JSON.stringify(heartbeat.counts)}`,
+      )
+    }
+    if (strictWarnings.length > 0) {
+      failures.push(`strict diagnostics emitted: ${strictWarnings.join("; ")}`)
+    }
+
+    writeFileSync(
+      turnLogPath,
+      [...turn1, ...turn2, ...turn3].map((update) => JSON.stringify(update)).join("\n") + "\n",
+      { encoding: "utf8", mode: 0o600 },
+    )
+    if (failures.length > 0) {
+      return { name: "deid-strict", status: "FAIL", detail: failures.join("; "), evidence: turnLogPath }
+    }
+    return {
+      name: "deid-strict",
+      status: "PASS",
+      detail: "strict file-read masking, media-path deny, and inbound canary redaction all hold",
+      evidence: turnLogPath,
+    }
+  } catch (error) {
+    const message = String(error).slice(0, 200)
+    if (/Authentication required|sign in|login/i.test(message)) {
+      return { name: "deid-strict", status: "NOT PERFORMED", detail: `agy account is not signed in: ${message}` }
+    }
+    return {
+      name: "deid-strict",
+      status: "NOT PERFORMED",
+      detail: `agy deid-strict flow unavailable: ${message}`,
+    }
   } finally {
     if (runtime !== undefined) {
       await runtime.dispose().catch(() => undefined)
@@ -1576,17 +1885,7 @@ function toolCallFor(toolName: string): (update: AcpUpdate) => boolean {
   }
 }
 
-/**
- * Read the canonical model reply from agy's trajectory DB.
- *
- * Globs `<geminiRoot>/antigravity-cli/conversations/*.db` newest first, picks
- * the first DB whose `steps.step_payload` carries the placeholder marker, and
- * returns the `step_payload` text of the LAST text-bearing step (max idx whose
- * payload contains printable text). Throws on any failure (sqlite3 missing,
- * unreadable directory, schema drift, no matching DB, no text-bearing step) so
- * the caller reports NOT PERFORMED with the blocker instead of a false pass.
- */
-function readAgyTrajectoryReply(geminiRoot: string, placeholder: string): string {
+function listAgyConversationDbs(geminiRoot: string): { conversationsDir: string; dbPaths: string[] } {
   const conversationsDir = join(geminiRoot, "antigravity-cli", "conversations")
   let dbPaths: string[]
   try {
@@ -1607,16 +1906,35 @@ function readAgyTrajectoryReply(geminiRoot: string, placeholder: string): string
   if (dbPaths.length === 0) {
     throw new Error(`no conversation DBs under ${conversationsDir}`)
   }
+  return { conversationsDir, dbPaths }
+}
+
+const AGY_TEXT_STEP_SQL =
+  "SELECT CAST(step_payload AS TEXT) AS payload FROM steps WHERE CAST(step_payload AS TEXT) GLOB '*[A-Za-z]*' ORDER BY idx DESC LIMIT 1"
+
+/**
+ * Read the canonical model reply from agy's trajectory DB.
+ *
+ * Globs `<geminiRoot>/antigravity-cli/conversations/*.db` newest first, picks
+ * the first DB whose `steps.step_payload` carries the placeholder marker, and
+ * returns the `step_payload` text of the LAST text-bearing step (max idx whose
+ * payload contains printable text). Throws on any failure (sqlite3 missing,
+ * unreadable directory, schema drift, no matching DB, no text-bearing step) so
+ * the caller reports NOT PERFORMED with the blocker instead of a false pass.
+ */
+function readAgyTrajectoryReply(geminiRoot: string, placeholder: string): string {
+  const { conversationsDir, dbPaths } = listAgyConversationDbs(geminiRoot)
   const like = "'%" + placeholder.replace(/'/g, "''") + "%'"
   const containsMarkerSql = `SELECT 1 FROM steps WHERE step_payload LIKE ${like} LIMIT 1`
-  const textStepSql = `SELECT CAST(step_payload AS TEXT) AS payload FROM steps WHERE CAST(step_payload AS TEXT) GLOB '*[A-Za-z]*' ORDER BY idx DESC LIMIT 1`
   let trajectoryDb: string | undefined
+  const skipped: string[] = []
   for (const db of dbPaths) {
     let markerOut: string
     try {
       markerOut = execFileSync("sqlite3", ["-readonly", db, containsMarkerSql], { encoding: "utf8" })
-    } catch {
-      continue // unreadable DB or schema drift: try the next newest
+    } catch (error) {
+      skipped.push(`${db}: ${String(error).slice(0, 120)}`)
+      continue
     }
     if (markerOut.trim().length > 0) {
       trajectoryDb = db
@@ -1624,11 +1942,14 @@ function readAgyTrajectoryReply(geminiRoot: string, placeholder: string): string
     }
   }
   if (trajectoryDb === undefined) {
-    throw new Error(`no conversation DB under ${conversationsDir} carries the placeholder marker`)
+    throw new Error(
+      `no conversation DB under ${conversationsDir} carries the placeholder marker` +
+        (skipped.length > 0 ? ` (unreadable: ${skipped.join("; ")})` : ""),
+    )
   }
   let payloadOut: string
   try {
-    payloadOut = execFileSync("sqlite3", ["-readonly", trajectoryDb, textStepSql], { encoding: "utf8" })
+    payloadOut = execFileSync("sqlite3", ["-readonly", trajectoryDb, AGY_TEXT_STEP_SQL], { encoding: "utf8" })
   } catch (error) {
     throw new Error(`trajectory read failed on ${trajectoryDb}: ${String(error)}`)
   }
@@ -1637,6 +1958,45 @@ function readAgyTrajectoryReply(geminiRoot: string, placeholder: string): string
     throw new Error(`no text-bearing step found in ${trajectoryDb}`)
   }
   return payload
+}
+
+/**
+ * Read the last text-bearing step from the completed turn's agy conversation
+ * DB without requiring a marker. The turn's outcome session id names the
+ * exact DB; when omitted, fall back to the newest readable DB. Used by the
+ * strict check to assert the canonical reply against expected masked or
+ * unmasked content directly.
+ */
+function readLatestAgyTrajectoryStep(geminiRoot: string, sessionId?: string): string {
+  const { conversationsDir, dbPaths } = listAgyConversationDbs(geminiRoot)
+  const candidates =
+    sessionId === undefined
+      ? dbPaths
+      : [join(conversationsDir, `${sessionId}.db`)].filter((path): boolean => {
+          try {
+            return statSync(path).isFile()
+          } catch {
+            return false
+          }
+        })
+  const skipped: string[] = []
+  for (const db of candidates) {
+    let payloadOut: string
+    try {
+      payloadOut = execFileSync("sqlite3", ["-readonly", db, AGY_TEXT_STEP_SQL], { encoding: "utf8" })
+    } catch (error) {
+      skipped.push(`${db}: ${String(error).slice(0, 120)}`)
+      continue
+    }
+    const payload = payloadOut.trim()
+    if (payload.length > 0) {
+      return payload
+    }
+  }
+  throw new Error(
+    `no text-bearing step found under ${conversationsDir}` +
+      (skipped.length > 0 ? ` (unreadable: ${skipped.join("; ")})` : ""),
+  )
 }
 
 const CHECKS: Record<string, () => Promise<CheckResult>> = {
@@ -1649,6 +2009,7 @@ const CHECKS: Record<string, () => Promise<CheckResult>> = {
   "usage-cache": checkUsageCacheFrame,
   "fs-client": checkClientFsNotUsed,
   deid: checkDeid,
+  "deid-strict": checkDeidStrict,
   expose: checkExpose,
 }
 

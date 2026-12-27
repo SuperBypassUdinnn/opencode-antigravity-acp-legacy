@@ -100,3 +100,53 @@ describe("buildMaps", () => {
     expect(entry!.token).toBe(tok("NAME", 1))
   })
 })
+
+describe("findValueSpans", () => {
+  it("findValueSpans locates a single occurrence", () => {
+    const engine = buildEngine(buildMaps(makeVault()), [])
+    expect(engine.findValueSpans("hello Alice Smith!")).toEqual([{ index: 6, length: 11 }])
+  })
+
+  it("findValueSpans locates case-insensitive occurrences", () => {
+    const engine = buildEngine(buildMaps(makeVault()), [])
+    expect(engine.findValueSpans("alice smith and ALICE SMITH")).toEqual([
+      { index: 0, length: 11 },
+      { index: 16, length: 11 },
+    ])
+  })
+
+  it("findValueSpans returns empty when absent", () => {
+    const engine = buildEngine(buildMaps(makeVault()), [])
+    expect(engine.findValueSpans("nothing sensitive here")).toEqual([])
+    expect(engine.findValueSpans("")).toEqual([])
+    const emptyEngine = buildEngine(buildMaps({ version: 1, values: [] }), [])
+    expect(emptyEngine.findValueSpans("Alice Smith")).toEqual([])
+  })
+
+  it("findValueSpans prefers the longest value at overlapping positions", () => {
+    const vault: Vault = {
+      version: 1,
+      values: [
+        { type: "name", value: "Alice", token: tok("NAME", 1) },
+        { type: "name", value: "Alice Smith", token: tok("NAME", 2) },
+      ],
+    }
+    const engine = buildEngine(buildMaps(vault), [])
+    expect(engine.findValueSpans("Alice Smith")).toEqual([{ index: 0, length: 11 }])
+    expect(engine.findValueSpans("Alice Smith and Alice")).toEqual([
+      { index: 0, length: 11 },
+      { index: 16, length: 5 },
+    ])
+  })
+
+  it("findValueSpans finds multiple non-overlapping occurrences sorted by index", () => {
+    const engine = buildEngine(buildMaps(makeVault()), [])
+    const text = "devhost: alice sent to alice@example.com for Alice Smith"
+    expect(engine.findValueSpans(text)).toEqual([
+      { index: 0, length: 7 },
+      { index: 9, length: 5 },
+      { index: 23, length: 17 },
+      { index: 45, length: 11 },
+    ])
+  })
+})

@@ -178,6 +178,7 @@ function buildRuntime(
     auxiliaryTools?: { prepare(input: { conn: unknown; sessionId: string; profile: unknown }): Promise<void> } | undefined
     auxGeminiDir?: string
     deid?: (systemPrompt: string | undefined, contents: GeminiContent[]) => { systemPrompt: string | undefined; contents: GeminiContent[] }
+    postTurn?: (sessionId: string, emitUpdate: (update: AcpUpdate) => void) => void
     toolExposure?: { enabled: boolean; allowlist: string[] }
   }> = {},
 ): AcpRuntime {
@@ -199,6 +200,7 @@ function buildRuntime(
     auxiliaryTools: overrides.auxiliaryTools,
     auxGeminiDir: overrides.auxGeminiDir,
     deid: overrides.deid,
+    postTurn: overrides.postTurn,
     toolExposure: overrides.toolExposure,
   })
 }
@@ -2407,6 +2409,42 @@ describe("Deid outbound wiring", () => {
       expect(promptLine).toBeDefined()
       expect(JSON.parse(promptLine!).params.prompt[0]!.text).not.toContain("John Doe")
       expect(JSON.parse(promptLine!).params.prompt[0]!.text).not.toBe("Call John Doe")
+    } finally {
+      await runtime.dispose()
+    }
+  })
+
+  it("invokes postTurn once with the session id and delivers updates emitted from it", async () => {
+    const { fake } = spawnSpy("pong")
+    const updates: AcpUpdate[] = []
+    const postTurn = vi.fn((sessionId: string, emitUpdate: (update: AcpUpdate) => void) => {
+      emitUpdate({
+        sessionId,
+        update: {
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "flushed tail" },
+        },
+      })
+    })
+    const runtime = buildRuntime(fake, { postTurn })
+    try {
+      const handle = await runtime.startTurn(
+        { key, modelId, contents: [{ role: "user", parts: [{ text: "hello" }] }] },
+        { onUpdate: (update: AcpUpdate): void => { updates.push(update) } },
+      )
+      await handle.done
+      expect(postTurn).toHaveBeenCalledTimes(1)
+      expect(postTurn).toHaveBeenCalledWith("fake-session-1", expect.any(Function))
+      expect(
+        updates.some(
+          (update) =>
+            JSON.stringify(update.update) ===
+            JSON.stringify({
+              sessionUpdate: "agent_message_chunk",
+              content: { type: "text", text: "flushed tail" },
+            }),
+        ),
+      ).toBe(true)
     } finally {
       await runtime.dispose()
     }

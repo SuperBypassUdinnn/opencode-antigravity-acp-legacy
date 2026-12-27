@@ -109,6 +109,7 @@ describe("transformInboundUpdate", () => {
       restore: (_s: string): string => { throw new Error("restore down") },
       restoreShape: (_s: string): string => _s,
       hasUnknownTokens: (_s: string): boolean => false,
+      findValueSpans: () => [],
     }
     const original = messageChunk(`see ${tok("ID", 1)} here`)
     const out = transformInboundUpdate(boom, original)

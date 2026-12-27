@@ -11,6 +11,7 @@ import {
   SETTINGS,
   settingDefinition,
 } from "./registry";
+import { DEFAULT_STRICT_MEDIA_EXTENSIONS } from "../deid/strict-settings";
 
 const REGISTRY_KEYS = [
   "config_version",
@@ -34,6 +35,8 @@ const REGISTRY_KEYS = [
   "acp_tool_narration",
   "acp_deid_integration",
   "acp_deid_mode",
+  "acp_deid_strict_media_extensions",
+  "acp_deid_strict_deny_tools",
   "acp_tool_expose",
   "acp_tool_expose_allowlist",
   "debug",
@@ -92,9 +95,9 @@ const schemaPath = new URL("../../../assets/antigravity.schema.json", import.met
 const docsPath = new URL("../../../docs/SETTINGS.md", import.meta.url);
 
 describe("setting registry key count and coverage", () => {
-  it("has exactly 24 verified v2 keys with unique names", () => {
-    expect(SETTINGS).toHaveLength(24);
-    expect(new Set(SETTINGS.map((def) => def.key)).size).toBe(24);
+  it("has exactly 26 verified v2 keys with unique names", () => {
+    expect(SETTINGS).toHaveLength(26);
+    expect(new Set(SETTINGS.map((def) => def.key)).size).toBe(26);
     for (const def of SETTINGS) {
       expect(def.status).toBe("verified");
     }
@@ -134,6 +137,13 @@ describe("setting defaults", () => {
     expect(DEFAULT_CONFIG.acp_tool_narration).toBe("summary");
     expect(DEFAULT_CONFIG.acp_deid_integration).toBe(true);
     expect(DEFAULT_CONFIG.acp_deid_mode).toBe("partial");
+    expect(DEFAULT_CONFIG.acp_deid_strict_media_extensions).toEqual(
+      DEFAULT_STRICT_MEDIA_EXTENSIONS,
+    );
+    expect(DEFAULT_CONFIG.acp_deid_strict_media_extensions).not.toBe(
+      DEFAULT_STRICT_MEDIA_EXTENSIONS,
+    );
+    expect(DEFAULT_CONFIG.acp_deid_strict_deny_tools).toEqual([]);
     expect(DEFAULT_CONFIG.acp_tool_expose).toBe(false);
     expect(DEFAULT_CONFIG.acp_tool_expose_allowlist).toEqual([]);
     expect(DEFAULT_CONFIG.acp_aux_requests).toBe("agy");
@@ -260,6 +270,43 @@ describe("acp_deid settings", () => {
     });
     expect(parsed.acp_deid_integration).toBe(false);
     expect(parsed.acp_deid_mode).toBe("strict");
+  });
+  it("defaults acp_deid_strict_media_extensions to DEFAULT_STRICT_MEDIA_EXTENSIONS copy and acp_deid_strict_deny_tools to []", () => {
+    const parsed = AntigravityConfigSchema.parse({});
+    expect(parsed.acp_deid_strict_media_extensions).toEqual(
+      DEFAULT_STRICT_MEDIA_EXTENSIONS,
+    );
+    expect(parsed.acp_deid_strict_deny_tools).toEqual([]);
+  });
+  it("rejects non-array values for strict deid lists", () => {
+    expect(() =>
+      AntigravityConfigSchema.parse({
+        acp_deid_strict_media_extensions: "png" as unknown as string[],
+      }),
+    ).toThrow();
+    expect(() =>
+      AntigravityConfigSchema.parse({
+        acp_deid_strict_media_extensions: [1] as unknown as string[],
+      }),
+    ).toThrow();
+    expect(() =>
+      AntigravityConfigSchema.parse({
+        acp_deid_strict_deny_tools: "web_fetch" as unknown as string[],
+      }),
+    ).toThrow();
+    expect(() =>
+      AntigravityConfigSchema.parse({
+        acp_deid_strict_deny_tools: [1] as unknown as string[],
+      }),
+    ).toThrow();
+  });
+  it("accepts explicit empty arrays for strict deid lists", () => {
+    const parsed = AntigravityConfigSchema.parse({
+      acp_deid_strict_media_extensions: [],
+      acp_deid_strict_deny_tools: [],
+    });
+    expect(parsed.acp_deid_strict_media_extensions).toEqual([]);
+    expect(parsed.acp_deid_strict_deny_tools).toEqual([]);
   });
 });
 

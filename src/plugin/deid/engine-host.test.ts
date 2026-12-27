@@ -18,9 +18,17 @@ function tempDir(): string {
   return mkdtempSync(join(tmpdir(), "opencode-deid-task3-"))
 }
 
-function writeVault(dir: string, values: Array<{ type: string; value: string; token?: string; placeholder?: string }>): string {
+function writeVault(
+  dir: string,
+  values: Array<{ type: string; value: string; token?: string; placeholder?: string }>,
+  secretPrefixes?: string[],
+): string {
   const file = join(dir, "vault.json")
-  writeFileSync(file, JSON.stringify({ version: 1, values }))
+  const payload: Record<string, unknown> = { version: 1, values }
+  if (secretPrefixes !== undefined) {
+    payload.secret_prefixes = secretPrefixes
+  }
+  writeFileSync(file, JSON.stringify(payload))
   return file
 }
 
@@ -89,6 +97,20 @@ describe("createHostEngine", () => {
     expect(next.restoreShape(ph("feedface"))).toBe("shim-secret-three")
     // The earlier shape is still registered (first-entry-wins preserved).
     expect(next.restoreShape(ph("cafebabe"))).toBe("shim-secret-two")
+    rmSync(dir, { recursive: true, force: true })
+  })
+
+  it("exposes customPrefixes() compiled from vault.secret_prefixes", () => {
+    const dir = tempDir()
+    const vaultFile = writeVault(dir, [], ["FAKECANARY-"])
+    const host = createHostEngine({
+      vaultPath: vaultFile,
+      hostStateFile: join(dir, "host-shapes.jsonl"),
+      shimStateFiles: [],
+    })
+    const prefixes = host.customPrefixes()
+    expect(prefixes).toHaveLength(1)
+    expect(prefixes[0]?.prefixLength).toBe("FAKECANARY-".length)
     rmSync(dir, { recursive: true, force: true })
   })
 })
