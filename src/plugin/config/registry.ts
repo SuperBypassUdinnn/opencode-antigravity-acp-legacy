@@ -14,6 +14,7 @@
  */
 
 import { z } from "zod";
+import { DEFAULT_STRICT_MEDIA_EXTENSIONS } from "../deid/strict-settings";
 
 type SettingChannel =
   | "spawn-flag"
@@ -86,6 +87,8 @@ const acpThoughtLevelSchema = z.enum(["low", "medium", "high", "xhigh"]).optiona
 const acpToolNarrationSchema = z.enum(["summary", "full", "off"]).default("summary");
 const acpDeidIntegrationSchema = z.boolean().default(true);
 const acpDeidModeSchema = z.enum(["partial", "strict"]).default("partial");
+const acpDeidStrictMediaExtensionsSchema = z.array(z.string()).default([...DEFAULT_STRICT_MEDIA_EXTENSIONS]);
+const acpDeidStrictDenyToolsSchema = z.array(z.string()).default([]);
 const acpToolExposeSchema = z.boolean().default(false);
 const acpToolExposeAllowlistSchema = z.array(z.string()).default([]);
 const debugSchema = z.boolean().default(false);
@@ -116,6 +119,8 @@ export const AntigravityConfigSchema = z.object({
   acp_tool_narration: acpToolNarrationSchema,
   acp_deid_integration: acpDeidIntegrationSchema,
   acp_deid_mode: acpDeidModeSchema,
+  acp_deid_strict_media_extensions: acpDeidStrictMediaExtensionsSchema,
+  acp_deid_strict_deny_tools: acpDeidStrictDenyToolsSchema,
   acp_tool_expose: acpToolExposeSchema,
   acp_tool_expose_allowlist: acpToolExposeAllowlistSchema,
   debug: debugSchema,
@@ -378,6 +383,28 @@ export const SETTINGS: readonly SettingDefinition[] = [
     since: "1.6.3",
     scope: "both",
     description: "Deid delivery mode: partial (best-effort, default) or strict. strict requires the phase-2 delivery and currently fails activation with an explicit diagnostic; the hooks adapter requires a persistent gemini root (managed default via acp_mcp_scope managed, or custom acp_gemini_dir).",
+  },
+  {
+    key: "acp_deid_strict_media_extensions",
+    schema: acpDeidStrictMediaExtensionsSchema,
+    defaultValue: [...DEFAULT_STRICT_MEDIA_EXTENSIONS],
+    channel: "acp-config",
+    applies: "turn",
+    status: "verified",
+    since: "1.6.3",
+    scope: "both",
+    description: "Strict-mode media deny list (deid): file extensions (case-insensitive) whose path-argument tool calls are denied inside agy. Defaults to the built-in list; a set value replaces it; an empty list disables media deny. Only read in acp_deid_mode=strict; baked into the shim env at provisioning.",
+  },
+  {
+    key: "acp_deid_strict_deny_tools",
+    schema: acpDeidStrictDenyToolsSchema,
+    defaultValue: [],
+    channel: "acp-config",
+    applies: "turn",
+    status: "verified",
+    since: "1.6.3",
+    scope: "both",
+    description: "Strict-mode force-deny list (deid): agy built-in or MCP tool names always denied in strict mode, added on top of the built-in exfil rules. Built-in rules cannot be disabled. Baked into the shim env at provisioning.",
   },
   {
     key: "acp_tool_expose",
