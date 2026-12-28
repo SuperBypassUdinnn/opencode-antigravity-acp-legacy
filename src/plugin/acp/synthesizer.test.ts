@@ -821,3 +821,296 @@ describe("SseSynthesizer display mode", () => {
     expect(s.chunks().some((c) => c.includes("[tool] echo test"))).toBe(true)
   })
 })
+
+describe("SseSynthesizer native tool-start SSE barrier (P-20261228-06)", () => {
+  const deferred = <T,>() => {
+    let resolve!: (value: T) => void
+    let reject!: (reason?: unknown) => void
+    const promise = new Promise<T>((res, rej) => {
+      resolve = res
+      reject = rej
+    })
+    return { promise, resolve, reject }
+  }
+
+  it("holds post-tool thought and text chunks until the first native observation resolves, preserving FIFO order", async () => {
+    const gate = deferred<boolean>()
+    const s = new SseSynthesizer({
+      modelId: "gemini-4-neon-high",
+      promptEstimateTokens: 0,
+      displayMode: "native",
+      onToolObservation: () => gate.promise,
+      toolStartBarrierTimeoutMs: 500,
+    })
+    s.start()
+    s.onUpdate(toolCallFull({ sessionUpdate: "tool_call", toolCallId: "call_1", title: "run shell", status: "in_progress" }))
+    s.onUpdate({ sessionId: "s1", update: { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "post-tool thought" } } })
+    s.onUpdate({ sessionId: "s1", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "post-tool text" } } })
+
+    expect(s.chunks()).toHaveLength(0)
+
+    gate.resolve(true)
+    await s.flush()
+
+    const joined = s.chunks().join("")
+    const thoughtIdx = joined.indexOf("post-tool thought")
+    const textIdx = joined.indexOf("post-tool text")
+    expect(thoughtIdx).toBeGreaterThanOrEqual(0)
+    expect(textIdx).toBeGreaterThan(thoughtIdx)
+  })
+
+  it("releases independent tool-start gates in FIFO order without letting slow B block after-A", async () => {
+    const gateA = deferred<boolean>()
+    const gateB = deferred<boolean>()
+    const s = new SseSynthesizer({
+      modelId: "gemini-4-neon-high",
+      promptEstimateTokens: 0,
+      displayMode: "native",
+      onToolObservation: (obs) => (obs.toolCallId === "call_a" ? gateA.promise : gateB.promise),
+      toolStartBarrierTimeoutMs: 500,
+    })
+    s.start()
+    s.onUpdate(toolCallFull({ sessionUpdate: "tool_call", toolCallId: "call_a", title: "shell A", status: "in_progress" }))
+    s.onUpdate({ sessionId: "s1", update: { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "after-A" } } })
+    s.onUpdate(toolCallFull({ sessionUpdate: "tool_call", toolCallId: "call_b", title: "shell B", status: "in_progress" }))
+    s.onUpdate({ sessionId: "s1", update: { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "after-B" } } })
+
+    expect(s.chunks()).toHaveLength(0)
+
+    gateA.resolve(true)
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    const mid = s.chunks().join("")
+    expect(mid).toContain("after-A")
+    expect(mid).not.toContain("after-B")
+
+    gateB.resolve(true)
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    const done = s.chunks().join("")
+    expect(done.indexOf("after-A")).toBeLessThan(done.indexOf("after-B"))
+  })
+
+  it("keeps fallback narration for a later gate in FIFO order when it rejects before an earlier gate resolves", async () => {
+    const gateA = deferred<boolean>()
+    const gateB = deferred<boolean>()
+    const s = new SseSynthesizer({
+      modelId: "gemini-4-neon-high",
+      promptEstimateTokens: 0,
+      displayMode: "native",
+      onToolObservation: (obs) => (obs.toolCallId === "call_a" ? gateA.promise : gateB.promise),
+      toolStartBarrierTimeoutMs: 500,
+    })
+    s.start()
+    s.onUpdate(toolCallFull({ sessionUpdate: "tool_call", toolCallId: "call_a", title: "shell A", status: "in_progress" }))
+    s.onUpdate({ sessionId: "s1", update: { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "after-A" } } })
+    s.onUpdate(toolCallFull({ sessionUpdate: "tool_call", toolCallId: "call_b", title: "shell B", status: "in_progress" }))
+    s.onUpdate({ sessionId: "s1", update: { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "after-B" } } })
+
+    gateB.reject(new Error("rpc B down"))
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    expect(s.chunks()).toHaveLength(0)
+
+    gateA.resolve(true)
+    await s.flush()
+    const joined = s.chunks().join("")
+    const afterA = joined.indexOf("after-A")
+    const narrateB = joined.indexOf("[tool] shell B")
+    const afterB = joined.indexOf("after-B")
+    expect(afterA).toBeGreaterThanOrEqual(0)
+    expect(narrateB).toBeGreaterThan(afterA)
+    expect(afterB).toBeGreaterThan(narrateB)
+  })
+
+  it("releases the barrier on timeout without duplicating narration when the slow host later resolves true", async () => {
+    const gate = deferred<boolean>()
+    const s = new SseSynthesizer({
+      modelId: "gemini-4-neon-high",
+      promptEstimateTokens: 0,
+      displayMode: "native",
+      onToolObservation: () => gate.promise,
+      toolStartBarrierTimeoutMs: 20,
+    })
+    s.start()
+    s.onUpdate(toolCallFull({ sessionUpdate: "tool_call", toolCallId: "call_slow", title: "slow shell", status: "in_progress" }))
+    s.onUpdate({ sessionId: "s1", update: { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "after-slow" } } })
+
+    expect(s.chunks()).toHaveLength(0)
+    await new Promise((resolve) => setTimeout(resolve, 40))
+    expect(s.chunks().join("")).toContain("after-slow")
+    expect(s.chunks().join("")).not.toContain("[tool]")
+
+    // Host finishes late and displayed the native card: still zero narration.
+    gate.resolve(true)
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    expect(s.chunks().join("")).not.toContain("[tool]")
+  })
+
+  it("narrates fallback exactly once before releasing deferred chunks on false or rejection", async () => {
+    const gate = deferred<boolean>()
+    const s = new SseSynthesizer({
+      modelId: "gemini-4-neon-high",
+      promptEstimateTokens: 0,
+      displayMode: "native",
+      onToolObservation: () => gate.promise,
+      toolStartBarrierTimeoutMs: 500,
+    })
+    s.start()
+    s.onUpdate(toolCallFull({ sessionUpdate: "tool_call", toolCallId: "call_rej", title: "rejected shell", status: "in_progress" }))
+    s.onUpdate({ sessionId: "s1", update: { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "after-rej" } } })
+
+    gate.reject(new Error("rpc down"))
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    const joined = s.chunks().join("")
+    expect(joined.match(/\[tool\] rejected shell/g)).toHaveLength(1)
+    expect(joined.indexOf("[tool] rejected shell")).toBeLessThan(joined.indexOf("after-rej"))
+  })
+
+  it("defers onTurnDone STOP frame behind pending chunks and resolves flush() after STOP is buffered", async () => {
+    const gate = deferred<boolean>()
+    const s = new SseSynthesizer({
+      modelId: "gemini-4-neon-high",
+      promptEstimateTokens: 0,
+      displayMode: "native",
+      onToolObservation: () => gate.promise,
+      toolStartBarrierTimeoutMs: 500,
+    })
+    s.start()
+    s.onUpdate(toolCallFull({ sessionUpdate: "tool_call", toolCallId: "call_end", title: "final shell", status: "in_progress" }))
+    s.onUpdate({ sessionId: "s1", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "tail" } } })
+    s.onTurnDone({ stopReason: "end_turn" })
+
+    const flushed = s.flush()
+    expect(s.chunks()).toHaveLength(0)
+
+    gate.resolve(true)
+    await flushed
+
+    const joined = s.chunks().join("")
+    const tailIdx = joined.indexOf("tail")
+    const stopIdx = joined.indexOf('"finishReason":"STOP"')
+    expect(tailIdx).toBeGreaterThanOrEqual(0)
+    expect(stopIdx).toBeGreaterThan(tailIdx)
+  })
+
+  it("fail() flushes queued content frames immediately without waiting for barrier timeout", async () => {
+    const gate = deferred<boolean>()
+    const s = new SseSynthesizer({
+      modelId: "gemini-4-neon-high",
+      promptEstimateTokens: 0,
+      displayMode: "native",
+      onToolObservation: () => gate.promise,
+      toolStartBarrierTimeoutMs: 5000,
+    })
+    s.start()
+    s.onUpdate(toolCallFull({ sessionUpdate: "tool_call", toolCallId: "call_fail", title: "hanging shell", status: "in_progress" }))
+    s.onUpdate({ sessionId: "s1", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "before-fail" } } })
+    s.fail(new Error("boom"))
+
+    const joined = s.chunks().join("")
+    expect(joined.indexOf("before-fail")).toBeGreaterThanOrEqual(0)
+    expect(joined.indexOf("boom")).toBeGreaterThan(joined.indexOf("before-fail"))
+    expect(joined).toContain('"finishReason":"STOP"')
+
+    gate.resolve(false)
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    expect(s.chunks().join("")).not.toContain("[tool]")
+  })
+
+  it("does not gate SSE frames in narration mode even when onToolObservation is wired", () => {
+    const gate = deferred<boolean>()
+    const s = new SseSynthesizer({
+      modelId: "gemini-4-neon-high",
+      promptEstimateTokens: 0,
+      displayMode: "narration",
+      onToolObservation: () => gate.promise,
+      toolStartBarrierTimeoutMs: 500,
+    })
+    s.start()
+    s.onUpdate(toolCallFull({ sessionUpdate: "tool_call", toolCallId: "call_n", title: "shell", status: "in_progress" }))
+    s.onUpdate({ sessionId: "s1", update: { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "immediate" } } })
+
+    expect(s.chunks().join("")).toContain("immediate")
+  })
+
+  it("does not gate updates to already-started tool calls or id-less observations", async () => {
+    const first = deferred<boolean>()
+    const second = deferred<boolean>()
+    const s = new SseSynthesizer({
+      modelId: "gemini-4-neon-high",
+      promptEstimateTokens: 0,
+      displayMode: "native",
+      onToolObservation: (obs) => (obs.status === "completed" ? second.promise : first.promise),
+      toolStartBarrierTimeoutMs: 500,
+    })
+    s.start()
+    // Id-less tool call never gates.
+    s.onUpdate({ sessionId: "s1", update: { sessionUpdate: "tool_call", title: "no id", status: "execute" } })
+    s.onUpdate({ sessionId: "s1", update: { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "after-idless" } } })
+    expect(s.chunks().join("")).toContain("after-idless")
+
+    // First observation for call_1 gates until resolved.
+    s.onUpdate(toolCallFull({ sessionUpdate: "tool_call", toolCallId: "call_1", title: "shell", status: "in_progress" }))
+    first.resolve(true)
+    await s.flush()
+
+    // Subsequent completed update for call_1 stays non-blocking.
+    s.onUpdate(toolCallFull({ sessionUpdate: "tool_call_update", toolCallId: "call_1", title: "shell", status: "completed" }))
+    s.onUpdate({ sessionId: "s1", update: { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "after-complete" } } })
+    expect(s.chunks().join("")).toContain("after-complete")
+  })
+
+  it("keeps usage_update attribution synchronous and bypasses the visual barrier", async () => {
+    const gate = deferred<boolean>()
+    const s = new SseSynthesizer({
+      modelId: "gemini-4-neon-high",
+      promptEstimateTokens: 0,
+      displayMode: "native",
+      onToolObservation: () => gate.promise,
+      toolStartBarrierTimeoutMs: 500,
+    })
+    s.start()
+    s.markPromptWritten()
+    s.onUpdate(toolCallFull({ sessionUpdate: "tool_call", toolCallId: "call_u", title: "shell", status: "in_progress" }))
+    s.onUpdate({ sessionId: "s1", update: { sessionUpdate: "usage_update", used: 12345, size: 1000000 } })
+
+    expect(s.occupancy()).toEqual({ used: 12345, size: 1000000 })
+    expect(s.chunks().join("")).toContain('"promptTokenCount":12345')
+    gate.resolve(true)
+    await s.flush()
+  })
+
+  it("cancels pending barriers cleanly and ignores late callbacks from an earlier turn", async () => {
+    const gate = deferred<boolean>()
+    const s = new SseSynthesizer({
+      modelId: "gemini-4-neon-high",
+      promptEstimateTokens: 0,
+      displayMode: "native",
+      onToolObservation: () => gate.promise,
+      toolStartBarrierTimeoutMs: 500,
+    })
+    s.start()
+    const reader = s.stream().getReader()
+    s.onUpdate(toolCallFull({ sessionUpdate: "tool_call", toolCallId: "call_c", title: "shell", status: "in_progress" }))
+    s.onUpdate({ sessionId: "s1", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "dropped" } } })
+    await reader.cancel()
+
+    gate.resolve(false)
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    expect(s.chunks()).toHaveLength(0)
+
+    // Generation guard: late rejection from turn 1 must not pollute turn 2.
+    const oldGate = deferred<boolean>()
+    const s2 = new SseSynthesizer({
+      modelId: "gemini-4-neon-high",
+      promptEstimateTokens: 0,
+      displayMode: "native",
+      onToolObservation: () => oldGate.promise,
+      toolStartBarrierTimeoutMs: 500,
+    })
+    s2.start()
+    s2.onUpdate(toolCallFull({ sessionUpdate: "tool_call", toolCallId: "call_old", title: "old shell", status: "in_progress" }))
+    s2.start()
+    oldGate.reject(new Error("late failure"))
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    expect(s2.chunks()).toHaveLength(0)
+  })
+})

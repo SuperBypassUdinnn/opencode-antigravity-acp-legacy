@@ -239,6 +239,19 @@ exposes the tool-part capability; otherwise narration mode
 (`summary`/`full`/`off`) per `acp_tool_narration`. The mapping table affects
 display only and never forwards OpenCode tool definitions into agy.
 
+In native mode, `SseSynthesizer` gates subsequent text, reasoning, and final
+`STOP` SSE frames behind a bounded FIFO barrier (`250 ms` default) on the first
+observation of each tool call that carries a non-empty `toolCallId`/`id`, so
+post-tool chunks do not overtake `toolPart.start` on the host. Updates to
+already-started calls, id-less calls, narration mode (even when
+`onToolObservation` is wired for edit attribution or shadow subagents), and
+progressive `usage_update` frames bypass the barrier. A timeout only releases
+the FIFO gate; fallback narration runs strictly when the underlying
+`onToolObservation` promise resolves `false` or rejects, avoiding duplicate
+narration alongside a slow native tool card. Non-streaming callers await
+`flush()` after `onTurnDone()` before reading `chunks()`, and `fail()` cancels
+barrier timers and drains queued frames immediately.
+
 The mapping table emits the canonical TUI display names (`shell`, `read`,
 `write`, `edit`, `grep`, `glob`, `webfetch`, `websearch`, `subagent`,
 `todowrite`) and maps agy's PascalCase `rawInput` keys (`CommandLine`, `Path`,
