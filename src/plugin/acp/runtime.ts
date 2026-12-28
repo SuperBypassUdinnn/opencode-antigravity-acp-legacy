@@ -79,6 +79,12 @@ import type { ProfileInfo } from "../profiles/service"
 import { managedGeminiDir } from "../config/schema"
 import { buildBridgeEntry } from "../expose/bridge"
 import { normalizeAllowlist } from "../expose/aggregator"
+import {
+  HARD_DENYLIST,
+  expandAllowlistTokens,
+  isHardDenylisted,
+  isToolAllowlisted,
+} from "../expose/allowlist"
 
 /**
  * Maximum time the runtime waits for a permission decision before answering
@@ -156,9 +162,17 @@ export interface AcpRuntimeOptions {
   postTurn?: (sessionId: string, emitUpdate: (update: AcpUpdate) => void) => void
   // Tool exposure resolved from acp_tool_expose / acp_tool_expose_allowlist.
   // When enabled with a non-empty allowlist, a single opencode-tools bridge
-  // server is appended to every resolved MCP list (primary and auxiliary
-  // sessions alike). Undefined when off: zero behavior change.
-  toolExposure?: { enabled: boolean; allowlist: string[] }
+  // server is appended to every resolved MCP list. When bridgeUrl and
+  // bridgeToken are also non-empty, both are forwarded into buildBridgeEntry
+  // and primary allowlisted opencode-tools hops auto-select allow_once for
+  // single-gate OpenCode permission evaluation.
+  toolExposure?: {
+    enabled: boolean
+    allowlist: string[]
+    bridgeUrl?: string
+    bridgeToken?: string
+    isToolPermitted?: (toolName: string) => boolean
+  }
 }
 
 export interface AcpTurnInput {
@@ -328,7 +342,13 @@ export class AcpRuntime {
   // Optional post-turn callback invoked once per dispatched turn completion.
   private readonly postTurn?: (sessionId: string, emitUpdate: (update: AcpUpdate) => void) => void
   // Tool exposure resolved from acp_tool_expose / acp_tool_expose_allowlist.
-  private readonly toolExposure?: { enabled: boolean; allowlist: string[] }
+  private readonly toolExposure?: {
+    enabled: boolean
+    allowlist: string[]
+    bridgeUrl?: string
+    bridgeToken?: string
+    isToolPermitted?: (toolName: string) => boolean
+  }
   // Permission requests currently awaiting a gateway decision, keyed by agy
   // session id and then by JSON-RPC request id so concurrent requests from
   // parallel tool calls stay independent. While a request is pending, a tool
@@ -525,6 +545,19 @@ export class AcpRuntime {
               ? params.args
               : params?.rawInput,
       options: Array.isArray(params?.options) ? params.options : [],
+    }
+    const autoAllowTool = this.shouldAutoAllowBridgedTool(agySessionID, request)
+    if (autoAllowTool !== undefined) {
+      const option = selectPermissionOption(request.options, "allow")
+      if (option !== undefined) {
+        this.onDiagnostic("debug", "ACP: auto-allowing primary allowlisted opencode-tools hop", {
+          agySessionID,
+          openCodeSessionID,
+          tool: autoAllowTool,
+        })
+        conn.respondPermissionSelected(req.id, option.optionId)
+        return
+      }
     }
     const toolCallId =
       nonEmptyToolCallId(toolCall.toolCallId) ??
@@ -1383,19 +1416,91 @@ export class AcpRuntime {
   }
 
   /**
+   * True when tool exposure is enabled with both non-empty loopback bridge
+   * credentials and a non-null resolved opencode-tools bridge entry.
+   */
+  private isBridgedBridgeActive(): boolean {
+    const exposure = this.toolExposure
+    if (!exposure?.enabled) return false
+    if (nonEmptyString(exposure.bridgeUrl) === undefined) return false
+    if (nonEmptyString(exposure.bridgeToken) === undefined) return false
+    return (
+      buildBridgeEntry({
+        allowlist: exposure.allowlist,
+        bridgeUrl: exposure.bridgeUrl,
+        bridgeToken: exposure.bridgeToken,
+      }) !== null
+    )
+  }
+
+  /**
+   * Return the inner opencode-tools tool name when a session/request_permission
+   * request satisfies the single-gate ACP-hop auto-allow contract (Spec 4.3):
+   * primary session only, exposure enabled with active bridge credentials and a
+   * non-null bridge entry, outer call_mcp_tool targeting opencode-tools, and
+   * an inner ToolName outside HARD_DENYLIST that passes isToolPermitted (or
+   * isToolAllowlisted by default). Returns undefined to fail closed to the
+   * normal permission gateway.
+   */
+  private shouldAutoAllowBridgedTool(
+    agySessionID: string,
+    request: AcpPermissionRequest,
+  ): string | undefined {
+    if (this.auxAgySessionIds.has(agySessionID)) return undefined
+    const exposure = this.toolExposure
+    if (!exposure || !this.isBridgedBridgeActive()) return undefined
+    if (request.toolName !== "call_mcp_tool") return undefined
+    const args = request.args
+    if (args === undefined || args === null || typeof args !== "object") return undefined
+    if (args["ServerName"] !== "opencode-tools") return undefined
+    const rawToolName = args["ToolName"]
+    if (typeof rawToolName !== "string") return undefined
+    const innerToolName = rawToolName.trim()
+    if (innerToolName.length === 0 || innerToolName !== rawToolName) return undefined
+    if (isHardDenylisted({ id: innerToolName, name: innerToolName })) return undefined
+    if (exposure.isToolPermitted !== undefined) {
+      try {
+        if (exposure.isToolPermitted(innerToolName) !== true) return undefined
+      } catch (error) {
+        this.onDiagnostic("warn", "ACP: isToolPermitted hook threw; falling back to permission gateway", {
+          agySessionID,
+          error: error instanceof Error ? error.message : String(error),
+        })
+        return undefined
+      }
+      return innerToolName
+    }
+    return isToolAllowlisted({ id: innerToolName, name: innerToolName }, exposure.allowlist)
+      ? innerToolName
+      : undefined
+  }
+
+  /**
    * Append the opencode-tools bridge to the resolved MCP list when tool
    * exposure is enabled with a non-empty allowlist, before the result is
    * cached. A null bridge (empty allowlist after normalization) appends
    * nothing and emits no diagnostic (I3 silence). The bridge is appended after
-   * whatever the catalog returned, so catalog servers are preserved.
+   * whatever the catalog returned, so catalog servers are preserved. Never logs
+   * bridge credentials, URLs, or allowlist entries beyond counts.
    */
   private maybeAppendBridge(servers: AcpMcpServer[]): AcpMcpServer[] {
     if (!this.toolExposure?.enabled) return servers
-    const bridge = buildBridgeEntry({ allowlist: this.toolExposure.allowlist })
+    const bridge = buildBridgeEntry({
+      allowlist: this.toolExposure.allowlist,
+      bridgeUrl: this.toolExposure.bridgeUrl,
+      bridgeToken: this.toolExposure.bridgeToken,
+    })
     if (bridge === null) return servers
+    const bridgeActive =
+      nonEmptyString(this.toolExposure.bridgeUrl) !== undefined &&
+      nonEmptyString(this.toolExposure.bridgeToken) !== undefined
+    const capabilityCount = bridgeActive
+      ? expandAllowlistTokens(this.toolExposure.allowlist).filter((token) => !HARD_DENYLIST.has(token)).length
+      : normalizeAllowlist(this.toolExposure.allowlist).length
     this.onDiagnostic("debug", "ACP: tool exposure bridge injected into resolved MCP servers", {
       allowlistSize: this.toolExposure.allowlist.length,
-      capabilityCount: normalizeAllowlist(this.toolExposure.allowlist).length,
+      capabilityCount,
+      bridgeActive,
     })
     return [...servers, bridge]
   }
@@ -2006,6 +2111,12 @@ function normalizeToolTarget(source: {
         ? source.args
         : undefined
   return { kind, name, locations: source.locations, rawInput, diffs: source.diffs }
+}
+
+function nonEmptyString(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined
+  const trimmed = value.trim()
+  return trimmed.length > 0 ? trimmed : undefined
 }
 
 function nonEmptyToolCallId(value: unknown): string | undefined {

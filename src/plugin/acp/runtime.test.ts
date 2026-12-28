@@ -179,7 +179,13 @@ function buildRuntime(
     auxGeminiDir?: string
     deid?: (systemPrompt: string | undefined, contents: GeminiContent[]) => { systemPrompt: string | undefined; contents: GeminiContent[] }
     postTurn?: (sessionId: string, emitUpdate: (update: AcpUpdate) => void) => void
-    toolExposure?: { enabled: boolean; allowlist: string[] }
+    toolExposure?: {
+      enabled: boolean
+      allowlist: string[]
+      bridgeUrl?: string
+      bridgeToken?: string
+      isToolPermitted?: (toolName: string) => boolean
+    }
   }> = {},
 ): AcpRuntime {
   return new AcpRuntime({
@@ -2557,6 +2563,357 @@ describe("Tool exposure wiring", () => {
     expect(servers).toEqual([...userServers, bridgeEntry(servers)!])
     expect(servers.filter((server) => server.name === "user-mcp")).toEqual(userServers)
     expect(servers.filter((server) => server.name === "opencode-tools")).toHaveLength(1)
+  })
+
+  it("forwards bridgeUrl and bridgeToken into opencode-tools env without leaking secrets in diagnostics", async () => {
+    const { fake, writeSpy } = spawnSpy("pong")
+    const bridgeUrl = "http://127.0.0.1:43210"
+    const bridgeToken = "secret-bridge-token-value"
+    const diagnostics: Array<{ message: string; fields?: Record<string, unknown> }> = []
+    const runtime = buildRuntime(fake, {
+      mcp: emptyCatalog(),
+      toolExposure: {
+        enabled: true,
+        allowlist: ["preset:v1", "shell"],
+        bridgeUrl,
+        bridgeToken,
+      },
+      onDiagnostic: (_level, message, fields) => diagnostics.push({ message, fields }),
+    })
+    try {
+      await runtime.startTurn({ key, modelId, contents }, { onUpdate: () => undefined })
+      await runtime.dispose()
+    } catch {
+      await runtime.dispose().catch(() => undefined)
+    }
+    const servers = resolvedFromWrites(writeSpy.mock.calls.map((call) => String(call[0])))
+    const bridge = bridgeEntry(servers)
+    expect(bridge).toBeDefined()
+    const envMap = new Map((bridge!.env ?? []).map((entry) => [entry.name, entry.value]))
+    expect(envMap.get("ACP_TOOL_BRIDGE_URL")).toBe(bridgeUrl)
+    expect(envMap.get("ACP_TOOL_BRIDGE_TOKEN")).toBe(bridgeToken)
+    const allowlistEnv = envMap.get("ACP_TOOL_EXPOSE_ALLOWLIST") ?? ""
+    expect(allowlistEnv.split(",")).toContain("subagent")
+    expect(allowlistEnv.split(",")).not.toContain("shell")
+
+    const bridgeDiag = diagnostics.find((entry) => entry.message.includes("bridge injected"))
+    expect(bridgeDiag).toBeDefined()
+    const serialized = JSON.stringify(diagnostics)
+    expect(serialized).not.toContain(bridgeToken)
+    expect(serialized).not.toContain(bridgeUrl)
+    expect(serialized).not.toContain("subagent")
+    expect(bridgeDiag!.fields?.capabilityCount).toBe(allowlistEnv.split(",").length)
+  })
+})
+
+describe("Single-gate auto-allow for opencode-tools hop", () => {
+  const bridgeUrl = "http://127.0.0.1:43210"
+  const bridgeToken = "secret-hop-token"
+  const baseOptions = [
+    { optionId: "allow", name: "Allow", kind: "allow_once" },
+    { optionId: "deny", name: "Deny", kind: "reject_once" },
+  ]
+  const opencodeCallParams = (toolName: string, extra?: Record<string, unknown>) => ({
+    toolName: "call_mcp_tool",
+    args: { ServerName: "opencode-tools", ToolName: toolName, ...extra },
+    options: baseOptions,
+  })
+
+  it("auto-allows primary session with active bridge and permitted opencode-tools ToolName without calling permission.request", async () => {
+    const gatewayRequest = vi.fn().mockResolvedValue("deny" as const)
+    const diagnostics: Array<{ message: string; fields?: Record<string, unknown> }> = []
+    const { fake } = spawnSpy("tool-allow", {
+      permissionParams: opencodeCallParams("subagent", { Arguments: { secretArg: "must-not-log" } }),
+    })
+    const runtime = buildRuntime(fake, {
+      permission: { request: gatewayRequest } as unknown as PermissionGateway,
+      toolExposure: { enabled: true, allowlist: ["subagent"], bridgeUrl, bridgeToken },
+      onDiagnostic: (_level, message, fields) => diagnostics.push({ message, fields }),
+    })
+    const sink = { onUpdate: (_update: AcpUpdate): void => {} }
+    try {
+      const outcome = await (await runtime.startTurn({ key, modelId, contents }, sink)).done
+      expect(outcome.result?.stopReason).toBe("end_turn")
+      expect(gatewayRequest).not.toHaveBeenCalled()
+      expect(fake.permissionResults).toEqual([{ outcome: { outcome: "selected", optionId: "allow" } }])
+      const serialized = JSON.stringify(diagnostics)
+      expect(serialized).not.toContain(bridgeToken)
+      expect(serialized).not.toContain("must-not-log")
+    } finally {
+      await runtime.dispose()
+    }
+  })
+
+  it("auto-allows exact subagent under preset:v1 when no isToolPermitted hook is provided", async () => {
+    const gatewayRequest = vi.fn().mockResolvedValue("deny" as const)
+    const { fake } = spawnSpy("tool-allow", {
+      permissionParams: opencodeCallParams("subagent"),
+    })
+    const runtime = buildRuntime(fake, {
+      permission: { request: gatewayRequest } as unknown as PermissionGateway,
+      toolExposure: { enabled: true, allowlist: ["preset:v1"], bridgeUrl, bridgeToken },
+    })
+    const sink = { onUpdate: (_update: AcpUpdate): void => {} }
+    try {
+      const outcome = await (await runtime.startTurn({ key, modelId, contents }, sink)).done
+      expect(outcome.result?.stopReason).toBe("end_turn")
+      expect(gatewayRequest).not.toHaveBeenCalled()
+      expect(fake.permissionResults).toEqual([{ outcome: { outcome: "selected", optionId: "allow" } }])
+    } finally {
+      await runtime.dispose()
+    }
+  })
+
+  it("routes non-bridge MCP server calls through permission.request", async () => {
+    const gatewayRequest = vi.fn().mockResolvedValue("deny" as const)
+    const { fake } = spawnSpy("tool-allow", {
+      permissionParams: {
+        toolName: "call_mcp_tool",
+        args: { ServerName: "codegraph", ToolName: "codegraph_explore" },
+        options: baseOptions,
+      },
+    })
+    const runtime = buildRuntime(fake, {
+      permission: { request: gatewayRequest } as unknown as PermissionGateway,
+      toolExposure: { enabled: true, allowlist: ["preset:v1"], bridgeUrl, bridgeToken },
+    })
+    const sink = { onUpdate: (_update: AcpUpdate): void => {} }
+    try {
+      const outcome = await (await runtime.startTurn({ key, modelId, contents }, sink)).done
+      expect(outcome.result?.stopReason).toBe("permission_denied")
+      expect(gatewayRequest).toHaveBeenCalledTimes(1)
+      expect(fake.permissionResults).toEqual([{ outcome: { outcome: "selected", optionId: "deny" } }])
+    } finally {
+      await runtime.dispose()
+    }
+  })
+
+  it("does not auto-allow hard-denylisted ToolName even if explicitly allowlisted", async () => {
+    const gatewayRequest = vi.fn().mockResolvedValue("deny" as const)
+    const { fake } = spawnSpy("tool-allow", {
+      permissionParams: opencodeCallParams("shell"),
+    })
+    const runtime = buildRuntime(fake, {
+      permission: { request: gatewayRequest } as unknown as PermissionGateway,
+      toolExposure: { enabled: true, allowlist: ["subagent", "shell"], bridgeUrl, bridgeToken },
+    })
+    const sink = { onUpdate: (_update: AcpUpdate): void => {} }
+    try {
+      const outcome = await (await runtime.startTurn({ key, modelId, contents }, sink)).done
+      expect(outcome.result?.stopReason).toBe("permission_denied")
+      expect(gatewayRequest).toHaveBeenCalledTimes(1)
+    } finally {
+      await runtime.dispose()
+    }
+  })
+
+  it("does not auto-allow hard-denylisted ToolName even when isToolPermitted returns true", async () => {
+    const gatewayRequest = vi.fn().mockResolvedValue("deny" as const)
+    const isToolPermitted = vi.fn().mockReturnValue(true)
+    const { fake } = spawnSpy("tool-allow", {
+      permissionParams: opencodeCallParams("shell"),
+    })
+    const runtime = buildRuntime(fake, {
+      permission: { request: gatewayRequest } as unknown as PermissionGateway,
+      toolExposure: { enabled: true, allowlist: ["preset:v1"], bridgeUrl, bridgeToken, isToolPermitted },
+    })
+    const sink = { onUpdate: (_update: AcpUpdate): void => {} }
+    try {
+      const outcome = await (await runtime.startTurn({ key, modelId, contents }, sink)).done
+      expect(outcome.result?.stopReason).toBe("permission_denied")
+      expect(gatewayRequest).toHaveBeenCalledTimes(1)
+      expect(isToolPermitted).not.toHaveBeenCalled()
+    } finally {
+      await runtime.dispose()
+    }
+  })
+
+  it("routes non-allowlisted opencode-tools ToolName through permission.request", async () => {
+    const gatewayRequest = vi.fn().mockResolvedValue("deny" as const)
+    const { fake } = spawnSpy("tool-allow", {
+      permissionParams: opencodeCallParams("skill"),
+    })
+    const runtime = buildRuntime(fake, {
+      permission: { request: gatewayRequest } as unknown as PermissionGateway,
+      toolExposure: { enabled: true, allowlist: ["subagent"], bridgeUrl, bridgeToken },
+    })
+    const sink = { onUpdate: (_update: AcpUpdate): void => {} }
+    try {
+      const outcome = await (await runtime.startTurn({ key, modelId, contents }, sink)).done
+      expect(outcome.result?.stopReason).toBe("permission_denied")
+      expect(gatewayRequest).toHaveBeenCalledTimes(1)
+    } finally {
+      await runtime.dispose()
+    }
+  })
+
+  it("respects isToolPermitted hook true/false and fails closed when it throws", async () => {
+    const allowGateway = vi.fn().mockResolvedValue("deny" as const)
+    const allowHook = vi.fn((toolName: string) => toolName === "worktree_worktree_status")
+    const allowCase = spawnSpy("tool-allow", {
+      permissionParams: opencodeCallParams("worktree_worktree_status"),
+    })
+    const allowRuntime = buildRuntime(allowCase.fake, {
+      permission: { request: allowGateway } as unknown as PermissionGateway,
+      toolExposure: {
+        enabled: true,
+        allowlist: ["preset:v1"],
+        bridgeUrl,
+        bridgeToken,
+        isToolPermitted: allowHook,
+      },
+    })
+    try {
+      const outcome = await (await allowRuntime.startTurn({ key, modelId, contents }, { onUpdate: () => {} })).done
+      expect(outcome.result?.stopReason).toBe("end_turn")
+      expect(allowHook).toHaveBeenCalledWith("worktree_worktree_status")
+      expect(allowGateway).not.toHaveBeenCalled()
+    } finally {
+      await allowRuntime.dispose()
+    }
+
+    const denyGateway = vi.fn().mockResolvedValue("deny" as const)
+    const denyHook = vi.fn().mockReturnValue(false)
+    const denyCase = spawnSpy("tool-allow", {
+      permissionParams: opencodeCallParams("subagent"),
+    })
+    const denyRuntime = buildRuntime(denyCase.fake, {
+      permission: { request: denyGateway } as unknown as PermissionGateway,
+      toolExposure: {
+        enabled: true,
+        allowlist: ["preset:v1"],
+        bridgeUrl,
+        bridgeToken,
+        isToolPermitted: denyHook,
+      },
+    })
+    try {
+      const outcome = await (await denyRuntime.startTurn({ key, modelId, contents }, { onUpdate: () => {} })).done
+      expect(outcome.result?.stopReason).toBe("permission_denied")
+      expect(denyHook).toHaveBeenCalledWith("subagent")
+      expect(denyGateway).toHaveBeenCalledTimes(1)
+    } finally {
+      await denyRuntime.dispose()
+    }
+
+    const throwGateway = vi.fn().mockResolvedValue("deny" as const)
+    const throwHook = vi.fn(() => {
+      throw new Error("hook boom")
+    })
+    const throwCase = spawnSpy("tool-allow", {
+      permissionParams: opencodeCallParams("subagent"),
+    })
+    const throwRuntime = buildRuntime(throwCase.fake, {
+      permission: { request: throwGateway } as unknown as PermissionGateway,
+      toolExposure: {
+        enabled: true,
+        allowlist: ["preset:v1"],
+        bridgeUrl,
+        bridgeToken,
+        isToolPermitted: throwHook,
+      },
+    })
+    try {
+      const outcome = await (await throwRuntime.startTurn({ key, modelId, contents }, { onUpdate: () => {} })).done
+      expect(outcome.result?.stopReason).toBe("permission_denied")
+      expect(throwGateway).toHaveBeenCalledTimes(1)
+    } finally {
+      await throwRuntime.dispose()
+    }
+  })
+
+  it("never auto-allows auxiliary sessions even when bridge is active and ToolName is permitted", async () => {
+    const auxGeminiDir = mkdtempSync(join(tmpdir(), "agy-acp-aux-hop-"))
+    const primaryFake = createFakeAgy("pong", { sessionCount: 2, distinctSessionIds: true })
+    const auxFake = createFakeAgy("tool-allow", {
+      sessionCount: 2,
+      distinctSessionIds: true,
+      permissionSessionId: "fake-session-1",
+      permissionParams: opencodeCallParams("subagent"),
+    })
+    let spawnIndex = 0
+    const spawnProcess: SpawnAcpProcess = () => {
+      const fake = spawnIndex === 0 ? primaryFake : auxFake
+      spawnIndex++
+      return fake
+    }
+    const gatewayRequest = vi.fn().mockResolvedValue("allow" as const)
+    const profile: ProfileInfo = {
+      id: "alpha",
+      home: "/state/profiles/alpha/home",
+      builtin: false,
+      ownership: "plugin",
+      currentDefault: false,
+    }
+    const runtime = buildRuntime(createFakeAgy("pong"), {
+      spawnProcess,
+      store: memoryStore(),
+      auxiliaryTools: { prepare: async (): Promise<void> => undefined },
+      auxGeminiDir,
+      permission: { request: gatewayRequest } as unknown as PermissionGateway,
+      toolExposure: { enabled: true, allowlist: ["subagent"], bridgeUrl, bridgeToken },
+    })
+    const sink = { onUpdate: (_update: AcpUpdate): void => {} }
+    const auxKey: AcpSessionKey = { kind: "aux", openCodeSessionID: "ses_1", requestKind: "title" }
+    try {
+      await (await runtime.startTurn({ key, modelId, contents, profile }, sink)).done
+      await (await runtime.startTurn({ key: auxKey, modelId, contents, profile }, sink)).done
+      expect(auxFake.permissionResults).toEqual([{ outcome: { outcome: "cancelled" } }])
+      expect(gatewayRequest).not.toHaveBeenCalled()
+    } finally {
+      await runtime.dispose()
+      rmSync(auxGeminiDir, { recursive: true, force: true })
+    }
+  })
+
+  it.each([
+    { label: "enabled with no bridge credentials", toolExposure: { enabled: true, allowlist: ["subagent"] } },
+    { label: "disabled with bridge credentials", toolExposure: { enabled: false, allowlist: ["subagent"], bridgeUrl, bridgeToken } },
+    { label: "partial credentials (bridgeUrl only)", toolExposure: { enabled: true, allowlist: ["subagent"], bridgeUrl } },
+    { label: "partial credentials (bridgeToken only)", toolExposure: { enabled: true, allowlist: ["subagent"], bridgeToken } },
+    { label: "empty allowlist with bridge credentials", toolExposure: { enabled: true, allowlist: [], bridgeUrl, bridgeToken } },
+  ])("routes to permission.request when bridge is inactive: $label", async ({ toolExposure }) => {
+    const gatewayRequest = vi.fn().mockResolvedValue("deny" as const)
+    const { fake } = spawnSpy("tool-allow", {
+      permissionParams: opencodeCallParams("subagent"),
+    })
+    const runtime = buildRuntime(fake, {
+      permission: { request: gatewayRequest } as unknown as PermissionGateway,
+      toolExposure,
+    })
+    try {
+      const outcome = await (await runtime.startTurn({ key, modelId, contents }, { onUpdate: () => {} })).done
+      expect(outcome.result?.stopReason).toBe("permission_denied")
+      expect(gatewayRequest).toHaveBeenCalledTimes(1)
+    } finally {
+      await runtime.dispose()
+    }
+  })
+
+  it("falls through to permission.request when no allow_once option is offered", async () => {
+    const gatewayRequest = vi.fn().mockResolvedValue("deny" as const)
+    const { fake } = spawnSpy("tool-allow", {
+      permissionParams: {
+        toolName: "call_mcp_tool",
+        args: { ServerName: "opencode-tools", ToolName: "subagent" },
+        options: [
+          { optionId: "always", name: "Always Allow", kind: "allow_always" },
+          { optionId: "deny", name: "Deny", kind: "reject_once" },
+        ],
+      },
+    })
+    const runtime = buildRuntime(fake, {
+      permission: { request: gatewayRequest } as unknown as PermissionGateway,
+      toolExposure: { enabled: true, allowlist: ["subagent"], bridgeUrl, bridgeToken },
+    })
+    try {
+      const outcome = await (await runtime.startTurn({ key, modelId, contents }, { onUpdate: () => {} })).done
+      expect(outcome.result?.stopReason).toBe("permission_denied")
+      expect(gatewayRequest).toHaveBeenCalledTimes(1)
+      expect(fake.permissionResults).toEqual([{ outcome: { outcome: "selected", optionId: "deny" } }])
+    } finally {
+      await runtime.dispose()
+    }
   })
 })
 
