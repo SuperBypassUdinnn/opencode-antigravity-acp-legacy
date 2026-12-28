@@ -43,7 +43,7 @@ src/
 └── plugin/
     ├── acp/
     │   ├── agent-presence.ts        # agy CLI presence/version probe
-    │   ├── agy-overlay.ts           # system prompt overlay text
+    │   ├── agy-overlay.ts           # dynamic hybrid subagent overlay builder (Modes A/B)
     │   ├── aux-guard.ts             # S7 auxiliary tool execution guard
     │   ├── catalog.ts               # static ACP model catalog (agy 1.6.0 verified)
     │   ├── child-registry.ts        # process-global cap on agy acp children
