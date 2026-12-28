@@ -374,6 +374,14 @@ describe("AntigravityV2Plugin ACP-only setup", () => {
     expect(adapter.models.get("gemini-4-neon")?.limit).toEqual({ context: 1_048_576, output: 262_144 })
   })
 
+  it("advertises pdf input capability alongside text and image on ACP models", async () => {
+    const adapter = await host()
+    for (const modelInfo of groupAcpModelFamilies(ACP_STATIC_CATALOG)) {
+      const model = adapter.models.get(modelInfo.modelId)
+      expect(model?.capabilities.input).toEqual(expect.arrayContaining(["text", "image", "pdf"]))
+    }
+  })
+
   it("registers tiered variants for family models", async () => {
     const adapter = await host()
     const neon = adapter.models.get("gemini-4-neon")

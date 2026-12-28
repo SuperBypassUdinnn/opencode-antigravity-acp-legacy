@@ -192,8 +192,11 @@ surviving prefix) instead of ACP `session/fork`, so reverted turns never leak
 from the old session tip. Non-image `inlineData` attachments (such as
 `application/pdf`) are encoded as ACP `{ type: "resource", resource: { uri,
 mimeType, blob } }` embedded blobs while `image/*` stays `{ type: "image" }`;
-oversized `resource` blobs are dropped whole during bounded prefix replay
-rather than truncated into invalid partial payloads.
+registered `antigravity-acp` models advertise `"pdf"` alongside `"text"` and
+`"image"` in `capabilities.input` so OpenCode Core forwards PDF bytes instead
+of replacing them with an unsupported-input error message. Oversized `resource`
+blobs are dropped whole during bounded prefix replay rather than truncated
+into invalid partial payloads.
 
 A new or changed OpenCode compaction checkpoint at `contents[0]` produces
 `freshCompaction`: the runtime establishes a fresh agy session, sends the full

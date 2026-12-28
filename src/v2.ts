@@ -522,10 +522,18 @@ export const AntigravityV2Plugin = Plugin.define({
         const id = String(Model.ID.make(modelInfo.modelId))
         const representative = acpRepresentativeWireId(modelInfo)
         editor.models.update(ACP_PROVIDER_ID, id, (model) => {
-          Object.assign(model, structuredClone(Model.Info.default(acpProviderID, Model.ID.make(modelInfo.modelId))), {
+          const defaultModel = structuredClone(Model.Info.default(acpProviderID, Model.ID.make(modelInfo.modelId)))
+          const input = defaultModel.capabilities.input.includes("pdf")
+            ? defaultModel.capabilities.input
+            : [...defaultModel.capabilities.input, "pdf"]
+          Object.assign(model, defaultModel, {
             name: modelInfo.name,
             enabled: !acpDisabled,
             package: GOOGLE_PACKAGE,
+            capabilities: {
+              ...defaultModel.capabilities,
+              input,
+            },
             limit: acpModelLimits(representative),
             ...(modelInfo.tiers.length > 0
               ? {
