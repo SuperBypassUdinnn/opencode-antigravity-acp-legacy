@@ -32,6 +32,9 @@ function decodeRecord(
     agySessionID: record.agySessionID,
     modelID: record.modelID ?? "",
     fingerprints: Array.isArray(record.fingerprints) ? record.fingerprints : [],
+    ...(record.fingerprintVersion === 1 || record.fingerprintVersion === 2
+      ? { fingerprintVersion: record.fingerprintVersion }
+      : {}),
     mcpServers: Array.isArray(record.mcpServers) ? record.mcpServers : [],
     mcpSignature: record.mcpSignature ?? "",
     updatedAt: record.updatedAt ?? new Date(0).toISOString(),

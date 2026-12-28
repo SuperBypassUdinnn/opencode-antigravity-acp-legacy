@@ -41,6 +41,16 @@ describe("opencode session store", () => {
     expect(await store.load("primary:ses_abc")).toEqual(record)
   })
 
+  it("preserves fingerprintVersion when persisted and omits it on legacy records", async () => {
+    const v2Record: AcpSessionRecord = { ...record, keyID: "primary:ses_v2", fingerprintVersion: 2 }
+    await store.save(v2Record)
+    expect(await store.load("primary:ses_v2")).toEqual(v2Record)
+
+    await store.save({ ...record, keyID: "primary:ses_legacy_fp" })
+    const loaded = await store.load("primary:ses_legacy_fp")
+    expect(loaded?.fingerprintVersion).toBeUndefined()
+  })
+
   it("returns undefined for an unknown key", async () => {
     expect(await store.load("primary:ses_missing")).toBeUndefined()
   })

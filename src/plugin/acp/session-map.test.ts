@@ -12,7 +12,13 @@ import {
   COMPACTION_CHECKPOINT_TAG,
   contentFingerprint,
   geminiPartsToAcpBlocks,
+  hasSerializablePart,
   isCompactionCheckpoint,
+  legacyContentFingerprint,
+  TOOL_CALL_TAG,
+  TOOL_FILE_TAG,
+  TOOL_PART_TAG,
+  TOOL_RESULT_TAG,
   type GeminiContent,
   type GeminiPart,
   type TurnPlan,
@@ -53,6 +59,33 @@ describe("contentFingerprint", () => {
       contentFingerprint({ role: "user", parts: [image("image/png", "abd")] }),
     )
   })
+
+  it("matches legacyContentFingerprint for text/image-only content and differentiates tool parts", () => {
+    expect(contentFingerprint(u1)).toBe(legacyContentFingerprint(u1))
+    expect(contentFingerprint({ role: "user", parts: [image("image/png", "abc")] })).toBe(
+      legacyContentFingerprint({ role: "user", parts: [image("image/png", "abc")] }),
+    )
+    const callA: GeminiContent = {
+      role: "model",
+      parts: [{ functionCall: { id: "c1", name: "read", args: { path: "a.ts" } } }],
+    }
+    const callB: GeminiContent = {
+      role: "model",
+      parts: [{ functionCall: { id: "c1", name: "read", args: { path: "b.ts" } } }],
+    }
+    const callASigned: GeminiContent = {
+      role: "model",
+      parts: [
+        {
+          functionCall: { id: "c1", name: "read", args: { path: "a.ts" } },
+          thoughtSignature: "skip_thought_signature_validator",
+        },
+      ],
+    }
+    expect(contentFingerprint(callA)).not.toBe(contentFingerprint(callB))
+    expect(contentFingerprint(callA)).toBe(contentFingerprint(callASigned))
+    expect(legacyContentFingerprint(callA)).toBe(legacyContentFingerprint(callB))
+  })
 })
 
 describe("geminiPartsToAcpBlocks", () => {
@@ -64,10 +97,77 @@ describe("geminiPartsToAcpBlocks", () => {
     expect(geminiPartsToAcpBlocks([image("image/png", "abc")])).toEqual([{ type: "image", data: "abc", mimeType: "image/png" }])
   })
 
-  it("skips parts with neither text nor inlineData", () => {
-    expect(geminiPartsToAcpBlocks([text("hi"), {}, image("image/png", "abc"), {}])).toEqual([
+  it("skips empty and reasoning-metadata-only parts", () => {
+    expect(
+      geminiPartsToAcpBlocks([
+        text("hi"),
+        {},
+        { text: undefined },
+        { thought: true },
+        { thoughtSignature: "sig" },
+        image("image/png", "abc"),
+        {},
+      ]),
+    ).toEqual([
       { type: "text", text: "hi" },
       { type: "image", data: "abc", mimeType: "image/png" },
+    ])
+    expect(hasSerializablePart({})).toBe(false)
+    expect(hasSerializablePart({ thought: true })).toBe(false)
+    expect(hasSerializablePart({ text: undefined })).toBe(false)
+  })
+
+  it("serializes functionCall, functionResponse, fileData, and unknown parts into text blocks", () => {
+    const unknownPart = { executableCode: { language: "PYTHON", code: "1 + 1" } } as unknown as GeminiPart
+    const out = geminiPartsToAcpBlocks([
+      { functionCall: { id: "call_1", name: "read_file", args: { path: "src/index.ts" } } },
+      {
+        functionResponse: {
+          id: "call_1",
+          name: "read_file",
+          response: { content: "export {}" },
+        },
+      },
+      { fileData: { mimeType: "application/pdf", fileUri: "gs://bucket/spec.pdf" } },
+      unknownPart,
+    ])
+    expect(out).toEqual([
+      {
+        type: "text",
+        text: `${TOOL_CALL_TAG}{"id":"call_1","name":"read_file","args":{"path":"src/index.ts"}}`,
+      },
+      {
+        type: "text",
+        text: `${TOOL_RESULT_TAG}{"id":"call_1","name":"read_file","response":{"content":"export {}"}}`,
+      },
+      {
+        type: "text",
+        text: `${TOOL_FILE_TAG}{"mimeType":"application/pdf","fileUri":"gs://bucket/spec.pdf"}`,
+      },
+      {
+        type: "text",
+        text: `${TOOL_PART_TAG}{"executableCode":{"language":"PYTHON","code":"1 + 1"}}`,
+      },
+    ])
+  })
+
+  it("emits nested inlineData media inside functionResponse as separate image blocks without dumping base64 into JSON", () => {
+    const out = geminiPartsToAcpBlocks([
+      {
+        functionResponse: {
+          id: "call_img",
+          name: "screenshot",
+          response: { content: "captured" },
+          parts: [{ inlineData: { mimeType: "image/png", data: "BASE64DATA" } }],
+        },
+      },
+    ])
+    expect(out).toEqual([
+      {
+        type: "text",
+        text: `${TOOL_RESULT_TAG}{"id":"call_img","name":"screenshot","response":{"content":"captured"}}`,
+      },
+      { type: "image", mimeType: "image/png", data: "BASE64DATA" },
     ])
   })
 })
@@ -203,8 +303,62 @@ describe("AcpSessionMap lifecycle", () => {
       agySessionId: "agy-6",
       fingerprints: [contentFingerprint(u1), contentFingerprint(a1)],
       modelId: "gemini-2.5",
+      fingerprintVersion: 2,
     })
     expect(map.get("missing")).toBeUndefined()
+  })
+
+  it("restored legacy (v1) mapping with tool history keeps delta LCP without spurious fork", () => {
+    const map = new AcpSessionMap()
+    const toolCallMsg: GeminiContent = {
+      role: "model",
+      parts: [{ functionCall: { id: "c1", name: "bash", args: { cmd: "ls" } } }],
+    }
+    const toolResultMsg: GeminiContent = {
+      role: "user",
+      parts: [{ functionResponse: { id: "c1", name: "bash", response: { content: "file.txt" } } }],
+    }
+    const legacyStored = [u1, toolCallMsg, toolResultMsg].map(legacyContentFingerprint)
+    map.restore("legacy-1", "agy-legacy", "gemini-4-neon", legacyStored)
+
+    const plan = map.planTurn("legacy-1", [u1, toolCallMsg, toolResultMsg, u2])
+    const delta = expectPlanKind(plan, "delta")
+    expect(delta.sentCount).toBe(3)
+    expect(delta.promptBlocks).toEqual(blocks("u2"))
+
+    map.commitDelta("legacy-1", map.get("legacy-1")!, [u2])
+    expect(map.get("legacy-1")?.fingerprintVersion).toBe(1)
+    expect(map.get("legacy-1")?.fingerprints).toEqual([...legacyStored, legacyContentFingerprint(u2)])
+  })
+
+  it("v2 mapping preserves tool history on first turn and detects tool-result divergence", () => {
+    const map = new AcpSessionMap()
+    const toolCallMsg: GeminiContent = {
+      role: "model",
+      parts: [{ functionCall: { id: "c1", name: "bash", args: { cmd: "ls" } } }],
+    }
+    const toolResultA: GeminiContent = {
+      role: "user",
+      parts: [{ functionResponse: { id: "c1", name: "bash", response: { content: "a.txt" } } }],
+    }
+    const toolResultB: GeminiContent = {
+      role: "user",
+      parts: [{ functionResponse: { id: "c1", name: "bash", response: { content: "b.txt" } } }],
+    }
+    const first = expectPlanKind(map.planTurn("v2-1", [u1, toolCallMsg, toolResultA]), "delta")
+    expect(first.promptBlocks).toEqual([
+      { type: "text", text: "u1" },
+      { type: "text", text: `${TOOL_CALL_TAG}{"id":"c1","name":"bash","args":{"cmd":"ls"}}` },
+      { type: "text", text: `${TOOL_RESULT_TAG}{"id":"c1","name":"bash","response":{"content":"a.txt"}}` },
+    ])
+
+    map.commitFresh("v2-1", "agy-v2", "gemini-4-neon", [u1, toolCallMsg, toolResultA])
+    const forked = expectPlanKind(map.planTurn("v2-1", [u1, toolCallMsg, toolResultB, u2]), "forkAndContinue")
+    expect(forked.forkFrom).toBe("agy-v2")
+    expect(forked.promptBlocks).toEqual([
+      { type: "text", text: `${TOOL_RESULT_TAG}{"id":"c1","name":"bash","response":{"content":"b.txt"}}` },
+      { type: "text", text: "u2" },
+    ])
   })
 
   it("commitDelta stores the mapped session and advances fingerprints", () => {

@@ -8,6 +8,7 @@ import type { GeminiContent } from "./session-map"
 import {
   PROMPT_CHARS_PER_TOKEN,
   PROMPT_TOKENS_PER_IMAGE,
+  clampOccupancyPromptTokens,
   estimatePromptTokens,
   resolveTurnUsage,
 } from "./turn-usage"
@@ -88,6 +89,40 @@ describe("turn-usage", () => {
     expect(out.promptTokens).toBe(281_507)
     expect(out.cachedContentTokens).toBe(281_507)
     expect(out.totalTokens).toBe(281_507 + 39_420 + 7_853)
+  })
+
+  it("counts serialized tool parts and nested functionResponse images in estimatePromptTokens", () => {
+    const contents: GeminiContent[] = [
+      {
+        role: "model",
+        parts: [{ functionCall: { id: "c1", name: "read", args: { path: "a.ts" } } }],
+      },
+      {
+        role: "user",
+        parts: [
+          {
+            functionResponse: {
+              id: "c1",
+              name: "read",
+              response: { content: "ok" },
+              parts: [{ inlineData: { mimeType: "image/png", data: "x".repeat(4000) } }],
+            },
+          },
+        ],
+      },
+    ]
+    const estimated = estimatePromptTokens(undefined, contents)
+    expect(estimated).toBeGreaterThan(PROMPT_TOKENS_PER_IMAGE)
+    expect(estimated).toBeLessThan(PROMPT_TOKENS_PER_IMAGE + 100)
+  })
+
+  it("clampOccupancyPromptTokens bounds positive occupancy to the model base window", () => {
+    expect(clampOccupancyPromptTokens("gemini-helium-high", 400_000)).toBe(400_000)
+    expect(clampOccupancyPromptTokens("gemini-helium-high", 2_000_000)).toBe(1_048_576)
+    expect(clampOccupancyPromptTokens("unknown-model", 500_000)).toBe(ACP_FALLBACK_WINDOW.context)
+    expect(clampOccupancyPromptTokens("gemini-helium-high", 0)).toBe(0)
+    expect(clampOccupancyPromptTokens("gemini-helium-high", -10)).toBe(0)
+    expect(clampOccupancyPromptTokens("gemini-helium-high", Number.NaN)).toBe(0)
   })
 
   it("treats negative or non-finite counters as zero", () => {

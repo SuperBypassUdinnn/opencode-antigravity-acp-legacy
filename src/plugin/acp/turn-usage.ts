@@ -1,9 +1,9 @@
-// Purpose: Pure prompt token estimation and occupancy-derived turn usage resolution for ACP turns.
-// Data & Logic Flow: estimatePromptTokens counts outbound text and images; resolveTurnUsage maps attributed occupancy or fallback estimate plus scaled cache share to ResolvedTurnUsage.
-// Key Components: PROMPT_CHARS_PER_TOKEN, PROMPT_TOKENS_PER_IMAGE, TurnOccupancy, ResolveTurnUsageInput, ResolvedTurnUsage, estimatePromptTokens, resolveTurnUsage.
+// Purpose: Pure prompt token estimation, occupancy clamping, and occupancy-derived turn usage resolution for ACP turns.
+// Data & Logic Flow: estimatePromptTokens counts outbound text, serialized tool parts, and images; clampOccupancyPromptTokens bounds live occupancy to the base model window; resolveTurnUsage maps attributed occupancy or fallback estimate plus scaled cache share to ResolvedTurnUsage.
+// Key Components: PROMPT_CHARS_PER_TOKEN, PROMPT_TOKENS_PER_IMAGE, TurnOccupancy, ResolveTurnUsageInput, ResolvedTurnUsage, clampOccupancyPromptTokens, estimatePromptTokens, resolveTurnUsage.
 
 import { ACP_FALLBACK_WINDOW, acpBaseModelWindow } from "./model-windows"
-import type { GeminiContent } from "./session-map"
+import { geminiPartsToAcpBlocks, type GeminiContent } from "./session-map"
 import type { AcpUsageTokens } from "./types"
 
 
@@ -47,12 +47,11 @@ export function estimatePromptTokens(
   let imageCount = 0
 
   for (const content of contents) {
-    for (const part of content.parts) {
-      if (part.thought) continue
-      if (typeof part.text === "string") {
-        textChars += part.text.length
-      }
-      if (part.inlineData) {
+    const nonThought = content.parts.filter((part) => part.thought !== true)
+    for (const block of geminiPartsToAcpBlocks(nonThought)) {
+      if (block.type === "text") {
+        textChars += block.text.length
+      } else {
         imageCount += 1
       }
     }
@@ -62,13 +61,19 @@ export function estimatePromptTokens(
 }
 
 
+export function clampOccupancyPromptTokens(modelId: string, used: number): number {
+  if (!Number.isFinite(used) || used <= 0) return 0
+  const window = acpBaseModelWindow(modelId)?.context ?? ACP_FALLBACK_WINDOW.context
+  return Math.min(used, window)
+}
+
+
 export function resolveTurnUsage(input: ResolveTurnUsageInput): ResolvedTurnUsage {
   const window = acpBaseModelWindow(input.modelId)?.context ?? ACP_FALLBACK_WINDOW.context
-  const rawPrompt =
+  const promptTokens =
     input.occupancy !== undefined && Number.isFinite(input.occupancy.used) && input.occupancy.used > 0
-      ? input.occupancy.used
-      : sanitizeTokenCount(input.promptEstimateTokens)
-  const promptTokens = Math.min(rawPrompt, window)
+      ? clampOccupancyPromptTokens(input.modelId, input.occupancy.used)
+      : Math.min(sanitizeTokenCount(input.promptEstimateTokens), window)
 
   const inputTokens = sanitizeTokenCount(input.usage?.inputTokens)
   const cachedReadTokens = sanitizeTokenCount(input.usage?.cachedReadTokens)
