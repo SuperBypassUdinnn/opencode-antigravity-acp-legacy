@@ -170,6 +170,14 @@ describe("mapToolForDisplay", () => {
     })
   })
 
+  it("maps update_steps to the native todowrite card accepting steps and Todos", () => {
+    expect(mapToolForDisplay("update_steps")).toEqual({
+      name: "todowrite",
+      inputFields: [{ key: "todos", aliases: ["steps", "Steps", "Todos"] }],
+      todo: true,
+    })
+  })
+
   it("maps the todo family to the native todowrite name and flags status normalization", () => {
     expect(mapToolForDisplay("todo")).toEqual({
       name: "todowrite",
@@ -266,6 +274,10 @@ describe("normalizeTodoStatus", () => {
     ["running", "in_progress"],
     ["queued", "pending"],
     ["unknown", "pending"],
+    ["skipped", "cancelled"],
+    ["failed", "cancelled"],
+    ["cancelled", "cancelled"],
+    ["canceled", "cancelled"],
   ])("normalizes %s to %s", (input, expected) => {
     expect(normalizeTodoStatus(input)).toBe(expected)
   })

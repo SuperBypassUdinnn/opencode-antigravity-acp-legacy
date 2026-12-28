@@ -39,7 +39,7 @@ export interface NativeToolSpec {
   readonly todo?: boolean
 }
 
-export type TodoStatus = "pending" | "in_progress" | "completed"
+export type TodoStatus = "pending" | "in_progress" | "completed" | "cancelled"
 
 const field = (key: string, ...aliases: string[]): NativeInputField => ({ key, aliases })
 
@@ -90,6 +90,11 @@ const questionSpec: NativeToolSpec = {
   inputFields: [field("questions", "Questions")],
 }
 const todoSpec: NativeToolSpec = { name: "todowrite", inputFields: [field("todos", "Todos")], todo: true }
+const updateStepsSpec: NativeToolSpec = {
+  name: "todowrite",
+  inputFields: [field("todos", "steps", "Steps", "Todos")],
+  todo: true,
+}
 
 /**
  * Pure mapping table: agy tool name -> canonical native display spec. Mapped
@@ -129,6 +134,7 @@ const AGY_TO_NATIVE: Record<string, NativeToolSpec> = {
   // Todo family: status normalization
   todo: todoSpec,
   todowrite: todoSpec,
+  update_steps: updateStepsSpec,
 }
 
 /** Kind-only fallback for names the table does not record. */
@@ -471,13 +477,71 @@ export function buildDiffMetadata(
   return files.length > 0 ? { files } : undefined
 }
 
-/** Normalize a todo status to pending / in_progress / completed. */
+/** Normalize a todo status to pending / in_progress / completed / cancelled. */
 export function normalizeTodoStatus(status: string | undefined): TodoStatus | undefined {
   if (!status) return undefined
   const lowered = status.toLowerCase()
   if (lowered === "completed" || lowered === "done" || lowered === "finished") return "completed"
   if (lowered === "in_progress" || lowered === "in-progress" || lowered === "started" || lowered === "running") return "in_progress"
+  if (lowered === "cancelled" || lowered === "canceled" || lowered === "skipped" || lowered === "failed") return "cancelled"
   return "pending"
+}
+
+export interface NormalizedTodoItem {
+  content: string
+  status: TodoStatus
+}
+
+/**
+ * Normalizes `todowrite`/`update_steps` raw input (`todos` or `steps`, passed
+ * either as an array or as a JSON-encoded string) into OpenCode's canonical
+ * `{ todos: [{ content, status }] }` shape.
+ */
+export function normalizeTodoInput(
+  input: Record<string, unknown> | undefined,
+): { todos: NormalizedTodoItem[] } | undefined {
+  const raw = input?.todos
+  let list: unknown = raw
+  if (typeof raw === "string") {
+    try {
+      list = JSON.parse(raw)
+    } catch {
+      return undefined
+    }
+  }
+  if (!Array.isArray(list)) return undefined
+  const todos: NormalizedTodoItem[] = []
+  for (const item of list) {
+    if (!item || typeof item !== "object") continue
+    const rec = item as Record<string, unknown>
+    const content =
+      typeof rec.content === "string" && rec.content.length > 0
+        ? rec.content
+        : typeof rec.title === "string" && rec.title.length > 0
+          ? rec.title
+          : ""
+    if (content.length === 0) continue
+    const status = normalizeTodoStatus(typeof rec.status === "string" ? rec.status : undefined) ?? "pending"
+    todos.push({ content, status })
+  }
+  return todos.length > 0 ? { todos } : undefined
+}
+
+/** Formats normalized todos as ASCII checklist text for fallback tool output. */
+export function formatTodoOutput(todos: readonly NormalizedTodoItem[]): string {
+  return todos
+    .map((item) => {
+      const marker =
+        item.status === "completed"
+          ? "[x]"
+          : item.status === "in_progress"
+            ? "[>]"
+            : item.status === "cancelled"
+              ? "[-]"
+              : "[ ]"
+      return `${marker} ${item.content}`
+    })
+    .join("\n")
 }
 
 /**

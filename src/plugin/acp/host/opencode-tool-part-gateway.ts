@@ -31,7 +31,14 @@
 //
 import type { AcpToolCallObservation, ToolPartGateway } from "../ports"
 import type { QuestionStateProvider } from "./opencode-form-gateway"
-import { buildDiffMetadata, extractTextContent, mapToolForDisplay, redactInput } from "../tool-display"
+import {
+  buildDiffMetadata,
+  extractTextContent,
+  formatTodoOutput,
+  mapToolForDisplay,
+  normalizeTodoInput,
+  redactInput,
+} from "../tool-display"
 
 /**
  * Host API shape of `ctx.session.toolPart` as shipped by OpenCode cores that
@@ -117,7 +124,9 @@ export function createOpencodeToolPartGateway(options: {
     // so tool events carry only tool name, status, and redacted metadata.
     const spec = mapToolForDisplay(observation.name ?? observation.title ?? "tool")
     const displayName = spec.name
-    const input = redactInput(observation.rawInput, spec.inputFields)
+    const redactedInput = redactInput(observation.rawInput, spec.inputFields)
+    const normalizedTodos = spec.todo ? normalizeTodoInput(redactedInput) : undefined
+    const input = spec.todo ? normalizedTodos : redactedInput
     try {
       if (FAILURE_STATUSES.has(status)) {
         const message = outputText(observation) ?? `Tool call ${observation.title ?? displayName} ${status}`
@@ -144,10 +153,13 @@ export function createOpencodeToolPartGateway(options: {
           : settledQuestion
             ? { answers: settledQuestion.answers }
             : undefined
+        const fallbackOutput =
+          settledQuestion?.output ??
+          (normalizedTodos !== undefined ? formatTodoOutput(normalizedTodos.todos) : undefined)
         return await toolPart.complete({
           sessionID,
           id,
-          output: outputText(observation) ?? settledQuestion?.output,
+          output: outputText(observation) ?? fallbackOutput,
           ...(metadata !== undefined ? { metadata } : {}),
         })
       }

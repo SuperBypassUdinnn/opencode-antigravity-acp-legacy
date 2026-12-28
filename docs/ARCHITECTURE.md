@@ -375,6 +375,9 @@ tool. `ask_question` maps to the native `question` tool card in
 `src/plugin/acp/tool-display.ts`, and accepted form replies pass
 `input.questions`, `metadata.answers`, and formatted `Q:/A:` fallback `output`
 from `opencode-form-gateway.ts` into `opencode-tool-part-gateway.ts`.
+`update_steps` maps to the native `todowrite` card, normalizing `steps`
+(array or JSON string) to `{ todos: [{ content, status }] }` with ASCII
+checklist fallback output.
 
 Interactive questions map agy's `requestedSchema` to OpenCode form fields in
 `src/plugin/acp/elicitation.ts`: `oneOf` option lists and array `anyOf` lists
