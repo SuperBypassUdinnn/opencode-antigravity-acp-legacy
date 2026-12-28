@@ -1,7 +1,7 @@
 # ACP Batch 1 Generic Tool Execution, Bridge v2, Hybrid Subagents, and Dynamic MCP Reload Design
 
 - **Date:** 2026-12-29
-- **Status:** draft for review
+- **Status:** approved
 - **Repositories:** `opencode` fork (Part 1: `R3`) and `opencode-antigravity-acp` (Part 2: `R4`–`R8` plus companion display/question polish)
 - **PRD:** `~/.config/opencode/docs/product/acp-fork-native-integration/PRD.md`
 - **Covers:** R3, R4, R5, R6, R7, R8
