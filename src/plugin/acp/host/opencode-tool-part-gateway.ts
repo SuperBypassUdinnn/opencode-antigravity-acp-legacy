@@ -29,6 +29,7 @@
 //     (runtime feature detection), outputText/displayName helpers.
 //
 //
+import type { BridgedCallTracker } from "../../expose/host-server"
 import type { AcpToolCallObservation, ToolPartGateway } from "../ports"
 import type { QuestionStateProvider } from "./opencode-form-gateway"
 import {
@@ -68,6 +69,22 @@ const FAILURE_STATUSES = new Set(["failed", "error", "cancelled", "canceled"])
 /** The ACP tool-call status that maps to a completed tool part. */
 const COMPLETED_STATUS = "completed"
 
+/** MCP server name used by the local opencode-tools bridge. */
+const BRIDGED_MCP_SERVER_NAME = "opencode-tools"
+
+function readStringField(
+  input: Record<string, unknown> | undefined,
+  ...keys: readonly string[]
+): string {
+  if (!input) return ""
+  for (const key of keys) {
+    if (!Object.prototype.hasOwnProperty.call(input, key)) continue
+    const value = input[key]
+    if (typeof value === "string" && value.length > 0) return value
+  }
+  return ""
+}
+
 /**
  * Joins the text chunks of a tool call's content; undefined when there is
  * none. Handles both flat text blocks and agy's nested content block shape.
@@ -102,8 +119,9 @@ export function createOpencodeToolPartGateway(options: {
   onDiagnostic: (level: "warn" | "debug", message: string, fields?: Record<string, unknown>) => void
   workspaceRoot?: string
   questionState?: QuestionStateProvider
+  bridgedTools?: { enabled: boolean; tracker?: BridgedCallTracker }
 }): ToolPartGateway {
-  const { toolPart, onDiagnostic, workspaceRoot, questionState } = options
+  const { toolPart, onDiagnostic, workspaceRoot, questionState, bridgedTools } = options
 
   async function reflect(
     observation: AcpToolCallObservation,
@@ -118,6 +136,20 @@ export function createOpencodeToolPartGateway(options: {
       return false
     }
     const status = (observation.status ?? "in_progress").toLowerCase()
+    // Bridged opencode-tools calls are already rendered as native tool parts
+    // by ctx.session.tool.execute; suppress duplicate cards unless a terminal
+    // failure was never handed to the host bridge.
+    const isBridgedCall =
+      bridgedTools?.enabled === true &&
+      observation.name === "call_mcp_tool" &&
+      readStringField(observation.rawInput, "ServerName", "server") === BRIDGED_MCP_SERVER_NAME
+    if (isBridgedCall) {
+      if (!FAILURE_STATUSES.has(status)) return true
+      const innerToolName = readStringField(observation.rawInput, "ToolName", "tool")
+      if (innerToolName.length > 0 && bridgedTools.tracker?.consumeHandled(sessionID, innerToolName) === true) {
+        return true
+      }
+    }
     const fields = { openCodeSessionID: sessionID, toolCallId: id, status }
     // The L2 mapping table translates the agy tool name/kind into a native
     // display name and allowlisted input fields; everything else is redacted,

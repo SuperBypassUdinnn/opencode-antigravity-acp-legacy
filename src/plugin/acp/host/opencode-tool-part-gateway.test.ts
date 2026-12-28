@@ -3,6 +3,7 @@
 // Key Components: createOpencodeToolPartGateway, AcpToolPartAPI, reflect, FAILURE_STATUSES, outputText, displayName helpers.
 
 import { describe, expect, it } from "vitest"
+import { createBridgedCallTracker, type BridgedCallTracker } from "../../expose/host-server"
 import { createOpencodeToolPartGateway, type AcpToolPartAPI } from "./opencode-tool-part-gateway"
 import type { AcpToolCallObservation } from "../ports"
 
@@ -30,7 +31,11 @@ function recordingAPI(): { api: AcpToolPartAPI; calls: Array<{ method: string; i
 const reflect = (
   observation: AcpToolCallObservation,
   api = recordingAPI(),
-  options?: { workspaceRoot?: string },
+  options?: {
+    workspaceRoot?: string
+    bridgedTools?: { enabled: boolean; tracker?: BridgedCallTracker }
+    sessionID?: string
+  },
 ) => {
   const diagnostics: Array<{ level: string; message: string }> = []
   const gateway = createOpencodeToolPartGateway({
@@ -39,8 +44,13 @@ const reflect = (
       diagnostics.push({ level, message })
     },
     ...(options?.workspaceRoot !== undefined ? { workspaceRoot: options.workspaceRoot } : {}),
+    ...(options?.bridgedTools !== undefined ? { bridgedTools: options.bridgedTools } : {}),
   })
-  return { result: gateway.reflect(observation, { openCodeSessionID: "ses_1" }), api, diagnostics }
+  return {
+    result: gateway.reflect(observation, { openCodeSessionID: options?.sessionID ?? "ses_1" }),
+    api,
+    diagnostics,
+  }
 }
 
 describe("createOpencodeToolPartGateway", () => {
@@ -410,5 +420,274 @@ describe("createOpencodeToolPartGateway", () => {
     expect(await result).toBe(true)
     const completeInput = api.calls.find((call) => call.method === "complete")?.input as Record<string, unknown>
     expect("metadata" in completeInput).toBe(false)
+  })
+
+  it("renders non-bridged call_mcp_tool calls with server, tool, and arguments", async () => {
+    const api = recordingAPI()
+    const tracker = createBridgedCallTracker()
+    const { result } = reflect(
+      {
+        toolCallId: "call_mcp_1",
+        name: "call_mcp_tool",
+        status: "completed",
+        rawInput: {
+          ServerName: "codegraph",
+          ToolName: "codegraph_explore",
+          Arguments: { query: "find foo" },
+          Secret: "drop-me",
+        },
+        content: [{ type: "text", text: "ok" }],
+      },
+      api,
+      { bridgedTools: { enabled: true, tracker } },
+    )
+    expect(await result).toBe(true)
+    expect(api.calls).toEqual([
+      {
+        method: "start",
+        input: {
+          sessionID: "ses_1",
+          id: "call_mcp_1",
+          name: "call_mcp_tool",
+          input: {
+            server: "codegraph",
+            tool: "codegraph_explore",
+            arguments: { query: "find foo" },
+          },
+        },
+      },
+      {
+        method: "complete",
+        input: {
+          sessionID: "ses_1",
+          id: "call_mcp_1",
+          output: "ok",
+        },
+      },
+    ])
+  })
+
+  it("suppresses non-failure bridged opencode-tools call_mcp_tool cards when enabled", async () => {
+    const tracker = createBridgedCallTracker()
+    for (const status of ["in_progress", "pending", "unknown_status", "completed"]) {
+      const api = recordingAPI()
+      const { result, diagnostics } = reflect(
+        {
+          toolCallId: `call_bridge_${status}`,
+          name: "call_mcp_tool",
+          status,
+          rawInput: {
+            ServerName: "opencode-tools",
+            ToolName: "subagent",
+            Arguments: { prompt: "do work" },
+          },
+        },
+        api,
+        { bridgedTools: { enabled: true, tracker } },
+      )
+      expect(await result).toBe(true)
+      expect(api.calls).toEqual([])
+      expect(diagnostics).toEqual([])
+    }
+
+    const canonicalApi = recordingAPI()
+    const { result: canonicalResult } = reflect(
+      {
+        toolCallId: "call_bridge_canonical",
+        name: "call_mcp_tool",
+        status: "completed",
+        rawInput: {
+          server: "opencode-tools",
+          tool: "subagent",
+        },
+      },
+      canonicalApi,
+      { bridgedTools: { enabled: true, tracker } },
+    )
+    expect(await canonicalResult).toBe(true)
+    expect(canonicalApi.calls).toEqual([])
+  })
+
+  it("suppresses bridged call_mcp_tool failure when tracker marks it handled", async () => {
+    const api = recordingAPI()
+    const tracker = createBridgedCallTracker()
+    tracker.markActive("ses_1", "subagent")
+    const { result } = reflect(
+      {
+        toolCallId: "call_bridge_fail_handled",
+        name: "call_mcp_tool",
+        status: "failed",
+        rawInput: {
+          ServerName: "opencode-tools",
+          ToolName: "subagent",
+        },
+        content: [{ type: "text", text: "Tool failed after bridge" }],
+      },
+      api,
+      { bridgedTools: { enabled: true, tracker } },
+    )
+    expect(await result).toBe(true)
+    expect(api.calls).toEqual([])
+
+    const secondApi = recordingAPI()
+    const { result: secondResult } = reflect(
+      {
+        toolCallId: "call_bridge_fail_unhandled_after_consume",
+        name: "call_mcp_tool",
+        status: "failed",
+        rawInput: {
+          ServerName: "opencode-tools",
+          ToolName: "subagent",
+        },
+        content: [{ type: "text", text: "Pre-bridge crash" }],
+      },
+      secondApi,
+      { bridgedTools: { enabled: true, tracker } },
+    )
+    expect(await secondResult).toBe(true)
+    expect(secondApi.calls).toEqual([
+      {
+        method: "fail",
+        input: {
+          sessionID: "ses_1",
+          id: "call_bridge_fail_unhandled_after_consume",
+          message: "Pre-bridge crash",
+        },
+      },
+    ])
+  })
+
+  it("surfaces bridged call_mcp_tool failure when tracker does not match, is missing, or tool name is empty", async () => {
+    const tracker = createBridgedCallTracker()
+    tracker.markActive("ses_other", "subagent")
+    tracker.markActive("ses_1", "other_tool")
+
+    const unmatchedApi = recordingAPI()
+    const { result: unmatchedResult } = reflect(
+      {
+        toolCallId: "call_fail_unmatched",
+        name: "call_mcp_tool",
+        status: "failed",
+        rawInput: { ServerName: "opencode-tools", ToolName: "subagent" },
+        content: [{ type: "text", text: "proxy crashed" }],
+      },
+      unmatchedApi,
+      { bridgedTools: { enabled: true, tracker } },
+    )
+    expect(await unmatchedResult).toBe(true)
+    expect(unmatchedApi.calls).toEqual([
+      {
+        method: "fail",
+        input: { sessionID: "ses_1", id: "call_fail_unmatched", message: "proxy crashed" },
+      },
+    ])
+
+    const noTrackerApi = recordingAPI()
+    const { result: noTrackerResult } = reflect(
+      {
+        toolCallId: "call_fail_no_tracker",
+        name: "call_mcp_tool",
+        status: "error",
+        rawInput: { ServerName: "opencode-tools", ToolName: "subagent" },
+        content: [{ type: "text", text: "bridge unavailable" }],
+      },
+      noTrackerApi,
+      { bridgedTools: { enabled: true } },
+    )
+    expect(await noTrackerResult).toBe(true)
+    expect(noTrackerApi.calls).toEqual([
+      {
+        method: "fail",
+        input: { sessionID: "ses_1", id: "call_fail_no_tracker", message: "bridge unavailable" },
+      },
+    ])
+
+    const emptyToolApi = recordingAPI()
+    const markedTracker = createBridgedCallTracker()
+    markedTracker.markActive("ses_1", "subagent")
+    const { result: emptyToolResult } = reflect(
+      {
+        toolCallId: "call_fail_empty_tool",
+        name: "call_mcp_tool",
+        status: "cancelled",
+        rawInput: { ServerName: "opencode-tools", ToolName: "" },
+        content: [{ type: "text", text: "missing inner tool" }],
+      },
+      emptyToolApi,
+      { bridgedTools: { enabled: true, tracker: markedTracker } },
+    )
+    expect(await emptyToolResult).toBe(true)
+    expect(emptyToolApi.calls).toEqual([
+      {
+        method: "fail",
+        input: { sessionID: "ses_1", id: "call_fail_empty_tool", message: "missing inner tool" },
+      },
+    ])
+  })
+
+  it("renders opencode-tools call_mcp_tool normally when bridgedTools is disabled or absent", async () => {
+    const tracker = createBridgedCallTracker()
+    for (const bridgedTools of [undefined, { enabled: false, tracker }]) {
+      const api = recordingAPI()
+      const { result } = reflect(
+        {
+          toolCallId: "call_disabled",
+          name: "call_mcp_tool",
+          status: "in_progress",
+          rawInput: {
+            ServerName: "opencode-tools",
+            ToolName: "subagent",
+            Arguments: { description: "helper" },
+          },
+        },
+        api,
+        bridgedTools ? { bridgedTools } : undefined,
+      )
+      expect(await result).toBe(true)
+      expect(api.calls).toEqual([
+        {
+          method: "start",
+          input: {
+            sessionID: "ses_1",
+            id: "call_disabled",
+            name: "call_mcp_tool",
+            input: {
+              server: "opencode-tools",
+              tool: "subagent",
+              arguments: { description: "helper" },
+            },
+          },
+        },
+      ])
+    }
+  })
+
+  it("renders read_file on opencode-tools MCP JSON schema files as normal read parts", async () => {
+    const api = recordingAPI()
+    const tracker = createBridgedCallTracker()
+    const { result } = reflect(
+      {
+        toolCallId: "call_read_schema",
+        name: "read_file",
+        status: "in_progress",
+        rawInput: {
+          Path: "/home/user/.gemini/antigravity-cli/mcp/opencode-tools/subagent.json",
+        },
+      },
+      api,
+      { bridgedTools: { enabled: true, tracker } },
+    )
+    expect(await result).toBe(true)
+    expect(api.calls).toEqual([
+      {
+        method: "start",
+        input: {
+          sessionID: "ses_1",
+          id: "call_read_schema",
+          name: "read",
+          input: { path: "/home/user/.gemini/antigravity-cli/mcp/opencode-tools/subagent.json" },
+        },
+      },
+    ])
   })
 })

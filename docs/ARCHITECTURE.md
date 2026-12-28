@@ -266,13 +266,33 @@ barrier timers and drains queued frames immediately.
 
 The mapping table emits the canonical TUI display names (`shell`, `read`,
 `write`, `edit`, `grep`, `glob`, `webfetch`, `websearch`, `subagent`,
-`todowrite`) and maps agy's PascalCase `rawInput` keys (`CommandLine`, `Path`,
-`Content`, `Pattern`, `Query`, `Url`, `Role`, `TypeName`, `Model`, `Action`)
-onto the canonical input keys each renderer reads, so specialized cards render
-instead of the generic fallback. Tool output joins both flat
-`{ type: "text", text }` chunks and agy's nested
+`todowrite`, `call_mcp_tool`) and maps agy's PascalCase `rawInput` keys
+(`CommandLine`, `Path`, `Content`, `Pattern`, `Query`, `Url`, `Role`,
+`TypeName`, `Model`, `Action`, `ServerName`, `ToolName`, `Arguments`) onto the
+canonical input keys each renderer reads, so specialized cards render instead
+of the generic fallback. For `call_mcp_tool`, `redactInput` preserves `server`,
+`tool`, and `arguments` while bounding oversized serialized `arguments` to
+2048 characters with an ellipsis and replacing unserializable values with a
+placeholder, so non-bridged MCP calls (such as `codegraph` or `memory`) keep
+meaningful display input without risking unbounded payloads. Tool output joins
+both flat `{ type: "text", text }` chunks and agy's nested
 `{ type: "content", content: { type: "text", text } }` blocks; unmapped tools
 keep their own name with all input redacted.
+
+When `createOpencodeToolPartGateway` is given `bridgedTools: { enabled: true,
+tracker? }`, `call_mcp_tool` observations targeting `opencode-tools`
+(`ServerName` or canonical `server`) suppress duplicate cards because
+`ctx.session.tool.execute` publishes the native tool part: non-failure statuses
+(`in_progress`, `pending`, unknown, `completed`) return `true` with no
+`toolPart.start`/`complete` calls and no narration fallback, and terminal
+failures (`failed`, `error`, `cancelled`/`canceled`) return `true` only when
+`tracker.consumeHandled(sessionID, toolName)` confirms the host bridge already
+received the call (pre-bridge failures with a missing tracker, empty inner tool
+name, or unmatched tracker entry still call `toolPart.fail`). When
+`bridgedTools` is absent or disabled, `opencode-tools` calls render normally;
+non-bridged MCP calls and `read_file` observations for
+`<gemini-dir>/antigravity-cli/mcp/opencode-tools/*.json` always render
+normally.
 
 For completed edit-family tool calls (`diff: true` in `AGY_TO_NATIVE`), the
 tool-part gateway calls `buildDiffMetadata` to construct `metadata.files[]`

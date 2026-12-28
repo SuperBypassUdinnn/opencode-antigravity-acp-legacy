@@ -178,6 +178,17 @@ describe("mapToolForDisplay", () => {
     })
   })
 
+  it("maps call_mcp_tool to canonical server, tool, and arguments fields", () => {
+    expect(mapToolForDisplay("call_mcp_tool")).toEqual({
+      name: "call_mcp_tool",
+      inputFields: [
+        { key: "server", aliases: ["ServerName"] },
+        { key: "tool", aliases: ["ToolName"] },
+        { key: "arguments", aliases: ["Arguments"] },
+      ],
+    })
+  })
+
   it("maps the todo family to the native todowrite name and flags status normalization", () => {
     expect(mapToolForDisplay("todo")).toEqual({
       name: "todowrite",
@@ -260,6 +271,66 @@ describe("redactInput", () => {
 
   it("returns undefined for undefined input", () => {
     expect(redactInput(undefined, [{ key: "command", aliases: ["CommandLine"] }])).toBeUndefined()
+  })
+
+  it("preserves server, tool, and small arguments for call_mcp_tool while redacting unknown fields", () => {
+    const spec = mapToolForDisplay("call_mcp_tool")
+    expect(
+      redactInput(
+        {
+          ServerName: "codegraph",
+          ToolName: "codegraph_explore",
+          Arguments: { query: "find foo" },
+          Secret: "shh",
+          Extra: 42,
+        },
+        spec.inputFields,
+      ),
+    ).toEqual({
+      server: "codegraph",
+      tool: "codegraph_explore",
+      arguments: { query: "find foo" },
+    })
+  })
+
+  it("bounds oversized call_mcp_tool arguments with an ellipsis and handles unserializable values", () => {
+    const spec = mapToolForDisplay("call_mcp_tool")
+    const large = redactInput(
+      {
+        ServerName: "codegraph",
+        ToolName: "codegraph_explore",
+        Arguments: { query: "a".repeat(4000) },
+      },
+      spec.inputFields,
+    )
+    expect(large?.server).toBe("codegraph")
+    expect(large?.tool).toBe("codegraph_explore")
+    expect(typeof large?.arguments).toBe("string")
+    const truncated = large?.arguments as string
+    expect(truncated.length).toBeLessThanOrEqual(2048)
+    expect(truncated.endsWith("…")).toBe(true)
+
+    const circular: Record<string, unknown> = {}
+    circular.self = circular
+    const circularResult = redactInput(
+      {
+        ServerName: "codegraph",
+        ToolName: "codegraph_explore",
+        Arguments: circular,
+      },
+      spec.inputFields,
+    )
+    expect(circularResult?.arguments).toBe("[unserializable arguments]")
+
+    const bigintResult = redactInput(
+      {
+        ServerName: "codegraph",
+        ToolName: "codegraph_explore",
+        Arguments: { value: BigInt(123) },
+      },
+      spec.inputFields,
+    )
+    expect(bigintResult?.arguments).toBe("[unserializable arguments]")
   })
 })
 

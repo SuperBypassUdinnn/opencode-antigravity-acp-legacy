@@ -95,6 +95,16 @@ const updateStepsSpec: NativeToolSpec = {
   inputFields: [field("todos", "steps", "Steps", "Todos")],
   todo: true,
 }
+const callMcpToolSpec: NativeToolSpec = {
+  name: "call_mcp_tool",
+  inputFields: [
+    field("server", "ServerName"),
+    field("tool", "ToolName"),
+    field("arguments", "Arguments"),
+  ],
+}
+
+const MAX_DISPLAY_ARGUMENTS_CHARS = 2048
 
 /**
  * Pure mapping table: agy tool name -> canonical native display spec. Mapped
@@ -135,6 +145,8 @@ const AGY_TO_NATIVE: Record<string, NativeToolSpec> = {
   todo: todoSpec,
   todowrite: todoSpec,
   update_steps: updateStepsSpec,
+  // MCP bridge family
+  call_mcp_tool: callMcpToolSpec,
 }
 
 /** Kind-only fallback for names the table does not record. */
@@ -158,6 +170,20 @@ export function mapToolForDisplay(name: string, kind?: string): NativeToolSpec {
   return { name, inputFields: [] }
 }
 
+function boundDisplayValue(value: unknown, maxChars: number): unknown {
+  let serialized: string | undefined
+  try {
+    serialized = JSON.stringify(value)
+  } catch {
+    return "[unserializable arguments]"
+  }
+  if (serialized === undefined) {
+    return value === undefined ? undefined : "[unserializable arguments]"
+  }
+  if (serialized.length <= maxChars) return value
+  return `${serialized.slice(0, Math.max(0, maxChars - 1))}…`
+}
+
 /**
  * Keep only the allowlisted input fields, mapping each raw key (canonical
  * lowercase key or accepted agy alias) to the canonical key read by the TUI
@@ -173,7 +199,10 @@ export function redactInput(
     const source = [field.key, ...field.aliases].find((candidate) =>
       Object.prototype.hasOwnProperty.call(input, candidate),
     )
-    if (source !== undefined) out[field.key] = input[source]
+    if (source !== undefined) {
+      out[field.key] =
+        field.key === "arguments" ? boundDisplayValue(input[source], MAX_DISPLAY_ARGUMENTS_CHARS) : input[source]
+    }
   }
   return Object.keys(out).length > 0 ? out : undefined
 }
