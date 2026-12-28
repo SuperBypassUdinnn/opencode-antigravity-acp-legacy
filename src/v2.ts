@@ -319,6 +319,19 @@ export const AntigravityV2Plugin = Plugin.define({
       ...(toolParts ? { toolParts } : {}),
       editAttribution,
       subagentSessions,
+      // Per-session agy workdir (Phase 2c, spec 8.2): resolve the OpenCode
+      // session's project directory from the host session surface. Fail-open:
+      // an unresolvable directory (older host, no location) falls back to the
+      // runtime cwd inside the runtime.
+      cwdForSession: async (sessionID: string) => {
+        const getSession = (ctx.session as
+          | { get?: (input: { sessionID: string }) => Promise<{ location?: { directory?: string } }> }
+          | undefined)?.get
+        if (typeof getSession !== "function") return undefined
+        const session = await getSession.call(ctx.session, { sessionID })
+        const directory = session?.location?.directory
+        return typeof directory === "string" && directory.length > 0 ? directory : undefined
+      },
       formsAvailable,
       onDiagnostic,
     }

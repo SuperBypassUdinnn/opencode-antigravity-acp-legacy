@@ -231,12 +231,183 @@ function splitDiffLines(text: string): string[] {
   return normalized.length === 0 ? [] : normalized.split("\n")
 }
 
+/** Either side above this line count falls back to the Phase 2b whole-file single hunk (bounded memory). */
+const MINIMAL_DIFF_MAX_LINES = 2000
+
+/** Context lines shown around each change cluster in a minimal hunk. */
+const DIFF_CONTEXT_LINES = 3
+
+type DiffKind = "equal" | "delete" | "insert"
+
+interface LineDiff {
+  /** Per-line op kinds: `kinds[i]` describes the line pair the shared cursor sits on. */
+  readonly kinds: DiffKind[]
+  readonly oldTotal: number
+  readonly newTotal: number
+}
+
+/**
+ * Longest-common-subsequence line diff (dynamic programming, no external
+ * library), reduced to per-line op kinds. Callers bound the input size
+ * (MINIMAL_DIFF_MAX_LINES) so the (n+1)*(m+1) table stays small.
+ */
+function diffLineKinds(oldLines: readonly string[], newLines: readonly string[]): LineDiff {
+  const rows = oldLines.length + 1
+  const cols = newLines.length + 1
+  const table = new Int32Array(rows * cols)
+  for (let i = oldLines.length - 1; i >= 0; i -= 1) {
+    for (let j = newLines.length - 1; j >= 0; j -= 1) {
+      table[i * cols + j] =
+        oldLines[i] === newLines[j]
+          ? table[(i + 1) * cols + (j + 1)]! + 1
+          : Math.max(table[(i + 1) * cols + j]!, table[i * cols + (j + 1)]!)
+    }
+  }
+  const kinds: DiffKind[] = []
+  let i = 0
+  let j = 0
+  while (i < oldLines.length && j < newLines.length) {
+    if (oldLines[i] === newLines[j]) {
+      kinds.push("equal")
+      i += 1
+      j += 1
+    } else if (table[(i + 1) * cols + j]! >= table[i * cols + (j + 1)]!) {
+      kinds.push("delete")
+      i += 1
+    } else {
+      kinds.push("insert")
+      j += 1
+    }
+  }
+  while (i < oldLines.length) {
+    kinds.push("delete")
+    i += 1
+  }
+  while (j < newLines.length) {
+    kinds.push("insert")
+    j += 1
+  }
+  return { kinds, oldTotal: oldLines.length, newTotal: newLines.length }
+}
+
+interface ChangeSpan {
+  oldStart: number
+  oldEnd: number
+  newStart: number
+  newEnd: number
+}
+
+/** Collects the contiguous old/new line spans each non-equal op touches. */
+function collectChangeSpans(kinds: readonly DiffKind[]): ChangeSpan[] {
+  const spans: ChangeSpan[] = []
+  let oldLine = 0
+  let newLine = 0
+  for (const kind of kinds) {
+    if (kind === "delete") {
+      spans.push({ oldStart: oldLine, oldEnd: oldLine + 1, newStart: newLine, newEnd: newLine })
+      oldLine += 1
+    } else if (kind === "insert") {
+      spans.push({ oldStart: oldLine, oldEnd: oldLine, newStart: newLine, newEnd: newLine + 1 })
+      newLine += 1
+    } else {
+      oldLine += 1
+      newLine += 1
+    }
+  }
+  return spans
+}
+
+/** Merges spans whose context ranges touch or overlap (git diff -U3 behavior). */
+function clusterChangeSpans(spans: readonly ChangeSpan[]): Array<{ first: number; last: number }> {
+  const clusters: Array<{ first: number; last: number }> = []
+  let current: { first: number; last: number } | undefined
+  for (let position = 0; position < spans.length; position += 1) {
+    const span = spans[position]!
+    if (current === undefined) {
+      current = { first: position, last: position }
+      continue
+    }
+    const previous = spans[current.last]!
+    if (
+      span.oldStart - previous.oldEnd <= DIFF_CONTEXT_LINES * 2 &&
+      span.newStart - previous.newEnd <= DIFF_CONTEXT_LINES * 2
+    ) {
+      current.last = position
+    } else {
+      clusters.push(current)
+      current = { first: position, last: position }
+    }
+  }
+  if (current !== undefined) clusters.push(current)
+  return clusters
+}
+
+/**
+ * Renders the diff as unified hunks with at most DIFF_CONTEXT_LINES context
+ * lines and `@@ -l,c +l,c @@` headers (a zero count renders as `l,0` with the
+ * line the change sits before, per unified-diff convention). Every patch line
+ * comes straight from the input arrays, so nothing is fabricated. Returns an
+ * empty array when nothing changed.
+ */
+function buildMinimalHunks(
+  kinds: readonly DiffKind[],
+  oldLines: readonly string[],
+  newLines: readonly string[],
+): string[] {
+  const spans = collectChangeSpans(kinds)
+  if (spans.length === 0) return []
+  const clusters = clusterChangeSpans(spans)
+  const oldTotal = oldLines.length
+  const newTotal = newLines.length
+  const hunks: string[] = []
+  for (const cluster of clusters) {
+    const first = spans[cluster.first]!
+    const last = spans[cluster.last]!
+    const oldFrom = Math.max(0, first.oldStart - DIFF_CONTEXT_LINES)
+    const newFrom = Math.max(0, first.newStart - DIFF_CONTEXT_LINES)
+    const oldTo = Math.min(oldTotal, last.oldEnd + DIFF_CONTEXT_LINES)
+    const newTo = Math.min(newTotal, last.newEnd + DIFF_CONTEXT_LINES)
+    const body: string[] = []
+    let oldCursor = oldFrom
+    let newCursor = newFrom
+    for (let position = cluster.first; position <= cluster.last; position += 1) {
+      const span = spans[position]!
+      while (oldCursor < span.oldStart || newCursor < span.newStart) {
+        body.push(` ${oldLines[oldCursor] ?? ""}`)
+        oldCursor += 1
+        newCursor += 1
+      }
+      while (oldCursor < span.oldEnd) {
+        body.push(`-${oldLines[oldCursor] ?? ""}`)
+        oldCursor += 1
+      }
+      while (newCursor < span.newEnd) {
+        body.push(`+${newLines[newCursor] ?? ""}`)
+        newCursor += 1
+      }
+    }
+    while (oldCursor < oldTo || newCursor < newTo) {
+      body.push(` ${oldLines[oldCursor] ?? ""}`)
+      oldCursor += 1
+      newCursor += 1
+    }
+    const oldCount = oldTo - oldFrom
+    const newCount = newTo - newFrom
+    const oldPart = oldCount === 0 ? `${oldFrom},0` : `${oldFrom + 1},${oldCount}`
+    const newPart = newCount === 0 ? `${newFrom},0` : `${newFrom + 1},${newCount}`
+    hunks.push(`@@ -${oldPart} +${newPart} @@`, ...body)
+  }
+  return hunks
+}
+
 /**
  * Build TUI `parseApplyPatchFiles`-compatible metadata from ACP diff content
  * blocks (`{ type: "diff", path, oldText?, newText? }`). The path comes from
  * the diff block, falling back to the raw input's `path` field (spec 5.2 #2).
- * Returns `undefined` when no usable diff block is present so nothing is
- * fabricated.
+ * The patch is a minimal unified diff (LCS, context-bounded hunks) between
+ * the real oldText/newText; oversized inputs fall back to the Phase 2b
+ * whole-file single hunk. Returns `undefined` when no usable diff block is
+ * present or the texts are identical so nothing is fabricated.
  */
 export function buildDiffMetadata(
   observation: AcpToolCallObservation,
@@ -255,34 +426,41 @@ export function buildDiffMetadata(
     const hasOld = typeof chunk.oldText === "string"
     const hasNew = typeof chunk.newText === "string"
     if (!hasOld && !hasNew) continue
+    // Nothing fabricated: identical texts are never a change, whatever their
+    // size (the guard must run before the oversized fallback too).
+    if (hasOld && hasNew && chunk.oldText === chunk.newText) continue
     const oldLines = hasOld ? splitDiffLines(chunk.oldText as string) : []
     const newLines = hasNew ? splitDiffLines(chunk.newText as string) : []
-    const body = [...oldLines.map((line) => `-${line}`), ...newLines.map((line) => `+${line}`)]
-    if (!hasOld) {
-      const header = [`--- /dev/null`, `+++ b/${path}`, `@@ -0,0 +${newLines.length === 0 ? 0 : 1},${newLines.length} @@`]
+    const pushFile = (type: "add" | "update", header: string[], body: string[], additions: number, deletions: number): void => {
       files.push({
-        type: "add",
+        type,
         relativePath: path,
         filePath: path,
         patch: [...header, ...body].join("\n"),
-        additions: newLines.length,
-        deletions: 0,
+        additions,
+        deletions,
       })
+    }
+    if (!hasOld) {
+      const newPart = newLines.length === 0 ? "0,0" : `1,${newLines.length}`
+      pushFile("add", [`--- /dev/null`, `+++ b/${path}`, `@@ -0,0 +${newPart} @@`], newLines.map((line) => `+${line}`), newLines.length, 0)
       continue
     }
-    const header = [
-      `--- a/${path}`,
-      `+++ b/${path}`,
-      `@@ -${oldLines.length === 0 ? 0 : 1},${oldLines.length} +${newLines.length === 0 ? 0 : 1},${newLines.length} @@`,
-    ]
-    files.push({
-      type: "update",
-      relativePath: path,
-      filePath: path,
-      patch: [...header, ...body].join("\n"),
-      additions: newLines.length,
-      deletions: oldLines.length,
-    })
+    // Minimal hunks from a real line diff; oversized inputs fall back to the
+    // Phase 2b whole-file single hunk to bound the DP table memory.
+    if (oldLines.length > MINIMAL_DIFF_MAX_LINES || newLines.length > MINIMAL_DIFF_MAX_LINES) {
+      const body = [...oldLines.map((line) => `-${line}`), ...newLines.map((line) => `+${line}`)]
+      const oldPart = oldLines.length === 0 ? "0,0" : `1,${oldLines.length}`
+      const newPart = newLines.length === 0 ? "0,0" : `1,${newLines.length}`
+      pushFile("update", [`--- a/${path}`, `+++ b/${path}`, `@@ -${oldPart} +${newPart} @@`], body, newLines.length, oldLines.length)
+      continue
+    }
+    const diff = diffLineKinds(oldLines, newLines)
+    const hunks = buildMinimalHunks(diff.kinds, oldLines, newLines)
+    if (hunks.length === 0) continue
+    const additions = diff.kinds.filter((kind) => kind === "insert").length
+    const deletions = diff.kinds.filter((kind) => kind === "delete").length
+    pushFile("update", [`--- a/${path}`, `+++ b/${path}`], hunks, additions, deletions)
   }
   return files.length > 0 ? { files } : undefined
 }

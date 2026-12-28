@@ -225,12 +225,26 @@ keep their own name with all input redacted.
 For completed edit-family tool calls (`diff: true` in `AGY_TO_NATIVE`), the
 tool-part gateway calls `buildDiffMetadata` to construct `metadata.files[]`
 (`type`, `relativePath`, `filePath`, `patch`, `additions`, `deletions`) from
-agy's `{ type: "diff", path, oldText?, newText? }` content blocks as a
-whole-file single-hunk unified diff. Paths inside the session workspace are
-relativized against that workspace for display, so patch headers do not carry
-the `a//home/...` double-slash form. When agy sends no usable diff block (or the
-tool is not in the edit family), `complete()` runs without `metadata` so
-nothing is fabricated. The narration fallback is unchanged.
+agy's `{ type: "diff", path, oldText?, newText? }` content blocks as a minimal
+unified diff: an LCS line diff (no external library) emits one or more hunks
+with at most three context lines and truthful per-hunk and total counts; added
+files render `--- /dev/null` with `@@ -0,0 +1,N @@` and emptied files
+`@@ -1,N +0,0 @@`; identical texts produce no
+metadata. Inputs over 2000 lines per side fall back to the Phase 2b
+whole-file single hunk to bound the diff table memory. Paths inside the session
+workspace are relativized against that workspace for display, so patch headers
+do not carry the `a//home/...` double-slash form. When agy sends no usable diff
+block (or the tool is not in the edit family), `complete()` runs without
+`metadata` so nothing is fabricated. The narration fallback is unchanged.
+
+The agy workdir is per session (Phase 2c): the transport resolves the OpenCode
+session's project directory through `cwdForSession` (host session surface,
+fail-open) and passes it to the runtime, which uses it as the `session/new` cwd
+for that session's fresh, fork, and restore establishment paths. The agy child
+process cwd stays the plugin host location, and sessions without a resolvable
+directory keep the previous behavior. A live probe confirmed agy honors the
+`session/new` cwd over its process cwd, so no per-location child multiplexing
+is needed.
 
 #### Edit attribution observations (P-20261227-01)
 

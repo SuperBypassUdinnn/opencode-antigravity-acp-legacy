@@ -361,7 +361,7 @@ describe("toolEventMetadata", () => {
 })
 
 describe("buildDiffMetadata", () => {
-  it("builds an update unified patch with exact counts for a modified file", () => {
+  it("builds a minimal update patch with true counts for a modified file", () => {
     const meta = buildDiffMetadata({
       toolCallId: "call_1",
       name: "edit_file",
@@ -374,12 +374,107 @@ describe("buildDiffMetadata", () => {
           type: "update",
           relativePath: "src/a.ts",
           filePath: "src/a.ts",
-          patch: "--- a/src/a.ts\n+++ b/src/a.ts\n@@ -1,2 +1,3 @@\n-alpha\n-beta\n+alpha\n+gamma\n+delta",
-          additions: 3,
-          deletions: 2,
+          patch: "--- a/src/a.ts\n+++ b/src/a.ts\n@@ -1,2 +1,3 @@\n alpha\n-beta\n+gamma\n+delta",
+          additions: 2,
+          deletions: 1,
         },
       ],
     })
+  })
+
+  it("emits separate minimal hunks with context for distant changes", () => {
+    const lines = Array.from({ length: 30 }, (_, i) => `l${i + 1}`)
+    const oldText = lines.join("\n") + "\n"
+    const newText = oldText.replace("l2", "CHANGED-2").replace("l25", "CHANGED-25")
+    const meta = buildDiffMetadata({
+      toolCallId: "call_h",
+      name: "edit_file",
+      status: "completed",
+      content: [{ type: "diff", path: "src/h.ts", oldText, newText }],
+    })
+    const patch = meta?.files[0]?.patch ?? ""
+    expect(patch).toContain("@@ -1,5 +1,5 @@")
+    expect(patch).toContain("@@ -22,7 +22,7 @@")
+    expect(patch).toContain("-l2")
+    expect(patch).toContain("+CHANGED-2")
+    expect(patch).toContain("-l25")
+    expect(patch).toContain("+CHANGED-25")
+    expect(meta?.files[0]?.additions).toBe(2)
+    expect(meta?.files[0]?.deletions).toBe(2)
+  })
+
+  it("renders a zero-count new-side header for an emptied file", () => {
+    const meta = buildDiffMetadata({
+      toolCallId: "call_del",
+      name: "edit_file",
+      status: "completed",
+      content: [{ type: "diff", path: "src/gone.ts", oldText: "one\ntwo\n", newText: "" }],
+    })
+    expect(meta?.files[0]).toEqual({
+      type: "update",
+      relativePath: "src/gone.ts",
+      filePath: "src/gone.ts",
+      patch: "--- a/src/gone.ts\n+++ b/src/gone.ts\n@@ -1,2 +0,0 @@\n-one\n-two",
+      additions: 0,
+      deletions: 2,
+    })
+  })
+
+  it("merges nearby changes into one hunk like git diff -U3", () => {
+    const oldText = ["l1", "l2", "l3", "l4", "l5", "l6", "l7", "l8", "l9", "l10"].join("\n") + "\n"
+    const newText = oldText.replace("l2", "CHANGED-2").replace("l9", "CHANGED-9")
+    const meta = buildDiffMetadata({
+      toolCallId: "call_merge",
+      name: "edit_file",
+      status: "completed",
+      content: [{ type: "diff", path: "src/m.ts", oldText, newText }],
+    })
+    const patch = meta?.files[0]?.patch ?? ""
+    expect(patch).toContain("@@ -1,10 +1,10 @@")
+    expect(patch).toContain("-l2")
+    expect(patch).toContain("+CHANGED-9")
+    expect(meta?.files[0]?.additions).toBe(2)
+    expect(meta?.files[0]?.deletions).toBe(2)
+  })
+
+  it("falls back to the whole-file single hunk above the line bound", () => {
+    const big = Array.from({ length: 2100 }, (_, i) => `line-${i}`).join("\n") + "\n"
+    const newText = big.replace("line-0", "CHANGED")
+    const meta = buildDiffMetadata({
+      toolCallId: "call_big",
+      name: "edit_file",
+      status: "completed",
+      content: [{ type: "diff", path: "src/big.ts", oldText: big, newText }],
+    })
+    const patch = meta?.files[0]?.patch ?? ""
+    expect(patch).toContain("@@ -1,2100 +1,2100 @@")
+    expect(patch).toContain("-line-0")
+    expect(patch).toContain("+CHANGED")
+    expect(meta?.files[0]?.additions).toBe(2100)
+    expect(meta?.files[0]?.deletions).toBe(2100)
+  })
+
+  it("returns undefined for identical texts even above the line bound", () => {
+    const big = Array.from({ length: 2100 }, (_, i) => `line-${i}`).join("\n") + "\n"
+    expect(
+      buildDiffMetadata({
+        toolCallId: "call_bigsame",
+        name: "edit_file",
+        status: "completed",
+        content: [{ type: "diff", path: "src/same-big.ts", oldText: big, newText: big }],
+      }),
+    ).toBeUndefined()
+  })
+
+  it("returns undefined for identical texts", () => {
+    expect(
+      buildDiffMetadata({
+        toolCallId: "call_same",
+        name: "edit_file",
+        status: "completed",
+        content: [{ type: "diff", path: "src/same.ts", oldText: "a\nb\n", newText: "a\nb\n" }],
+      }),
+    ).toBeUndefined()
   })
 
   it("builds an add unified patch when oldText is absent", () => {

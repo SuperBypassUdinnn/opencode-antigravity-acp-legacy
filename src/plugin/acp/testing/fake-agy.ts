@@ -22,6 +22,8 @@ export type FakeAgy = AcpProcess & {
   readonly permissionResults: unknown[]
   readonly elicitationResults: unknown[]
   readonly clientToolResults: unknown[]
+  /** The cwd each accepted session/new carried, keyed by session id. */
+  readonly sessionCwds: Record<string, string | undefined>
 }
 
 interface FakeOpts {
@@ -118,6 +120,7 @@ export function createFakeAgy(
   // whether the system-prompt append meta was attached and how many MCP
   // servers were mirrored into the session.
   const sessionShapes = new Map<string, { appended: boolean; mcpCount: number }>()
+  const sessionCwds: Record<string, string | undefined> = {}
   // Elicit-headless scenario coordination: agy 1.6.0 carries ask_question as a
   // tool_call plus an elicitation/create. The turn only ends once the plugin
   // has both answered the elicitation AND responded to the tool call; leaving
@@ -336,6 +339,7 @@ export function createFakeAgy(
         const sessionId = opts.distinctSessionIds ? `fake-session-${nextSessionIndex++}` : "fake-session-1"
         const newParams = params as Json | undefined
         const newMcp = newParams?.mcpServers
+        sessionCwds[sessionId] = typeof newParams?.cwd === "string" ? newParams.cwd : undefined
         sessionShapes.set(sessionId, {
           appended: newParams?._meta !== undefined,
           mcpCount: Array.isArray(newMcp) ? newMcp.length : 0,
@@ -764,6 +768,9 @@ export function createFakeAgy(
     },
     get setModelCalls() {
       return setModelCalls
+    },
+    get sessionCwds() {
+      return sessionCwds
     },
     get setConfigOptionCalls() {
       return setConfigOptionCalls

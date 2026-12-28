@@ -182,6 +182,10 @@ export interface AcpTurnInput {
   // auxiliary tool guard can enforce the per-profile deny-all settings; absent
   // for primary turns.
   profile?: ProfileInfo
+  // The OpenCode session's project directory, passed as the per-session
+  // `session/new` cwd so agy operates where the session lives (Phase 2c,
+  // spec 8.2). Undefined falls back to the runtime's cwd (the host location).
+  cwd?: string
 }
 
 export interface AcpTurnSink {
@@ -865,6 +869,11 @@ export class AcpRuntime {
     }
 
     const plan = this.sessionMap.planTurn(key, deidTurn.contents)
+    // Per-session agy workdir (Phase 2c, spec 8.2): the OpenCode session's
+    // project directory becomes the session/new cwd; the child process cwd
+    // stays the host location and every fallback (missing or empty cwd) keeps
+    // today's behavior.
+    const sessionCwd = input.cwd !== undefined && input.cwd.length > 0 ? input.cwd : this.cwd
     // Resolve the MCP list once per agy session; every session establishment
     // path in this turn reuses the same resolved list.
     const mcpServers = await this.resolvedMcpServers()
@@ -876,7 +885,7 @@ export class AcpRuntime {
     let committed = false
     try {
       if (plan.kind === "forkAndContinue") {
-        const forked = await conn.forkSession(plan.forkFrom, this.cwd, mcpServers)
+        const forked = await conn.forkSession(plan.forkFrom, sessionCwd, mcpServers)
         sessionId = forked.sessionId
         newDeltaModelId = forked.models.currentModelId
         await conn.setModel(sessionId, input.modelId, forked.models.availableModels)
@@ -888,7 +897,7 @@ export class AcpRuntime {
       } else if (plan.kind === "replayFresh") {
         const info = await this.establishFreshSession(
           conn,
-          this.cwd,
+          sessionCwd,
           deidTurn.systemPrompt,
           systemPromptSupported,
           mcpServers,
@@ -927,7 +936,7 @@ export class AcpRuntime {
         // failure leaves the prior mapping untouched for retry.
         const info = await this.establishFreshSession(
           conn,
-          this.cwd,
+          sessionCwd,
           deidTurn.systemPrompt,
           systemPromptSupported,
           mcpServers,
@@ -947,7 +956,7 @@ export class AcpRuntime {
           try {
             const info = await conn.loadSession(
               mapped.agySessionId,
-              this.cwd,
+              sessionCwd,
               // Replayed in-band notices (e.g. TOS text) must be classified,
               // not skipped — a non-none/non-security_warning notice throws
               // into the same enrichTurnFailure path (spec 6.3, section 8).
@@ -986,7 +995,7 @@ export class AcpRuntime {
             })
             const info = await this.establishFreshSession(
               conn,
-              this.cwd,
+              sessionCwd,
               deidTurn.systemPrompt,
               systemPromptSupported,
               mcpServers,
@@ -1027,7 +1036,7 @@ export class AcpRuntime {
         } else {
           const info = await this.establishFreshSession(
             conn,
-            this.cwd,
+            sessionCwd,
             deidTurn.systemPrompt,
             systemPromptSupported,
             mcpServers,

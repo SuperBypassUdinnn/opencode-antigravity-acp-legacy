@@ -271,6 +271,10 @@ export interface AcpTransportConfig {
   // invoke_subagent tool calls into read-only OpenCode child sessions with
   // standard subagent metadata. Recording never affects display or narration.
   subagentSessions?: SubagentSessionBridge
+  // Resolves the OpenCode session's project directory for the per-session
+  // `session/new` cwd (Phase 2c, spec 8.2). Undefined or a failed resolution
+  // falls back to the runtime cwd (the host location).
+  cwdForSession?: (sessionID: string) => Promise<string | undefined>
   // The `thought_level` applied when a turn carries no variant thinking tier;
   // unset leaves agy's own default in place and never sends `session/set_config_option`.
   acp_thought_level?: string
@@ -469,8 +473,31 @@ export class AcpTransport {
     })
     synthesizer.start()
 
+    // Per-session agy workdir (Phase 2c, spec 8.2): resolve the session's
+    // project directory once per turn; a failed resolution is surfaced as a
+    // diagnostic and falls back to the runtime cwd inside the runtime.
+    let sessionCwd: string | undefined
+    if (sessionID !== undefined && this.config.cwdForSession !== undefined) {
+      sessionCwd = await this.config.cwdForSession(sessionID).catch((error: unknown) => {
+        this.config.onDiagnostic?.("warn", "ACP: cwdForSession failed; using the runtime cwd", {
+          sessionID,
+          error: error instanceof Error ? error.message : String(error),
+        })
+        return undefined
+      })
+    }
     const handle = await this.runtime.startTurn(
-      { key, modelId: turnModelId, contents, systemPrompt, headless, thoughtLevel, mode, profile: this.profile },
+      {
+        key,
+        modelId: turnModelId,
+        contents,
+        systemPrompt,
+        headless,
+        thoughtLevel,
+        mode,
+        profile: this.profile,
+        cwd: sessionCwd,
+      },
       { onUpdate: (update) => synthesizer.onUpdate(update) },
     )
     // The prompt frame was written to agy when startTurn resolved: attribute
