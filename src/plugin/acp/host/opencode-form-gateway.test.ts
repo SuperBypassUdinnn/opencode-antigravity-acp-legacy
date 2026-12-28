@@ -3,7 +3,7 @@ import type {
   AcpElicitationRequest,
   FormGateway,
 } from "../ports"
-import { createOpencodeFormGateway } from "./opencode-form-gateway"
+import { createOpencodeFormGateway, supportsInteractiveAcpForms } from "./opencode-form-gateway"
 
 type FormEvent = {
   type: string
@@ -298,5 +298,178 @@ describe("createOpencodeFormGateway", () => {
     expect(result).toEqual({ action: "error", message: "elicitation is not available in this run" })
     expect(createSpy).not.toHaveBeenCalled()
     expect(assertSpy).not.toHaveBeenCalled()
+  })
+
+  it("does not time out past the former 5-minute default when formWaitTimeoutMs is omitted", async () => {
+    vi.useFakeTimers()
+    try {
+      const { stream, emit } = eventStream()
+      const { gateway } = buildGateway({ stream })
+      const { request, meta } = elicitationRequest()
+
+      let settled = false
+      const promise = gateway.request(request, meta).then((result) => {
+        settled = true
+        return result
+      })
+      await vi.advanceTimersByTimeAsync(0)
+      await vi.advanceTimersByTimeAsync(600_000)
+      expect(settled).toBe(false)
+      emit({ type: "form.replied", data: { id: "frm_1", answer: { q1: "b" } } })
+      const result = await promise
+      expect(result).toEqual({ action: "accept", content: { q1: "b" } })
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it("settles cleanly on cancelAll without dangling wait", async () => {
+    const { stream, emit } = eventStream()
+    const cancelSpy = vi.fn(async () => undefined)
+    const { gateway } = buildGateway({
+      stream,
+      form: {
+        create: async () => ({ id: "frm_1" }),
+        get: async () => ({ state: { status: "pending" } }),
+        cancel: cancelSpy,
+      },
+    })
+    const { request, meta } = elicitationRequest()
+
+    const promise = gateway.request(request, meta)
+    await Promise.resolve()
+    await Promise.resolve()
+    await gateway.cancelAll("ses_1")
+    emit({ type: "form.cancelled", data: { id: "frm_1" } })
+    const result = await promise
+    expect(result).toEqual({ action: "cancel" })
+    expect(cancelSpy).toHaveBeenCalledWith(
+      expect.objectContaining({ sessionID: "ses_1", formID: "frm_1" }),
+    )
+  })
+
+  it("captures settled question answers for accepted single-select, multi-select, and free-text forms", async () => {
+    const { stream, emit } = eventStream()
+    const g = createOpencodeFormGateway({
+      form: {
+        create: async () => ({ id: "frm_1" }),
+        get: async () => ({ state: { status: "pending" } }),
+        cancel: async () => undefined,
+      },
+      events: stream,
+      assert: async () => undefined,
+      onDiagnostic: () => undefined,
+    })
+
+    const promise = g.request(
+      {
+        agySessionID: "agy_1",
+        message: "Configure",
+        requestedSchema: {
+          type: "object",
+          properties: {
+            choice: {
+              type: "string",
+              title: "Pick flavor",
+              oneOf: [{ const: "v", title: "Vanilla" }, { const: "c", title: "Chocolate" }],
+            },
+            toppings: {
+              type: "array",
+              title: "Toppings",
+              items: {
+                anyOf: [{ const: "n", title: "Nuts" }, { const: "s", title: "Sprinkles" }],
+              },
+            },
+            note: {
+              type: "string",
+              title: "Extra note",
+            },
+          },
+        },
+      },
+      { openCodeSessionID: "ses_1", headless: false },
+    )
+
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(g.peekQuestions("ses_1")).toEqual([
+      { question: "Pick flavor" },
+      { question: "Toppings" },
+      { question: "Extra note" },
+    ])
+
+    emit({
+      type: "form.replied",
+      data: { id: "frm_1", answer: { choice: "c", toppings: ["n", "s"], note: "extra hot" } },
+    })
+    const result = await promise
+    expect(result.action).toBe("accept")
+    expect(g.consumeAnswer("ses_1")).toEqual({
+      questions: [
+        { question: "Pick flavor" },
+        { question: "Toppings" },
+        { question: "Extra note" },
+      ],
+      answers: [["Chocolate"], ["Nuts", "Sprinkles"], ["extra hot"]],
+      output: "Q: Pick flavor\nA: Chocolate\n\nQ: Toppings\nA: Nuts, Sprinkles\n\nQ: Extra note\nA: extra hot",
+    })
+    expect(g.consumeAnswer("ses_1")).toBeUndefined()
+  })
+
+  it("does not enqueue answers for cancelled, errored, or headless forms and clears on cancelAll", async () => {
+    const { stream, emit } = eventStream()
+    const g = createOpencodeFormGateway({
+      form: {
+        create: async () => ({ id: "frm_cancel" }),
+        get: async () => ({ state: { status: "pending" } }),
+        cancel: async () => undefined,
+      },
+      events: stream,
+      assert: async () => undefined,
+      onDiagnostic: () => undefined,
+    })
+
+    const headlessRes = await g.request(elicitationRequest({ headless: true }).request, {
+      openCodeSessionID: "ses_1",
+      headless: true,
+    })
+    expect(headlessRes.action).toBe("error")
+    expect(g.consumeAnswer("ses_1")).toBeUndefined()
+
+    const cancelPromise = g.request(elicitationRequest().request, {
+      openCodeSessionID: "ses_1",
+      headless: false,
+    })
+    await Promise.resolve()
+    await Promise.resolve()
+    emit({ type: "form.cancelled", data: { id: "frm_cancel" } })
+    expect((await cancelPromise).action).toBe("cancel")
+    expect(g.consumeAnswer("ses_1")).toBeUndefined()
+    expect(g.peekQuestions("ses_1")).toBeUndefined()
+  })
+})
+
+describe("supportsInteractiveAcpForms", () => {
+  it("returns true when toolPart API is exposed regardless of version", () => {
+    expect(supportsInteractiveAcpForms({ hasToolPartAPI: true })).toBe(true)
+    expect(supportsInteractiveAcpForms({ appVersion: "2.6.7", hasToolPartAPI: true })).toBe(true)
+    expect(supportsInteractiveAcpForms({ appVersion: "2.6.7-fork.1", hasToolPartAPI: true })).toBe(true)
+  })
+
+  it("returns true for fork builds at or after 2.6.7-fork.2 and newer fork rebases", () => {
+    expect(supportsInteractiveAcpForms({ appVersion: "2.6.7-fork.2", hasToolPartAPI: false })).toBe(true)
+    expect(supportsInteractiveAcpForms({ appVersion: "v2.6.7-fork.5", hasToolPartAPI: false })).toBe(true)
+    expect(supportsInteractiveAcpForms({ appVersion: "2.6.8-fork.1", hasToolPartAPI: false })).toBe(true)
+    expect(supportsInteractiveAcpForms({ appVersion: "3.0.0-fork.1", hasToolPartAPI: false })).toBe(true)
+  })
+
+  it("returns false for stock OpenCode builds, older fork builds, and missing versions without toolPart", () => {
+    expect(supportsInteractiveAcpForms({ appVersion: "2.6.7", hasToolPartAPI: false })).toBe(false)
+    expect(supportsInteractiveAcpForms({ appVersion: "2.6.8", hasToolPartAPI: false })).toBe(false)
+    expect(supportsInteractiveAcpForms({ appVersion: "3.0.0", hasToolPartAPI: false })).toBe(false)
+    expect(supportsInteractiveAcpForms({ appVersion: "2.6.7-fork.1", hasToolPartAPI: false })).toBe(false)
+    expect(supportsInteractiveAcpForms({ appVersion: "2.6.6-fork.9", hasToolPartAPI: false })).toBe(false)
+    expect(supportsInteractiveAcpForms({ appVersion: "", hasToolPartAPI: false })).toBe(false)
+    expect(supportsInteractiveAcpForms({ appVersion: undefined, hasToolPartAPI: false })).toBe(false)
   })
 })

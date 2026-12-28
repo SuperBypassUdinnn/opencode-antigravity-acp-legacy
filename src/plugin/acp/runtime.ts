@@ -33,7 +33,7 @@
  *     AcpRuntime class, AcpTurnInput, AcpTurnSink, AcpTurnHandle,
  *     AcpTurnOutcome, sessionQueues (per-session serialisation),
  *     beginActivity()/endActivity() (idle accounting), AcpSessionMap planner
- *     (delta, forkAndContinue, replayFresh, freshCompaction).
+ *     (delta, replayFresh, freshCompaction).
  */
 import { mkdirSync, mkdtempSync, rmSync, statSync } from "node:fs"
 import { join } from "node:path"
@@ -897,18 +897,7 @@ export class AcpRuntime {
     let promptBlocks = plan.promptBlocks
     let committed = false
     try {
-      if (plan.kind === "forkAndContinue") {
-        const forked = await conn.forkSession(plan.forkFrom, sessionCwd, mcpServers)
-        sessionId = forked.sessionId
-        this.markSessionLoaded(conn, sessionId)
-        newDeltaModelId = forked.models.currentModelId
-        await conn.setModel(sessionId, input.modelId, forked.models.availableModels)
-        await this.applyTurnConfig(conn, sessionId, input)
-        // Deliberately do not commit here: the forked session only holds the
-        // delivered prefix until the prompt settles. The full contents are
-        // committed in commitTurn on success, so a failed prompt leaves the
-        // mapping unchanged instead of advancing past an undelivered message.
-      } else if (plan.kind === "replayFresh") {
+      if (plan.kind === "replayFresh") {
         const info = await this.establishFreshSession(
           conn,
           sessionCwd,
@@ -963,6 +952,7 @@ export class AcpRuntime {
         const mapped = this.sessionMap.get(key)
         if (mapped && this.loadedSet(conn).has(mapped.agySessionId)) {
           sessionId = mapped.agySessionId
+          await this.applyTurnConfig(conn, sessionId, input)
         } else if (mapped) {
           // Rebuild the MCP list from the recorded server names against the
           // current catalog so a reload never re-sends stale definitions.
@@ -1251,13 +1241,12 @@ export class AcpRuntime {
         this.sessionMap.commitFresh(key, sessionId, newDeltaModelId, contents)
       }
     } else {
-      // Establishment paths (forkAndContinue, replayFresh, freshCompaction)
-      // and the committed respawned-load replay commit full contents only on
-      // success (forkAndContinue and freshCompaction commit nothing prior;
-      // replayFresh and respawned-load replay commit only the delivered prefix
-      // before the prompt). A prompt failure never reaches this branch, so the
-      // mapping is left unchanged or invalidated, never advanced with an
-      // undelivered message.
+      // Establishment paths (replayFresh, freshCompaction) and the committed
+      // respawned-load replay commit full contents only on success
+      // (freshCompaction commits nothing prior; replayFresh and respawned-load
+      // replay commit only the delivered prefix before the prompt). A prompt
+      // failure never reaches this branch, so the mapping is left unchanged or
+      // invalidated, never advanced with an undelivered message.
       this.sessionMap.commitFresh(key, sessionId, newDeltaModelId, contents)
     }
 

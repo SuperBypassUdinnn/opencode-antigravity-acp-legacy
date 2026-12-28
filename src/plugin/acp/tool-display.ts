@@ -85,6 +85,10 @@ const manageSubagentsSpec: NativeToolSpec = {
     field("prompt", "Prompt"),
   ],
 }
+const questionSpec: NativeToolSpec = {
+  name: "question",
+  inputFields: [field("questions", "Questions")],
+}
 const todoSpec: NativeToolSpec = { name: "todowrite", inputFields: [field("todos", "Todos")], todo: true }
 
 /**
@@ -120,6 +124,8 @@ const AGY_TO_NATIVE: Record<string, NativeToolSpec> = {
   // Subagent family
   invoke_subagent: subagentSpec,
   manage_subagents: manageSubagentsSpec,
+  // Question family
+  ask_question: questionSpec,
   // Todo family: status normalization
   todo: todoSpec,
   todowrite: todoSpec,

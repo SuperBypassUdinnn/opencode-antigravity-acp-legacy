@@ -2,27 +2,9 @@
  * ACP-owned base context windows.
  *
  * Purpose: Own base context windows for ACP catalog models without native Antigravity model definitions.
- * Data & Logic Flow: acpBaseModelWindow strips the tier suffix, looks up ACP_BASE_WINDOWS; acpModelLimits returns the compaction-plan window.
+ * Data & Logic Flow: acpBaseModelWindow strips the tier suffix, looks up ACP_BASE_WINDOWS; acpModelLimits returns the full base window and output cap.
  * Key Components: AcpModelWindow, AcpModelLimits, ACP_BASE_WINDOWS, ACP_FALLBACK_WINDOW, acpBaseModelWindow, acpModelLimits.
- *
- * Purpose:
- *     Owns the base context window for each ACP catalog model without relying
- *     on the deleted native Antigravity model definitions (spec 7.3). The base
- *     window is the context size agy advertises for the model before compaction
- *     alignment; derived plans then advertise a validated, aligned window.
- *
- * Data & Logic Flow:
- *     acpBaseModelWindow(modelId) strips a trailing tier suffix (low/medium/high/xhigh)
- *     and looks the base up in ACP_BASE_WINDOWS. acpModelLimits(modelId, plan)
- *     returns { context: plan.advertisedWindow, output: base.output } so the
- *     advertised context is always the compaction-plan window, never a native
- *     definition limit.
- *
- * Key Components: AcpModelWindow, AcpModelLimits, ACP_BASE_WINDOWS,
- *     ACP_FALLBACK_WINDOW, acpBaseModelWindow, acpModelLimits.
  */
-
-import type { CompactionPlan } from "../compaction/alignment"
 
 export interface AcpModelWindow {
   context: number
@@ -58,14 +40,13 @@ export function acpBaseModelWindow(acpModelId: string): AcpModelWindow | undefin
 }
 
 /**
- * Returns the model's limits for a compaction plan. The advertised context is
- * plan.advertisedWindow (already validated to be <= the model window); output
- * comes from the base window or the fallback.
+ * Returns the model's full advertised limits directly from its base window (or
+ * fallback). OpenCode's own compaction settings govern when compaction fires.
  */
-export function acpModelLimits(acpModelId: string, plan: CompactionPlan): AcpModelLimits {
+export function acpModelLimits(acpModelId: string): AcpModelLimits {
   const base = acpBaseModelWindow(acpModelId) ?? ACP_FALLBACK_WINDOW
   return {
-    context: plan.advertisedWindow,
+    context: base.context,
     output: base.output,
   }
 }

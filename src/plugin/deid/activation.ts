@@ -38,6 +38,7 @@ export function createDeidActivation(opts: {
   integrationEnabled: boolean
   mode: "partial" | "strict"
   profileHome: string
+  isBuiltin?: boolean
   explicitGeminiDir: string
   mcpScope: string
   hostStateFile: string
@@ -61,6 +62,8 @@ export function createDeidActivation(opts: {
   const geminiRoot = resolveGeminiRoot({
     explicitGeminiDir: opts.explicitGeminiDir,
     mcpScope: opts.mcpScope,
+    profileHome: opts.profileHome,
+    isBuiltin: opts.isBuiltin ?? true,
   })
   const adapterPaths = deidAdapterPaths(geminiRoot)
   const dataDir = adapterPaths.dataDir

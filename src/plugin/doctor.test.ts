@@ -188,23 +188,22 @@ describe("collectDoctorReport coverage", () => {
     })
   })
 
-  it("reports invalid compaction values as diagnostics and falls back to the default", async () => {
+  it("reports legacy acp_auto_compact_override as a legacy-key diagnostic without failing load", async () => {
     const home = makeRoot()
     const directory = makeRoot()
     const configDir = join(home, ".config", "opencode")
     mkdirSync(configDir, { recursive: true })
-    writeJson(join(configDir, "antigravity.json"), { acp_auto_compact_override: "bogus" })
+    writeJson(join(configDir, "antigravity.json"), { acp_auto_compact_override: "85%" })
 
     const report = await collectDoctorReport(baseInput(home, directory))
 
     expect(report.config.usable).toBe(true)
     expect(
       report.config.diagnostics.some(
-        (d) => d.code === "invalid-value" && d.key === "acp_auto_compact_override",
+        (d) => d.code === "legacy-key" && d.key === "acp_auto_compact_override",
       ),
     ).toBe(true)
-    expect(report.compaction.configured).toBe("85%")
-    expect(report.compaction.effective).toEqual({ kind: "percent", percent: 85 })
+    expect(report.compaction.configured).toBe("opencode-managed")
     expect(report.compaction.diagnostic).toBeDefined()
     expect(report.compaction.bounds).toEqual({ percentMin: 50, percentMax: 95, tokenFloor: 131072 })
   })
@@ -744,5 +743,32 @@ describe("collectDoctorReport deid", () => {
         diagnostic.includes("requires phase-2 delivery"),
       ),
     ).toBe(false)
+  })
+
+  it("resolves <profile.home>/.gemini for named profiles when acp_mcp_scope is managed", async () => {
+    const home = makeRoot()
+    const directory = makeRoot()
+    const vaultRoot = makeRoot()
+    const vaultFile = join(vaultRoot, "vault.json")
+    writeFileSync(vaultFile, JSON.stringify({ version: 1, values: [] }), "utf-8")
+    process.env.DEID_VAULT_PATH = vaultFile
+    process.env.XDG_DATA_HOME = makeRoot()
+
+    const namedHome = join(home, "profiles", "work", "home")
+    const configDir = join(home, ".config", "opencode")
+    mkdirSync(configDir, { recursive: true })
+    writeJson(join(configDir, "antigravity.json"), {
+      acp_deid_integration: true,
+      acp_deid_mode: "partial",
+      acp_mcp_scope: "managed",
+      profiles: { work: { home: namedHome } },
+    })
+
+    const report = await collectDoctorReport(baseInput(home, directory))
+
+    expect(report.deid.diagnostics).toEqual([])
+    expect(report.deid.hooks).toHaveLength(2)
+    expect(report.deid.hooks[0]!.geminiRoot).toBe(managedGeminiDir())
+    expect(report.deid.hooks[1]!.geminiRoot).toBe(join(namedHome, ".gemini"))
   })
 })

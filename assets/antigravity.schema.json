@@ -50,11 +50,6 @@
       ],
       "description": "How auxiliary OpenCode requests (title, compaction, generate) are handled: agy routes them through isolated agy ACP sessions; skip fails them locally without spawning agy."
     },
-    "acp_auto_compact_override": {
-      "default": "85%",
-      "type": "string",
-      "description": "Compaction threshold sent to agy as AGY_CLI_AUTO_COMPACT_OVERRIDE. Integer percentage 50% through 95%, or absolute integer tokens (optional K or M suffix) of at least 128K (131072). Out-of-window values fall back to 85% at model selection."
-    },
     "agy_path": {
       "default": "agy",
       "type": "string",

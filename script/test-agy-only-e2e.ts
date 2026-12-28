@@ -444,13 +444,13 @@ async function criterion6(input: CheckInput): Promise<{ status: Status; detail: 
     const configPath = join(base, "config", "opencode", "antigravity.json")
     const content = JSON.parse(readFileSync(configPath, "utf8"))
     const hasKeys = typeof content.agy_path === "string" && typeof content.acp_min_version === "string"
-    // An invalid override value is ignored with a diagnostic (per-key parse).
-    writeFileSync(configPath, JSON.stringify({ ...content, acp_auto_compact_override: "bogus" }))
+    // A legacy key is kept verbatim in the file and reported as a legacy-key diagnostic.
+    writeFileSync(configPath, JSON.stringify({ ...content, acp_auto_compact_override: "85%" }))
     const invalidContent = JSON.parse(readFileSync(configPath, "utf8"))
-    const overrideIgnored = invalidContent.acp_auto_compact_override === "bogus" // stored verbatim; loader falls back per-key
+    const overrideIgnored = invalidContent.acp_auto_compact_override === "85%" // stored verbatim; loader flags legacy-key
     rmSync(base, { recursive: true, force: true })
     if (hasKeys && overrideIgnored) {
-      return record("6", name, "PASS", "v2 config loads valid keys; invalid per-key values are kept verbatim in the file and the loader falls back to the schema default per key (doctor reports the diagnostic); unit tests cover legacy/unknown key reporting")
+      return record("6", name, "PASS", "v2 config loads valid keys; retired legacy keys are kept verbatim in the file and reported as legacy-key diagnostics by doctor; unit tests cover legacy/unknown key reporting")
     }
     return record("6", name, "FAIL", `config keys present: ${hasKeys}; invalid override stored: ${overrideIgnored}`)
   } catch (error) {

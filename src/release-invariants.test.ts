@@ -170,14 +170,15 @@ describe("index.ts surface (Task 16)", () => {
   })
 })
 
-describe("aisdk fetch indirection (plugin reload)", () => {
-  it("routes the SDK hook through activeFetch instead of closing over the generation router", () => {
+describe("http.request fetch indirection (plugin reload)", () => {
+  it("routes the http.request hook through activeFetch instead of closing over the generation router", () => {
     const v2Source = readSrc("v2.ts")
-    expect(v2Source).toContain("activeFetch()(input, init)")
+    expect(v2Source).toContain("activeFetch()(event.request)")
+    expect(v2Source).not.toContain("ctx.aisdk.hook")
     // A direct capture would strand in-flight turns on the disposed manager
     // after a plugin reload (observed 2026-12-26T23:41Z: retry loop hit the
     // stale closure after reconciliation and the turn failed).
-    expect(v2Source).not.toMatch(/fetch: ?\(input, ?init\) ?=> ?router\.fetch\(input, ?init\)/)
+    expect(v2Source).not.toMatch(/router\.fetch\(event\.request\)/)
     expect(v2Source).toContain("setActiveRouter")
     expect(v2Source).toContain("clearActiveRouter(routerGeneration)")
   })

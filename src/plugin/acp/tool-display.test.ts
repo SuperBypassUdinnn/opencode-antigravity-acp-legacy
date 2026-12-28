@@ -143,6 +143,13 @@ describe("mapToolForDisplay", () => {
     })
   })
 
+  it("maps ask_question to the native question card with canonical questions field", () => {
+    expect(mapToolForDisplay("ask_question")).toEqual({
+      name: "question",
+      inputFields: [{ key: "questions", aliases: ["Questions"] }],
+    })
+  })
+
   it("maps invoke_subagent to the native subagent card with agy's real fields and keeps manage_subagents named", () => {
     expect(mapToolForDisplay("invoke_subagent")).toEqual({
       name: "subagent",

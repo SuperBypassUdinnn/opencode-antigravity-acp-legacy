@@ -30,6 +30,7 @@
 //
 //
 import type { AcpToolCallObservation, ToolPartGateway } from "../ports"
+import type { QuestionStateProvider } from "./opencode-form-gateway"
 import { buildDiffMetadata, extractTextContent, mapToolForDisplay, redactInput } from "../tool-display"
 
 /**
@@ -93,8 +94,9 @@ export function createOpencodeToolPartGateway(options: {
   toolPart: AcpToolPartAPI
   onDiagnostic: (level: "warn" | "debug", message: string, fields?: Record<string, unknown>) => void
   workspaceRoot?: string
+  questionState?: QuestionStateProvider
 }): ToolPartGateway {
-  const { toolPart, onDiagnostic, workspaceRoot } = options
+  const { toolPart, onDiagnostic, workspaceRoot, questionState } = options
 
   async function reflect(
     observation: AcpToolCallObservation,
@@ -124,16 +126,35 @@ export function createOpencodeToolPartGateway(options: {
       if (status === COMPLETED_STATUS) {
         // The first observation of a call may already be terminal, so make
         // sure the running part exists before settling it.
-        await toolPart.start({ sessionID, id, name: displayName, input })
-        const metadata = spec.diff ? buildDiffMetadata(observation, { workspaceRoot }) : undefined
+        const isQuestion = displayName === "question"
+        const settledQuestion = isQuestion ? questionState?.consumeAnswer(sessionID) : undefined
+        const pendingQuestions =
+          isQuestion && !input && !settledQuestion ? questionState?.peekQuestions(sessionID) : undefined
+        const startInput =
+          input ??
+          (settledQuestion
+            ? { questions: settledQuestion.questions }
+            : pendingQuestions
+              ? { questions: pendingQuestions }
+              : undefined)
+        await toolPart.start({ sessionID, id, name: displayName, input: startInput })
+        const diffMetadata = spec.diff ? buildDiffMetadata(observation, { workspaceRoot }) : undefined
+        const metadata = diffMetadata
+          ? { files: diffMetadata.files }
+          : settledQuestion
+            ? { answers: settledQuestion.answers }
+            : undefined
         return await toolPart.complete({
           sessionID,
           id,
-          output: outputText(observation),
-          ...(metadata !== undefined ? { metadata: { files: metadata.files } } : {}),
+          output: outputText(observation) ?? settledQuestion?.output,
+          ...(metadata !== undefined ? { metadata } : {}),
         })
       }
-      return await toolPart.start({ sessionID, id, name: displayName, input })
+      const pendingQuestions =
+        displayName === "question" && !input ? questionState?.peekQuestions(sessionID) : undefined
+      const startInput = input ?? (pendingQuestions ? { questions: pendingQuestions } : undefined)
+      return await toolPart.start({ sessionID, id, name: displayName, input: startInput })
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
       onDiagnostic("debug", "ACP: tool part reflection failed; falling back to narration", {

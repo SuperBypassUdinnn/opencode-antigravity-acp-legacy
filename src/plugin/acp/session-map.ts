@@ -32,7 +32,12 @@ export function isCompactionCheckpoint(content: GeminiContent): boolean {
 
 /** UTF-8 byte size of one content block. */
 export function blockBytes(block: AcpContentBlock): number {
-  const text = block.type === "text" ? block.text : block.data
+  const text =
+    block.type === "text"
+      ? block.text
+      : block.type === "image"
+        ? block.data
+        : block.resource.blob
   return new TextEncoder().encode(text).length
 }
 /**
@@ -90,10 +95,22 @@ export function boundedPrefixBlocks(
         if (trimmed.length > 0) {
           kept.unshift({ type: "text", text: trimmed })
         }
-      } else {
+      } else if (block.type === "image") {
         const trimmed = utf8TrimToBytes(block.data, remaining)
         if (trimmed.length > 0) {
           kept.unshift({ type: "image", data: trimmed, mimeType: block.mimeType })
+        }
+      } else {
+        const trimmed = utf8TrimToBytes(block.resource.blob, remaining)
+        if (trimmed.length > 0) {
+          kept.unshift({
+            type: "resource",
+            resource: {
+              uri: block.resource.uri,
+              mimeType: block.resource.mimeType,
+              blob: trimmed,
+            },
+          })
         }
       }
       remaining = 0
@@ -262,20 +279,38 @@ export function contentFingerprint(c: GeminiContent): string {
   return JSON.stringify({ role: c.role, textParts, images, toolParts })
 }
 
+function inlineDataToAcpBlock(
+  inlineData: { mimeType: string; data: string },
+  index: number,
+): AcpContentBlock {
+  if (inlineData.mimeType.startsWith("image/")) {
+    return { type: "image", data: inlineData.data, mimeType: inlineData.mimeType }
+  }
+  return {
+    type: "resource",
+    resource: {
+      uri: `attachment://inline-${String(index)}`,
+      mimeType: inlineData.mimeType,
+      blob: inlineData.data,
+    },
+  }
+}
+
 export function geminiPartsToAcpBlocks(parts: GeminiPart[]): AcpContentBlock[] {
   const blocks: AcpContentBlock[] = []
+  let inlineIndex = 0
   for (const part of parts) {
     if (typeof part.text === "string") {
       blocks.push({ type: "text", text: part.text })
     } else if (part.inlineData) {
-      blocks.push({ type: "image", data: part.inlineData.data, mimeType: part.inlineData.mimeType })
+      blocks.push(inlineDataToAcpBlock(part.inlineData, inlineIndex++))
     } else if (hasSerializablePart(part)) {
       // Tool calls/results (and any other non-text part shape) are serialized
       // as text so historical tool work survives a fresh-session handoff
       // instead of being silently dropped (spec 6.1).
       blocks.push({ type: "text", text: serializeToolPart(part) })
-      for (const img of functionResponseImages(part)) {
-        blocks.push({ type: "image", data: img.data, mimeType: img.mimeType })
+      for (const media of functionResponseImages(part)) {
+        blocks.push(inlineDataToAcpBlock(media, inlineIndex++))
       }
     }
   }
@@ -296,7 +331,6 @@ function fingerprintForVersion(version: FingerprintVersion | undefined): (c: Gem
 
 export type TurnPlan =
   | { kind: "delta"; promptBlocks: AcpContentBlock[]; sentCount: number }
-  | { kind: "forkAndContinue"; forkFrom: string; promptBlocks: AcpContentBlock[] }
   | { kind: "replayFresh"; promptBlocks: AcpContentBlock[]; prefixBlocks: AcpContentBlock[] }
   | { kind: "freshCompaction"; promptBlocks: AcpContentBlock[] }
 
@@ -325,21 +359,8 @@ export class AcpSessionMap {
       lcp++
     }
 
-    // contents.length <= LCP (regenerate / truncate / branch from an early point) -> replayFresh.
-    // Never fork here: forking would inherit the answer being regenerated.
-    // The replayed prefix is bounded to the handoff budget so downstream
-    // truncation cannot cut the current user request (spec 7.1.1).
-    if (contents.length <= lcp) {
-      const last = contents[contents.length - 1]
-      return {
-        kind: "replayFresh",
-        prefixBlocks: boundedPrefixBlocks(geminiPartsToAcpBlocks(partsOf(contents.slice(0, -1)))),
-        promptBlocks: last ? geminiPartsToAcpBlocks(last.parts) : [],
-      }
-    }
-
     // LCP === stored && contents longer -> delta with prompt = new tail
-    if (lcp === stored.length) {
+    if (lcp === stored.length && contents.length > stored.length) {
       return {
         kind: "delta",
         promptBlocks: geminiPartsToAcpBlocks(partsOf(contents.slice(stored.length))),
@@ -347,11 +368,15 @@ export class AcpSessionMap {
       }
     }
 
-    // LCP < stored && contents longer than LCP -> forkAndContinue at the LCP point
+    // Any divergence, revert, regenerate, or truncation (lcp < stored.length
+    // or contents.length <= lcp) -> replayFresh with a fresh session/new and
+    // bounded surviving prefix. Never use session/fork here: ACP session/fork
+    // has no truncation index and leaks reverted turns from the old tip.
+    const last = contents[contents.length - 1]
     return {
-      kind: "forkAndContinue",
-      forkFrom: mapped.agySessionId,
-      promptBlocks: geminiPartsToAcpBlocks(partsOf(contents.slice(lcp))),
+      kind: "replayFresh",
+      prefixBlocks: boundedPrefixBlocks(geminiPartsToAcpBlocks(partsOf(contents.slice(0, -1)))),
+      promptBlocks: last ? geminiPartsToAcpBlocks(last.parts) : [],
     }
   }
 

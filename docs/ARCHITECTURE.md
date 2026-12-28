@@ -168,25 +168,30 @@ dispatching to a profile, and clears only through explicit `retry after review`
 (`ProfileHealthService.retryAfterReview`), which disposes that profile stack and
 clears its stale session records. Auth, quota, and security notices do not bench.
 
-### 5. Compaction override validation and alignment
+### 5. Full context windows and OpenCode-managed compaction
 
-`acp_auto_compact_override` (default `85%`) is parsed as an integer `50%`-`95%`
-or absolute tokens (optional `K`/`M` suffix, floor 128K). `validateCompactionOverride`
-rejects out-of-window values with an `above-window` reason; ineffective overrides
-send no `AGY_CLI_AUTO_COMPACT_OVERRIDE` env. `deriveCompactionPlan` guarantees
-`triggerTokens <= advertisedWindow <= modelWindow`. S3-derived constants
-(`AGY_DEFAULT_COMPACTION_TOKENS`, `AGY_DEFAULT_COMPACTION_MARGIN_TOKENS`,
-`OPENCODE_COMPACTION_RATIO`) pin the measured agy threshold minus margin. The
-profile stack clears any stale host-provided `AGY_CLI_AUTO_COMPACT_OVERRIDE`
-before applying the manager-controlled value, so the host environment cannot
-leak into the agy child.
+`acpModelLimits(modelId)` advertises each model's full base context window and
+output limit directly from `ACP_BASE_WINDOWS` / `ACP_FALLBACK_WINDOW` (e.g.,
+`1,048,576` for 1M models). Compaction is governed solely by OpenCode's own
+compaction configuration. `AGY_CLI_AUTO_COMPACT_OVERRIDE` is never injected into
+`agy`, and any inherited host value is stripped from `spawnEnv`. The legacy
+`acp_auto_compact_override` key is retired in `OBSOLETE_CONFIG_KEYS` (existing
+files load with a `legacy-key` diagnostic and drop the key on explicit save or
+migration).
 
 ### 6. Session-map commit on success
 
-`AcpSessionMap` commits only the delivered prefix on establishment (fork, replay,
+`AcpSessionMap` commits only the delivered prefix on establishment (`replayFresh`,
 respawned load). The current user message is committed only in post-prompt
 bookkeeping on success; any prompt failure leaves the mapping unchanged or
 invalidated, never advanced.
+
+Any history divergence, revert, regenerate, or truncation (`lcp < stored.length`
+or `contents.length <= lcp`) selects `replayFresh` (`session/new` plus a bounded
+surviving prefix) instead of ACP `session/fork`, so reverted turns never leak
+from the old session tip. Non-image `inlineData` attachments (such as
+`application/pdf`) are encoded as ACP `{ type: "resource", resource: { uri,
+mimeType, blob } }` embedded blobs while `image/*` stays `{ type: "image" }`.
 
 A new or changed OpenCode compaction checkpoint at `contents[0]` produces
 `freshCompaction`: the runtime establishes a fresh agy session, sends the full
@@ -353,15 +358,18 @@ message, and the gateway maps that cancellation to an elicitation error so agy
 falls back to its numbered text question. The runtime detects the pending
 headless `ask_question` tool call and completes it through a client-to-server
 `session/update` (`AcpConnection.notifyToolCallUpdate`), so agy proceeds,
-delivers the question text to the user, and ends the turn cleanly. Interactive
-elicitation shares the same termination guarantee: the form wait is bounded
-(`FORM_WAIT_TIMEOUT_MS`, five minutes, injectable as `formWaitTimeoutMs` in
-tests), and when the bound fires the form is cancelled and the elicitation is
-answered with an error, so agy falls back to its numbered text question instead
-of hanging on an unanswered elicitation (live incident 2026-12-25, agy 1.6.3: a
-client that never rendered the created form previously hung the whole turn). An
+delivers the question text to the user, and ends the turn cleanly. Interactive elicitation is host-aware (`supportsInteractiveAcpForms`): on fork
+hosts exposing `ctx.session.toolPart` or a `-fork.<N>` version at or after
+`2.6.7-fork.2` (including newer fork rebases such as `2.6.8-fork.1`), forms wait
+without a timeout until the user replies or cancels, the event stream ends,
+`cancelAll` runs, or the plugin disposes. Stock OpenCode hosts without form
+event support report `formsAvailable: false` and fall back immediately to agy's
+numbered text question. `formWaitTimeoutMs` remains optional for tests. An
 ordinary user cancellation still answers `cancel` so agy skips the question
-tool.
+tool. `ask_question` maps to the native `question` tool card in
+`src/plugin/acp/tool-display.ts`, and accepted form replies pass
+`input.questions`, `metadata.answers`, and formatted `Q:/A:` fallback `output`
+from `opencode-form-gateway.ts` into `opencode-tool-part-gateway.ts`.
 
 Interactive questions map agy's `requestedSchema` to OpenCode form fields in
 `src/plugin/acp/elicitation.ts`: `oneOf` option lists and array `anyOf` lists
@@ -705,26 +713,35 @@ runner has no ambient vault) on top of the stub shim.
 ## V2 Provider Registration (`src/v2.ts`)
 
 `AntigravityV2Plugin` (id `opencode-antigravity-acp`) registers only provider
-`antigravity-acp`. Setup loads config, sets the child registry limit, probes agy
+`antigravity-acp` using OpenCode's native `@opencode/ai/providers/google`
+package with dummy `{ apiKey, baseURL }` settings and a
+`ctx.session.hook("http.request", ...)` short-circuit to `activeFetch()`.
+Setup loads config, sets the child registry limit, probes agy
 presence, wires `runStartup`, builds the profile runtime manager, router, health
 service, quota/auth/settings services, and registers the dashboard RPC. Model
 catalog loading stays lazy. No native provider, OAuth method, native model
-transform, `google_search`, or `ctx.aisdk.hook("google")` is registered.
+transform, `google_search`, or `ctx.aisdk.hook` is registered. For non-builtin
+named profiles running with `mcpScope: "inherit"` (when `acp_gemini_dir` is
+unset), `resolveGeminiRoot` and `resolveSubagentGeminiRoot` resolve
+`<profile.home>/.gemini` as the persistent root for `deid` and
+`subagent-reporter` hooks while keeping builtin `default` and `isolated`
+rejected.
 
 ## Config Schema v2
 
 Keys: `config_version`, `profiles`, `default_profile`, `max_profiles`,
-`acp_aux_requests`, `acp_auto_compact_override`, `agy_path`, `acp_min_version`,
+`acp_aux_requests`, `agy_path`, `acp_min_version`,
 `acp_sandbox`, `acp_idle_ms`, `acp_permission_fallback`, `acp_auto_approve`,
 `acp_mcp_scope`, `acp_gemini_dir`, `acp_mcp_include`, `acp_mcp_exclude`,
-`acp_max_concurrent_children`, `acp_thought_level`, `acp_tool_narration`, `acp_deid_integration`, `acp_deid_mode`, `acp_tool_expose`, `acp_tool_expose_allowlist`, `debug`.
+`acp_max_concurrent_children`, `acp_thought_level`, `acp_tool_narration`, `acp_deid_integration`, `acp_deid_mode`, `acp_deid_strict_media_extensions`, `acp_deid_strict_deny_tools`, `acp_tool_expose`, `acp_tool_expose_allowlist`, `acp_subagent_shadow_sessions`, `debug`.
 
 `profiles`, `default_profile`, and `max_profiles` are user-config only.
 `max_profiles` defaults to 5 (range 1-10) and counts named profiles only;
 `default` is always present, uses real `$HOME`, cannot be deleted, and is not
 counted. `acp_aux_requests` is `agy` or `skip` (default `agy`).
-`acp_auto_compact_override` defaults to `85%`. `acp_tool_narration` is
-`summary`/`full`/`off` (default `summary`). `debug` defaults false.
+`acp_tool_narration` is `summary`/`full`/`off` (default `summary`). `debug`
+defaults false. `acp_auto_compact_override` is retired and kept in
+`OBSOLETE_CONFIG_KEYS` for clean legacy migration.
 
 The generated schema (`assets/antigravity.schema.json`) and settings table
 (`docs/SETTINGS.md`) are produced from `SETTINGS` in `src/plugin/config/registry.ts`
@@ -751,9 +768,9 @@ the probe remains fire-and-forget and never blocks or fails startup.
 `ACP_STATIC_CATALOG` keeps only agy 1.6.0-verified ids (the `gemini-helium-*`
 family) and retains the orchestrator models (`gemini-pro-orchestrator-neon`,
 `gemini-pro-orchestrator`) visible by default; `gemini-pro-orchestrator-argon`
-is dropped. `acpModelLimits(modelId, compactionPlan)` advertises the plan's
-`advertisedWindow` from ACP-owned base context windows, without native account
-definitions.
+is dropped. `acpModelLimits(modelId)` advertises each model's full base context
+window and output cap from ACP-owned base context windows, without native
+account definitions or compaction shrinkage.
 
 `ACP_BASE_WINDOWS` carries the base context window and output cap per tierless
 model id: hydrogen and neon at 1M/262,144, helium at 1M/65,536 (per Google's

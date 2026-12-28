@@ -285,6 +285,69 @@ describe("createOpencodeToolPartGateway", () => {
     expect("metadata" in completeInput).toBe(false)
   })
 
+  it("attaches settled question input, metadata.answers, and output when ask_question completes with empty content", async () => {
+    const api = recordingAPI()
+    const questionState = {
+      peekQuestions: () => [{ question: "Pick one" }],
+      consumeAnswer: () => ({
+        questions: [{ question: "Pick one" }],
+        answers: [["Option A"]],
+        output: "Q: Pick one\nA: Option A",
+      }),
+    }
+    const gateway = createOpencodeToolPartGateway({
+      toolPart: api.api,
+      onDiagnostic: () => undefined,
+      questionState,
+    })
+    const applied = await gateway.reflect(
+      { toolCallId: "call_q1", name: "ask_question", status: "completed", content: [] },
+      { openCodeSessionID: "ses_1" },
+    )
+    expect(applied).toBe(true)
+    expect(api.calls).toEqual([
+      {
+        method: "start",
+        input: {
+          sessionID: "ses_1",
+          id: "call_q1",
+          name: "question",
+          input: { questions: [{ question: "Pick one" }] },
+        },
+      },
+      {
+        method: "complete",
+        input: {
+          sessionID: "ses_1",
+          id: "call_q1",
+          output: "Q: Pick one\nA: Option A",
+          metadata: { answers: [["Option A"]] },
+        },
+      },
+    ])
+  })
+
+  it("omits metadata.answers and output when ask_question completes without a settled answer", async () => {
+    const api = recordingAPI()
+    const questionState = {
+      peekQuestions: () => undefined,
+      consumeAnswer: () => undefined,
+    }
+    const gateway = createOpencodeToolPartGateway({
+      toolPart: api.api,
+      onDiagnostic: () => undefined,
+      questionState,
+    })
+    const applied = await gateway.reflect(
+      { toolCallId: "call_q2", name: "ask_question", status: "completed", content: [] },
+      { openCodeSessionID: "ses_1" },
+    )
+    expect(applied).toBe(true)
+    const completeInput = api.calls.find((call) => call.method === "complete")?.input as Record<string, unknown>
+    expect("metadata" in completeInput).toBe(false)
+    expect(completeInput.output).toBeUndefined()
+  })
+
   it("omits metadata for non-edit tools even if a diff block is present", async () => {
     const api = recordingAPI()
     const { result } = reflect(

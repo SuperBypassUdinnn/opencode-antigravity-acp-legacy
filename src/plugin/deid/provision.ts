@@ -44,12 +44,22 @@ export function resolveShimJsPath(fromUrl: string): string {
 export function resolveGeminiRoot(opts: {
   explicitGeminiDir: string
   mcpScope: string
+  profileHome?: string
+  isBuiltin?: boolean
 }): string {
   if (opts.explicitGeminiDir !== "") {
     return opts.explicitGeminiDir
   }
   if (opts.mcpScope === "managed") {
     return managedGeminiDir()
+  }
+  if (
+    opts.mcpScope === "inherit" &&
+    opts.isBuiltin === false &&
+    typeof opts.profileHome === "string" &&
+    opts.profileHome.length > 0
+  ) {
+    return join(opts.profileHome, ".gemini")
   }
   throw new DeidActivationError(
     `deid activation failed: mcp scope "${opts.mcpScope}" cannot guarantee a persistent gemini root in phase 1; use acp_mcp_scope "managed" or set acp_gemini_dir`,

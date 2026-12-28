@@ -85,7 +85,7 @@ export async function runStartup(input: RunStartupInput): Promise<RunStartupResu
           legacyArtifacts: listLegacyArtifacts(paths.configDir),
           legacyAccountsStatus: legacyAccounts,
           compaction: {
-            configured: loaded.config.acp_auto_compact_override,
+            configured: "opencode-managed",
             bounds: { percentMin: 50, percentMax: 95, tokenFloor: 131_072 },
           },
           toolParts: {
@@ -131,7 +131,7 @@ export async function runStartup(input: RunStartupInput): Promise<RunStartupResu
         legacyArtifacts: listLegacyArtifacts(paths.configDir),
         legacyAccountsStatus: legacyAccounts,
         compaction: {
-          configured: loaded.config.acp_auto_compact_override,
+          configured: "opencode-managed",
           bounds: { percentMin: 50, percentMax: 95, tokenFloor: 131_072 },
         },
         toolParts: {

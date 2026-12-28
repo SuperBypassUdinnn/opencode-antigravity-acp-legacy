@@ -32,7 +32,7 @@ provider-neutral compatibility.
 | Provider registration | `antigravity-acp` only (no native `google` provider) |
 | Model hooks | `model.request`, `model.transform` scoped to `antigravity-acp` |
 | Context hook | `context` applies the ACP prompt policy |
-| SDK hook | `ctx.aisdk.hook("sdk")` routes through the ACP transport fetch |
+| HTTP transport hook | `ctx.session.hook("http.request")` short-circuits `@opencode/ai/providers/google` requests through `activeFetch()` |
 | Tool-part detection | `ctx.session.toolPart` detected structurally at runtime |
 | Native OAuth / `ctx.integration` | Not registered (removed in the agy-only release) |
 | `ctx.tool.transform` | Not called (no OpenCode tool definitions forwarded to agy) |

@@ -1004,7 +1004,12 @@ describe("AcpRuntime", () => {
       acpThoughtLevel: "medium",
       // Each (re)spawn gets its own fake, mirroring real child restarts; all
       // of them record into the shared call list so assertions span respawns.
-      spawnProcess: () => createFakeAgy("pong", { setConfigOptionCalls: sharedConfigOptionCalls, sessionCount: 3 }),
+      spawnProcess: () =>
+        createFakeAgy("pong", {
+          setConfigOptionCalls: sharedConfigOptionCalls,
+          sessionCount: 3,
+          distinctSessionIds: true,
+        }),
     })
     const sink = { onUpdate: (update: AcpUpdate): void => {} }
     try {
@@ -1023,7 +1028,7 @@ describe("AcpRuntime", () => {
       )).done
       expect(typeof first.sessionId).toBe("string")
 
-      // Turn 2: contents diverge from the stored tail -> forkAndContinue
+      // Turn 2: contents diverge from the stored tail -> replayFresh
       // creates a new agy session; the configured tier is applied to the new
       // session id.
       const second = await (await runtime.startTurn(
@@ -1059,6 +1064,7 @@ describe("AcpRuntime", () => {
           contents: [
             { role: "user", parts: [{ text: "u1" }] },
             { role: "user", parts: [{ text: "u3" }] },
+            { role: "user", parts: [{ text: "u4" }] },
           ],
           thoughtLevel: "medium",
         },
@@ -1075,6 +1081,8 @@ describe("AcpRuntime", () => {
           contents: [
             { role: "user", parts: [{ text: "u1" }] },
             { role: "user", parts: [{ text: "u3" }] },
+            { role: "user", parts: [{ text: "u4" }] },
+            { role: "user", parts: [{ text: "u5" }] },
           ],
           thoughtLevel: "low",
         },
@@ -1095,7 +1103,12 @@ describe("AcpRuntime", () => {
     const { fake } = spawnSpy("pong")
     const runtime = buildRuntime(fake, {
       acpThoughtLevel: "medium",
-      spawnProcess: () => createFakeAgy("pong", { setConfigOptionCalls: sharedConfigOptionCalls, sessionCount: 3 }),
+      spawnProcess: () =>
+        createFakeAgy("pong", {
+          setConfigOptionCalls: sharedConfigOptionCalls,
+          sessionCount: 3,
+          distinctSessionIds: true,
+        }),
     })
     const sink = { onUpdate: (update: AcpUpdate): void => {} }
     try {
@@ -1373,9 +1386,10 @@ describe("AcpRuntime", () => {
     }
   })
 
-  it("keeps the mapping unchanged after a failed fork turn so the next turn re-sends the current message", async () => {
-    const forkSpy = vi.spyOn(AcpConnection.prototype, "forkSession").mockRejectedValueOnce(new Error("fork failed"))
-    const { fake, methodCount } = spawnSpy("pong", { sessionCount: 3 })
+  it("keeps the mapping unchanged after a failed replayFresh establishment so the next turn re-sends the current message", async () => {
+    const forkSpy = vi.spyOn(AcpConnection.prototype, "forkSession")
+    const newSessionSpy = vi.spyOn(AcpConnection.prototype, "newSession")
+    const { fake, methodCount } = spawnSpy("pong", { sessionCount: 3, distinctSessionIds: true })
     const runtime = buildRuntime(fake)
     const sink = { onUpdate: (update: AcpUpdate): void => {} }
     const u1: GeminiContent = { role: "user", parts: [{ text: "u1" }] }
@@ -1386,21 +1400,22 @@ describe("AcpRuntime", () => {
       await (await runtime.startTurn({ key, modelId, contents: [u1, a1] }, sink)).done
       expect(methodCount("session/new")).toBe(1)
 
-      // Turn 2: [u1, u2] forks at u1, but the fork fails before the prompt is sent.
-      // startTurn rejects because establishment throws before a handle exists.
+      // Turn 2: [u1, u2] diverges -> replayFresh calls session/new, which fails before prompt is sent.
+      newSessionSpy.mockRejectedValueOnce(new Error("new session failed"))
       await expect(
         runtime.startTurn({ key, modelId, contents: [u1, u2] }, sink),
-      ).rejects.toThrow(/fork failed/)
+      ).rejects.toThrow(/new session failed/)
 
       // The map is still at [u1, a1]: u2 was never delivered, so the next turn
-      // forks again (re-sending u2) instead of treating u2 as already delivered.
+      // replays fresh again (re-sending u2) with zero forkSession calls.
       const third = await (await runtime.startTurn({ key, modelId, contents: [u1, u2] }, sink)).done
       expect(typeof third.sessionId).toBe("string")
-      expect(methodCount("session/new")).toBe(1) // no fresh establishment: u2 re-sent via fork
-      expect(forkSpy).toHaveBeenCalledTimes(2)
+      expect(forkSpy).not.toHaveBeenCalled()
+      expect(newSessionSpy).toHaveBeenCalledTimes(3)
     } finally {
       await runtime.dispose()
       forkSpy.mockRestore()
+      newSessionSpy.mockRestore()
     }
   })
 

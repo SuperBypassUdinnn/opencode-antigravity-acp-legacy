@@ -19,7 +19,6 @@ const REGISTRY_KEYS = [
   "default_profile",
   "max_profiles",
   "acp_aux_requests",
-  "acp_auto_compact_override",
   "agy_path",
   "acp_min_version",
   "acp_sandbox",
@@ -90,15 +89,16 @@ const OBSOLETE_NATIVE_KEYS = [
   "health_score",
   "token_bucket",
   "auto_update",
+  "acp_auto_compact_override",
 ];
 
 const schemaPath = new URL("../../../assets/antigravity.schema.json", import.meta.url);
 const docsPath = new URL("../../../docs/SETTINGS.md", import.meta.url);
 
 describe("setting registry key count and coverage", () => {
-  it("has exactly 27 verified v2 keys with unique names", () => {
-    expect(SETTINGS).toHaveLength(27);
-    expect(new Set(SETTINGS.map((def) => def.key)).size).toBe(27);
+  it("has exactly 26 verified v2 keys with unique names", () => {
+    expect(SETTINGS).toHaveLength(26);
+    expect(new Set(SETTINGS.map((def) => def.key)).size).toBe(26);
     for (const def of SETTINGS) {
       expect(def.status).toBe("verified");
     }
@@ -148,7 +148,7 @@ describe("setting defaults", () => {
     expect(DEFAULT_CONFIG.acp_tool_expose).toBe(false);
     expect(DEFAULT_CONFIG.acp_tool_expose_allowlist).toEqual([]);
     expect(DEFAULT_CONFIG.acp_aux_requests).toBe("agy");
-    expect(DEFAULT_CONFIG.acp_auto_compact_override).toBe("85%");
+    expect(DEFAULT_CONFIG).not.toHaveProperty("acp_auto_compact_override");
     expect(DEFAULT_CONFIG.profiles).toEqual({});
     expect(DEFAULT_CONFIG.default_profile).toBe("default");
     expect(DEFAULT_CONFIG.max_profiles).toBe(5);
@@ -223,21 +223,6 @@ describe("max_profiles bounds", () => {
   it("rejects max_profiles 0 and 11", () => {
     expect(() => AntigravityConfigSchema.parse({ max_profiles: 0 })).toThrow();
     expect(() => AntigravityConfigSchema.parse({ max_profiles: 11 })).toThrow();
-  });
-});
-
-describe("acp_auto_compact_override validation", () => {
-  it.each(["50%", "85%", "95%"])("accepts %s", (value) => {
-    expect(() => AntigravityConfigSchema.parse({ acp_auto_compact_override: value })).not.toThrow();
-  });
-  it.each(["49%", "96%", "85.5%", "abc", "%", "85"])("rejects %s", (value) => {
-    expect(() => AntigravityConfigSchema.parse({ acp_auto_compact_override: value })).toThrow();
-  });
-  it.each(["128K", "128k", "1M", "1m"])("accepts absolute token value %s", (value) => {
-    expect(() => AntigravityConfigSchema.parse({ acp_auto_compact_override: value })).not.toThrow();
-  });
-  it.each(["100K", "127K", "0", "abcK", "85%X"])("rejects absolute token value %s", (value) => {
-    expect(() => AntigravityConfigSchema.parse({ acp_auto_compact_override: value })).toThrow();
   });
 });
 

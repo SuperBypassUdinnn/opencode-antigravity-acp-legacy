@@ -71,7 +71,6 @@ function makeManager(overrides: {
   baseEnv?: NodeJS.ProcessEnv
   blockedVariables?: readonly string[]
   transportConfig?: Partial<AcpTransportConfig>
-  autoCompactOverride?: string
   onDiagnostic?: (level: "warn" | "debug", message: string, fields?: Record<string, unknown>) => void
 } = {}): {
   manager: ProfileRuntimeManager
@@ -117,7 +116,6 @@ function makeManager(overrides: {
     baseEnv: overrides.baseEnv,
     blockedVariables: overrides.blockedVariables,
     buildProfileEnvironment,
-    autoCompactOverride: overrides.autoCompactOverride,
     onDiagnostic: overrides.onDiagnostic,
   })
   return {
@@ -392,9 +390,8 @@ describe("ProfileRuntimeManager getStackForModel", () => {
     }
   }
 
-  it("spawns the stack with AGY_CLI_AUTO_COMPACT_OVERRIDE and reuses it for the same model", async () => {
+  it("never injects AGY_CLI_AUTO_COMPACT_OVERRIDE and strips any inherited host value", async () => {
     const { manager, getSpawnCount, getSpawnedEnvs } = makeManager({
-      autoCompactOverride: "85%",
       baseEnv: { PATH: "/bin", AGY_CLI_AUTO_COMPACT_OVERRIDE: "50%" },
     })
     const stack1 = await manager.getStackForModel(alphaInfo(), "gemini-4-neon-high")
@@ -402,71 +399,7 @@ describe("ProfileRuntimeManager getStackForModel", () => {
     expect(stack1).toBe(stack2)
     await stack1.transport.ensureConnection()
     expect(getSpawnCount()).toBe(1)
-    expect(getSpawnedEnvs()[0]!.AGY_CLI_AUTO_COMPACT_OVERRIDE).toBe("85%")
-    await manager.dispose()
-  })
-
-  it("does not send the override when it is above the model window", async () => {
-    const { manager, getSpawnCount, getSpawnedEnvs } = makeManager({
-      autoCompactOverride: "2000000",
-      baseEnv: { PATH: "/bin", AGY_CLI_AUTO_COMPACT_OVERRIDE: "85%" },
-    })
-    const stack = await manager.getStackForModel(alphaInfo(), "gemini-4-neon-high")
-    await stack.transport.ensureConnection()
-    expect(getSpawnCount()).toBe(1)
     expect(getSpawnedEnvs()[0]!.AGY_CLI_AUTO_COMPACT_OVERRIDE).toBeUndefined()
-    await manager.dispose()
-  })
-
-  it("disposes and recreates the stack when the override changes, clearing stored records", async () => {
-    const { manager, getSpawnCount, getSpawnedEnvs, sessionBindings, storage } = makeManager({ autoCompactOverride: "85%" })
-    const stack1 = await manager.getStackForModel(alphaInfo(), "gemini-4-neon-high")
-    expect(getSpawnCount()).toBe(0)
-
-    // Persist a session record and binding for the profile.
-    await sessionBindings.set("ses_1", "alpha")
-    await storage.set("acp/session/alpha/primary:ses_1", {
-      v: 1,
-      keyID: "primary:ses_1",
-      openCodeSessionID: "ses_1",
-      agySessionID: "s1",
-      modelID: "m",
-      fingerprints: [],
-      mcpServers: [],
-      mcpSignature: "x",
-      updatedAt: new Date().toISOString(),
-    })
-
-    manager.setCompactionOverride("50%")
-    const stack2 = await manager.getStackForModel(alphaInfo(), "gemini-4-neon-high")
-    expect(stack2).not.toBe(stack1)
-    await stack2.transport.ensureConnection()
-    expect(getSpawnCount()).toBe(1)
-    expect(getSpawnedEnvs()[0]!.AGY_CLI_AUTO_COMPACT_OVERRIDE).toBe("50%")
-    // The persisted record and binding were cleared for full replay.
-    expect(await sessionBindings.get("ses_1")).toBeUndefined()
-    expect(await storage.get("acp/session/alpha/primary:ses_1")).toBeUndefined()
-    await manager.dispose()
-  })
-
-  it("clears stored records only for the profile whose stack is recreated", async () => {
-    const { manager, sessionBindings, storage } = makeManager({ autoCompactOverride: "85%" })
-    const other: ProfileInfo = { id: "other", home: "/state/profiles/other/home", builtin: false, ownership: "plugin", currentDefault: false }
-    await manager.getStackForModel(alphaInfo(), "gemini-4-neon-high")
-    await manager.getStackForModel(other, "gemini-4-neon-high")
-
-    await sessionBindings.set("ses-a", "alpha")
-    await sessionBindings.set("ses-b", "other")
-    await storage.set("acp/session/alpha/primary:ses-a", { v: 1, keyID: "primary:ses-a", openCodeSessionID: "ses-a" })
-    await storage.set("acp/session/other/primary:ses-b", { v: 1, keyID: "primary:ses-b", openCodeSessionID: "ses-b" })
-
-    manager.setCompactionOverride("50%")
-    await manager.getStackForModel(alphaInfo(), "gemini-4-neon-high")
-    // Alpha's records cleared; other's retained.
-    expect(await sessionBindings.get("ses-a")).toBeUndefined()
-    expect(await storage.get("acp/session/alpha/primary:ses-a")).toBeUndefined()
-    expect(await sessionBindings.get("ses-b")).toBe("other")
-    expect(await storage.get("acp/session/other/primary:ses-b")).toBeDefined()
     await manager.dispose()
   })
 })
@@ -478,7 +411,13 @@ describe("Deid activation wiring", () => {
     })
     const stack = manager.getStack(stackInfo("alpha", "/state/profiles/alpha/home"))
     expect(vi.mocked(createDeidActivation)).toHaveBeenCalledWith(
-      expect.objectContaining({ integrationEnabled: true, mode: "partial" }),
+      expect.objectContaining({
+        integrationEnabled: true,
+        mode: "partial",
+        profileHome: "/state/profiles/alpha/home",
+        isBuiltin: false,
+        mcpScope: "inherit",
+      }),
     )
     await stack.transport.ensureConnection()
     expect(manager.hasLiveRuntime("alpha")).toBe(true)

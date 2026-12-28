@@ -34,6 +34,19 @@ describe("turn-usage", () => {
     expect(estimatePromptTokens(undefined, [])).toBe(0)
   })
 
+  it("counts non-image resource attachments (PDF) in estimatePromptTokens", () => {
+    const contents: GeminiContent[] = [
+      {
+        role: "user",
+        parts: [
+          { text: "abcd" },
+          { inlineData: { mimeType: "application/pdf", data: "x".repeat(4000) } },
+        ],
+      },
+    ]
+    expect(estimatePromptTokens(undefined, contents)).toBe(1 + 258)
+  })
+
   it("derives prompt from occupancy and scales cache reads by result proportions", () => {
     expect(resolveTurnUsage({
       modelId: "gemini-helium-medium",

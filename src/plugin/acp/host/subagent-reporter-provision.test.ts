@@ -21,6 +21,41 @@ describe("resolveSubagentGeminiRoot", () => {
     expect(managed).not.toBe("")
     expect(resolveSubagentGeminiRoot({ explicitGeminiDir: "", mcpScope: "inherit" })).toBeUndefined()
   })
+
+  it("resolves <profileHome>/.gemini for non-builtin named profiles on inherit scope and returns undefined otherwise", () => {
+    expect(
+      resolveSubagentGeminiRoot({
+        explicitGeminiDir: "",
+        mcpScope: "inherit",
+        profileHome: "/state/profiles/work/home",
+        isBuiltin: false,
+      }),
+    ).toBe(join("/state/profiles/work/home", ".gemini"))
+    expect(
+      resolveSubagentGeminiRoot({
+        explicitGeminiDir: "",
+        mcpScope: "inherit",
+        profileHome: "/real/home",
+        isBuiltin: true,
+      }),
+    ).toBeUndefined()
+    expect(
+      resolveSubagentGeminiRoot({
+        explicitGeminiDir: "",
+        mcpScope: "inherit",
+        profileHome: "",
+        isBuiltin: false,
+      }),
+    ).toBeUndefined()
+    expect(
+      resolveSubagentGeminiRoot({
+        explicitGeminiDir: "",
+        mcpScope: "isolated",
+        profileHome: "/state/profiles/work/home",
+        isBuiltin: false,
+      }),
+    ).toBeUndefined()
+  })
 })
 
 describe("resolveReporterJsPath", () => {
