@@ -11,6 +11,9 @@ import { tmpdir } from "node:os"
 
 import { DEFAULT_CONFIG, settingDefinition } from "../config/registry"
 import { AUX_PERMISSIONS_DENY } from "../acp/aux-guard"
+import { HARD_DENYLIST, filterExposedTools } from "./allowlist"
+import { buildBridgeEntry } from "./bridge"
+import { startLocalToolBridgeServer } from "./host-server"
 import { CapabilityError } from "./capabilities/types"
 import { createGamepadListAdapter } from "./capabilities/gamepad-list"
 
@@ -86,6 +89,97 @@ describe("I5: AUX_PERMISSIONS_DENY covers mcp(*)", () => {
 
   it("the deny list shape is unchanged", () => {
     expect(AUX_PERMISSIONS_DENY).toEqual(denyList)
+  })
+
+  it("bridge server rejects auxiliary sessions with 403 auxiliary_session", async () => {
+    const execute = vi.fn()
+    const handle = await startLocalToolBridgeServer({
+      sessionTool: {
+        execute,
+        definitions: async () => [
+          {
+            id: "subagent",
+            name: "subagent",
+            description: "Launch a subagent",
+            inputSchema: { type: "object" },
+          },
+        ],
+      },
+      allowlist: ["preset:v1"],
+      resolveSessionContext: (conversationId) =>
+        conversationId === "aux-conv" ? { openCodeSessionID: "ses-aux", isAux: true } : undefined,
+    })
+    try {
+      const response = await fetch(`${handle.url}/tools/call`, {
+        method: "POST",
+        headers: {
+          "Authorization": `Bearer ${handle.token}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          name: "subagent",
+          arguments: {},
+          meta: { "antigravity.google/conversation_id": "aux-conv" },
+        }),
+      })
+      expect(response.status).toBe(403)
+      expect(await response.json()).toEqual({ error: "forbidden", reason: "auxiliary_session" })
+      expect(execute).not.toHaveBeenCalled()
+    } finally {
+      await handle.close()
+    }
+  })
+
+  it("runtime.ts tracks auxiliary agy session ids for resolveSessionContext", () => {
+    expect(runtimeText).toContain("auxAgySessionIds")
+    expect(runtimeText).toContain("resolveSessionContext(")
+  })
+})
+
+describe("preset:v1 exposure invariants", () => {
+  it("empty allowlist yields null bridge entry with or without bridge credentials", () => {
+    expect(buildBridgeEntry({ allowlist: [] })).toBeNull()
+    expect(
+      buildBridgeEntry({
+        allowlist: [],
+        bridgeUrl: "http://127.0.0.1:43210",
+        bridgeToken: "token",
+      }),
+    ).toBeNull()
+  })
+
+  it("denylisted tools are never exposed under preset:v1 or explicit allowlist", () => {
+    const definitions = [
+      ...[...HARD_DENYLIST].map((name) => ({ id: name, name })),
+      { id: "subagent", name: "subagent" },
+      { id: "worktree_status", name: "worktree_status", namespace: "worktree" },
+    ]
+    const exposed = filterExposedTools(definitions, ["preset:v1", ...HARD_DENYLIST])
+    expect(exposed.map((tool) => tool.id)).toEqual(["subagent", "worktree_status"])
+    for (const denied of HARD_DENYLIST) {
+      expect(exposed.some((tool) => tool.id === denied || tool.name === denied)).toBe(false)
+    }
+
+    const entry = buildBridgeEntry({
+      allowlist: ["preset:v1", ...HARD_DENYLIST],
+      bridgeUrl: "http://127.0.0.1:43210",
+      bridgeToken: "token",
+    })
+    expect(entry).not.toBeNull()
+    const envAllowlist = entry!.env?.find((item) => item.name === "ACP_TOOL_EXPOSE_ALLOWLIST")?.value ?? ""
+    const tokens = envAllowlist.split(",")
+    for (const denied of HARD_DENYLIST) {
+      expect(tokens).not.toContain(denied)
+    }
+  })
+
+  it("stock host without bridgeUrl exposes zero OpenCode tools", () => {
+    expect(buildBridgeEntry({ allowlist: ["preset:v1"] })).toBeNull()
+    expect(buildBridgeEntry({ allowlist: ["subagent", "worktree:*"] })).toBeNull()
+
+    const localOnly = buildBridgeEntry({ allowlist: ["preset:v1", "gamepad-list"] })
+    expect(localOnly).not.toBeNull()
+    expect(localOnly!.env).toEqual([{ name: "ACP_TOOL_EXPOSE_ALLOWLIST", value: "gamepad-list" }])
   })
 })
 
