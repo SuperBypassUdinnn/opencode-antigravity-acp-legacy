@@ -712,6 +712,90 @@ describe("AcpTransport", () => {
     })
   })
 
+  describe("per-session cwd (Phase 2c)", () => {
+    it("resolves cwdForSession with the turn's session id and passes the cwd to session/new", async () => {
+      const seen: string[] = []
+      let fake: ReturnType<typeof createFakeAgy> | undefined
+      const transport = new AcpTransport({
+        config: {
+          ...spawnOpts(),
+          idleMs: 5000,
+          permissionFallback: "deny",
+          cwdForSession: async (sessionID) => {
+            seen.push(sessionID)
+            return "/sessions/dir"
+          },
+        },
+        cwd: "/tmp/agy-acp-transport-test",
+        spawnProcess: () => {
+          fake = createFakeAgy("pong")
+          return fake
+        },
+      })
+      const res = await post(
+        transport,
+        "gemini-4-neon-high",
+        { contents: contents("hello") },
+        true,
+        { "x-opencode-session-id": "ses_cwd" },
+      )
+      expect(res.status).toBe(200)
+      await res.text()
+      expect(seen).toEqual(["ses_cwd"])
+      // The resolved cwd reaches session/new (spec 8.3).
+      expect(fake!.sessionCwds["fake-session-1"]).toBe("/sessions/dir")
+      await transport.dispose()
+    })
+
+    it("falls back to the runtime cwd when the resolver fails, and still completes the turn", async () => {
+      const seen: string[] = []
+      let fake: ReturnType<typeof createFakeAgy> | undefined
+      const transport = new AcpTransport({
+        config: {
+          ...spawnOpts(),
+          idleMs: 5000,
+          permissionFallback: "deny",
+          cwdForSession: async (sessionID) => {
+            seen.push(sessionID)
+            throw new Error("resolver boom")
+          },
+        },
+        cwd: "/tmp/agy-acp-transport-test",
+        spawnProcess: () => {
+          fake = createFakeAgy("pong")
+          return fake
+        },
+      })
+      const res = await post(
+        transport,
+        "gemini-4-neon-high",
+        { contents: contents("hello") },
+        true,
+        { "x-opencode-session-id": "ses_fail" },
+      )
+      expect(res.status).toBe(200)
+      await res.text()
+      expect(seen).toEqual(["ses_fail"])
+      // Fallback: the child cwd reaches session/new.
+      expect(fake!.sessionCwds["fake-session-1"]).toBe("/tmp/agy-acp-transport-test")
+      await transport.dispose()
+    })
+
+    it("never calls cwdForSession without a session header", async () => {
+      const cwdForSession = vi.fn().mockResolvedValue("/sessions/dir")
+      const transport = new AcpTransport({
+        config: { ...spawnOpts(), idleMs: 5000, permissionFallback: "deny", cwdForSession },
+        cwd: "/tmp/agy-acp-transport-test",
+        spawnProcess: () => createFakeAgy("pong"),
+      })
+      const res = await post(transport, "gemini-4-neon-high", { contents: contents("hello") })
+      expect(res.status).toBe(200)
+      await res.text()
+      expect(cwdForSession).not.toHaveBeenCalled()
+      await transport.dispose()
+    })
+  })
+
   it("fork scenario: diverged history triggers forkSession and turn succeeds on new session id", async () => {
     const transport = new AcpTransport({
       config: { ...spawnOpts(), idleMs: 5000, permissionFallback: "deny" },
