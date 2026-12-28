@@ -516,6 +516,7 @@ export class AcpTransport {
     }
     const outcome = await handle.done
     synthesizer.onTurnDone(outcome.result ?? { stopReason: "end_turn" })
+    await synthesizer.flush()
     const chunks = synthesizer.chunks()
     let text = ""
     for (const chunk of chunks) {

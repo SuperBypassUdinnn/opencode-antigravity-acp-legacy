@@ -60,6 +60,12 @@ import type { VerifiedWindow } from "./verified-window"
 // "STOP", with a warning logged. The stream is closed after the frame.
 const CANDIDATE_INDEX = 0
 const CONTENT_ROLE = "model"
+const DEFAULT_TOOL_START_BARRIER_TIMEOUT_MS = 250
+
+type DeferredEntry =
+  | { kind: "frame"; frame: string }
+  | { kind: "gate"; done: boolean; frames: string[] }
+  | { kind: "finish"; finalize: () => void }
 
 interface AccumulatedUsage {
   inputTokens: number
@@ -109,6 +115,7 @@ export class SseSynthesizer {
   private readonly promptEstimateTokens: number
   public readonly displayMode: "native" | "narration"
   private readonly onToolObservation: ((observation: AcpToolCallObservation) => Promise<boolean>) | undefined
+  private readonly toolStartBarrierTimeoutMs: number
   private frames: string[] = []
   private text = ""
   private thinking = ""
@@ -120,9 +127,21 @@ export class SseSynthesizer {
   // Tool-call keys (agy tool-call id, falling back to title then status)
   // already narrated in summary mode, so each call emits exactly one line.
   private seenCallKeys = new Set<string>()
+  // Tool-call ids already gated by the native start barrier this turn so
+  // subsequent updates for the same call remain non-blocking.
+  private startedToolIds = new Set<string>()
   // Keys whose failure line was already emitted, so a failure is reported
   // once per call even when several failed status updates arrive.
   private reportedFailureKeys = new Set<string>()
+  // Per-turn epoch incremented on start()/cancel() so late observation
+  // callbacks from a prior turn cannot affect the current turn.
+  private generation = 0
+  // FIFO queue preserving SSE ordering behind in-flight native toolPart.start
+  // observations. Empty whenever no start barrier is pending.
+  private deferredQueue: DeferredEntry[] = []
+  private barrierTimers = new Set<ReturnType<typeof setTimeout>>()
+  private flushWaiters: Array<() => void> = []
+  private streamClosed = false
   // Turn attribution state (spec 7.1.1). A usage_update is attributed to the
   // turn only after the session/prompt frame was written (promptWritten) and
   // the turn produced output (outputProduced: text, reasoning, tool call, or
@@ -177,6 +196,11 @@ export class SseSynthesizer {
      * the runtime's per-model storage (spec 7.1.1).
      */
     onVerifiedWindow?: (modelId: string, window: VerifiedWindow) => void
+    /**
+     * Maximum time (ms) a native tool-start observation holds subsequent SSE
+     * content frames before the FIFO barrier opens. Defaults to 250 ms.
+     */
+    toolStartBarrierTimeoutMs?: number
   }) {
     this.modelId = opts.modelId
     this.promptEstimateTokens = opts.promptEstimateTokens
@@ -184,9 +208,14 @@ export class SseSynthesizer {
     this.toolNarration = opts.toolNarration ?? "summary"
     this.onToolObservation = opts.onToolObservation
     this.onVerifiedWindow = opts.onVerifiedWindow
+    this.toolStartBarrierTimeoutMs = opts.toolStartBarrierTimeoutMs ?? DEFAULT_TOOL_START_BARRIER_TIMEOUT_MS
   }
 
   start(): void {
+    this.generation += 1
+    this.clearBarrierTimers()
+    this.deferredQueue = []
+    this.resolveFlushWaiters()
     this.frames = []
     this.text = ""
     this.thinking = ""
@@ -195,9 +224,11 @@ export class SseSynthesizer {
     this.lastTitle = undefined
     this.lastStatus = undefined
     this.seenCallKeys.clear()
+    this.startedToolIds.clear()
     this.reportedFailureKeys.clear()
     this.finished = false
     this.cancelled = false
+    this.streamClosed = false
     this.controller = null
     // Turn attribution is per-turn: reset so a usage_update from a previous
     // turn is never attributed to this one.
@@ -281,22 +312,87 @@ export class SseSynthesizer {
             ...(rawInputRecord !== undefined ? { rawInput: rawInputRecord } : {}),
             ...(contentChunks !== undefined ? { content: contentChunks } : {}),
           }
-          // Fire-and-forget: onUpdate stays synchronous and the SSE frames keep
-          // flowing. A host that displayed the call suppresses the narration
-          // line; a refused reflection (unknown id, no active step, failure)
-          // resolves false and narrates instead. The fallback runs in a later
-          // microtask, so its frame lands after any text deltas that arrived in
-          // between -- narration order relative to text is not contractual.
+          const gen = this.generation
+          const effectiveToolId = toolCallIdStr ?? idStr
+          const shouldGate =
+            this.displayMode === "native" &&
+            effectiveToolId !== undefined &&
+            !this.startedToolIds.has(effectiveToolId)
+
+          if (shouldGate) {
+            // Hold subsequent content frames (text, reasoning, and final STOP)
+            // behind this first native toolPart.start observation so post-tool
+            // deltas do not overtake displayStart on the host. Timeout only
+            // releases the FIFO gate; narration fallback stays coupled strictly
+            // to the real promise outcome to prevent duplicate card + line.
+            this.startedToolIds.add(effectiveToolId)
+            const gate: Extract<DeferredEntry, { kind: "gate" }> = {
+              kind: "gate",
+              done: false,
+              frames: [],
+            }
+            this.deferredQueue.push(gate)
+            let timer: ReturnType<typeof setTimeout> | undefined
+            const release = (): void => {
+              if (timer !== undefined) {
+                clearTimeout(timer)
+                this.barrierTimers.delete(timer)
+                timer = undefined
+              }
+              if (gate.done || gen !== this.generation || this.cancelled) return
+              gate.done = true
+              this.drainQueue()
+            }
+            timer = setTimeout(release, this.toolStartBarrierTimeoutMs)
+            this.barrierTimers.add(timer)
+
+            const fallbackNarration = (): void => {
+              if (gate.done) {
+                this.narrateToolCall(call, toolCallIdStr, idStr, true)
+                return
+              }
+              this.narrateToolCall(call, toolCallIdStr, idStr, (frame) => {
+                gate.frames.push(frame)
+              })
+            }
+
+            void this.onToolObservation(observation)
+              .then((displayed) => {
+                if (gen !== this.generation || this.cancelled || this.streamClosed) {
+                  release()
+                  return
+                }
+                if (!displayed) {
+                  fallbackNarration()
+                }
+                release()
+              })
+              .catch(() => {
+                // Non-critical: reflection failed, so restore the transcript
+                // narration line before releasing buffered post-tool frames.
+                if (gen !== this.generation || this.cancelled || this.streamClosed) {
+                  release()
+                  return
+                }
+                fallbackNarration()
+                release()
+              })
+            return
+          }
+
+          // Non-gated observation (narration mode, id-less call, or update to
+          // an already-started tool call): keep streaming unblocked.
           void this.onToolObservation(observation)
             .then((displayed) => {
-              if (displayed) return
-              this.narrateToolCall(call, toolCallIdStr, idStr)
+              if (displayed || gen !== this.generation || this.cancelled || this.streamClosed) return
+              this.narrateToolCall(call, toolCallIdStr, idStr, true)
             })
             .catch(() => {
               // Non-critical: the reflection failing only means the call was
               // not displayed as a tool part, and the narration below restores
               // the transcript line the host would have replaced.
-              this.narrateToolCall(call, toolCallIdStr, idStr)
+              if (gen !== this.generation || this.cancelled || this.streamClosed) return
+              this.narrateToolCall(call, toolCallIdStr, idStr, true)
             })
           return
         }
@@ -345,6 +441,7 @@ export class SseSynthesizer {
     call: { title?: string; status?: string; toolSummary?: string },
     toolCallIdStr: string | undefined,
     idStr: string | undefined,
+    emit: boolean | ((frame: string) => void) = false,
   ): void {
     const statusStr = call.status
     const titleStr = call.title
@@ -361,7 +458,7 @@ export class SseSynthesizer {
       this.lastStatus = statusStr
       const narration = formatToolNarration(call, "full")
       if (narration) {
-        this.enqueueNarrationLine(narration)
+        this.enqueueNarrationLine(narration, emit)
       }
       return
     }
@@ -381,7 +478,7 @@ export class SseSynthesizer {
         this.reportedFailureKeys.add(key)
         const failure = formatToolFailure(call)
         if (failure) {
-          this.enqueueNarrationLine(failure)
+          this.enqueueNarrationLine(failure, emit)
         }
       }
       return
@@ -391,12 +488,12 @@ export class SseSynthesizer {
       this.reportedFailureKeys.add(key)
       const failure = formatToolFailure(call)
       if (failure) {
-        this.enqueueNarrationLine(failure)
+        this.enqueueNarrationLine(failure, emit)
       }
     } else {
       const narration = formatToolNarration(call, "summary")
       if (narration) {
-        this.enqueueNarrationLine(narration)
+        this.enqueueNarrationLine(narration, emit)
       }
     }
   }
@@ -435,8 +532,30 @@ export class SseSynthesizer {
         cachedContentTokenCount: resolved.cachedContentTokens,
       },
     }
-    this.enqueue(`data: ${JSON.stringify(frame)}\n\n`)
-    this.close()
+    const finalize = (): void => {
+      if (this.cancelled || this.streamClosed) return
+      this.enqueue(`data: ${JSON.stringify(frame)}\n\n`)
+      this.close()
+    }
+    if (this.deferredQueue.length > 0) {
+      this.deferredQueue.push({ kind: "finish", finalize })
+      return
+    }
+    finalize()
+  }
+
+  /**
+   * Resolves once all deferred content frames and any queued final `STOP`
+   * frame have drained. Non-streaming callers should await this after
+   * `onTurnDone()` before reading `chunks()`.
+   */
+  flush(): Promise<void> {
+    if (this.deferredQueue.length === 0 || this.cancelled || this.streamClosed) {
+      return Promise.resolve()
+    }
+    return new Promise((resolve) => {
+      this.flushWaiters.push(resolve)
+    })
   }
 
   /**
@@ -450,6 +569,18 @@ export class SseSynthesizer {
   fail(error: Error): void {
     if (this.finished || this.cancelled) return
     this.finished = true
+    this.clearBarrierTimers()
+    const pending = this.deferredQueue
+    this.deferredQueue = []
+    for (const entry of pending) {
+      if (entry.kind === "gate") {
+        for (const frame of entry.frames) {
+          this.enqueue(frame)
+        }
+      } else if (entry.kind === "frame") {
+        this.enqueue(entry.frame)
+      }
+    }
     if (this.attributed && this.onVerifiedWindow) {
       this.onVerifiedWindow(this.modelId, { used: this.peakOccupancy.used, size: this.peakOccupancy.size })
     }
@@ -472,6 +603,7 @@ export class SseSynthesizer {
       // error is already delivered in-stream, so logging is best-effort only.
     })
     this.close()
+    this.resolveFlushWaiters()
   }
 
   chunks(): string[] {
@@ -501,19 +633,66 @@ export class SseSynthesizer {
         for (const chunk of self.frames) {
           controller.enqueue(new TextEncoder().encode(chunk))
         }
-        if (self.finished) {
+        if (self.streamClosed) {
           controller.close()
         }
       },
       cancel(): void {
         self.cancelled = true
+        self.generation += 1
+        self.clearBarrierTimers()
+        self.deferredQueue = []
+        self.resolveFlushWaiters()
         self.controller = null
       },
     })
   }
 
+  private clearBarrierTimers(): void {
+    for (const timer of this.barrierTimers) {
+      clearTimeout(timer)
+    }
+    this.barrierTimers.clear()
+  }
+
+  private resolveFlushWaiters(): void {
+    if (this.flushWaiters.length === 0) return
+    const waiters = this.flushWaiters
+    this.flushWaiters = []
+    for (const resolve of waiters) {
+      resolve()
+    }
+  }
+
+  private drainQueue(): void {
+    while (this.deferredQueue.length > 0) {
+      const entry = this.deferredQueue[0]!
+      if (entry.kind === "gate" && !entry.done) return
+      this.deferredQueue.shift()
+      if (entry.kind === "gate") {
+        for (const frame of entry.frames) {
+          this.enqueue(frame)
+        }
+      } else if (entry.kind === "frame") {
+        this.enqueue(entry.frame)
+      } else if (entry.kind === "finish") {
+        entry.finalize()
+      }
+    }
+    this.resolveFlushWaiters()
+  }
+
+  private enqueueContentFrame(frame: string): void {
+    if (this.cancelled || this.streamClosed) return
+    if (this.deferredQueue.length > 0) {
+      this.deferredQueue.push({ kind: "frame", frame })
+      return
+    }
+    this.enqueue(frame)
+  }
+
   private enqueue(frame: string): void {
-    if (this.cancelled) return
+    if (this.cancelled || this.streamClosed) return
     this.frames.push(frame)
     if (this.controller !== null) {
       this.controller.enqueue(new TextEncoder().encode(frame))
@@ -521,6 +700,8 @@ export class SseSynthesizer {
   }
 
   private close(): void {
+    if (this.streamClosed) return
+    this.streamClosed = true
     if (this.controller !== null) {
       this.controller.close()
     }
@@ -531,23 +712,32 @@ export class SseSynthesizer {
    * tool calls occupy one line each in the transcript instead of running
    * together, and so a following answer starts on its own line.
    */
-  private enqueueNarrationLine(line: string): void {
-    this.enqueueTextDelta(`${line}\n`)
+  private enqueueNarrationLine(line: string, emit: boolean | ((frame: string) => void) = false): void {
+    this.enqueueTextDelta(`${line}\n`, emit)
   }
 
-  private enqueueTextDelta(text: string): void {
-    this.enqueue(`data: ${JSON.stringify({
+  private enqueueTextDelta(text: string, emit: boolean | ((frame: string) => void) = false): void {
+    const frame = `data: ${JSON.stringify({
       candidates: [
         {
           index: CANDIDATE_INDEX,
           content: { role: CONTENT_ROLE, parts: [{ text }] },
         },
       ],
-    })}\n\n`)
+    })}\n\n`
+    if (typeof emit === "function") {
+      emit(frame)
+      return
+    }
+    if (emit) {
+      this.enqueue(frame)
+      return
+    }
+    this.enqueueContentFrame(frame)
   }
 
   private enqueueThinkingDelta(thinking: string): void {
-    this.enqueue(`data: ${JSON.stringify({
+    this.enqueueContentFrame(`data: ${JSON.stringify({
       candidates: [
         {
           index: CANDIDATE_INDEX,
