@@ -19,9 +19,16 @@ const REPORTER_REL = join("dist", "src", "plugin", "acp", "host", "agy-subagent-
 export function resolveSubagentGeminiRoot(opts: {
   explicitGeminiDir: string
   mcpScope: string
+  profileHome?: string
+  isBuiltin?: boolean
 }): string | undefined {
   if (opts.explicitGeminiDir !== "") return opts.explicitGeminiDir
   if (opts.mcpScope === "managed") return managedGeminiDir()
+  const trimmedProfileHome =
+    typeof opts.profileHome === "string" ? opts.profileHome.trim() : ""
+  if (opts.mcpScope === "inherit" && opts.isBuiltin === false && trimmedProfileHome.length > 0) {
+    return join(trimmedProfileHome, ".gemini")
+  }
   return undefined
 }
 

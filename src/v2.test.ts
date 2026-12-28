@@ -23,8 +23,6 @@ import { loadConfig } from "./plugin/config/index"
 import type { LoadedConfig } from "./plugin/config/index"
 import { XHIGH_TIER_BUDGET } from "./plugin/config/models"
 import { ProfileRuntimeManager } from "./plugin/profiles/runtime-manager"
-import { deriveCompactionPlan, AGY_DEFAULT_COMPACTION_TOKENS } from "./plugin/compaction/alignment"
-import { acpBaseModelWindow, ACP_FALLBACK_WINDOW } from "./plugin/acp/model-windows"
 
 const state = vi.hoisted(() => ({
   storage: new Map<string, unknown>(),
@@ -35,6 +33,8 @@ const state = vi.hoisted(() => ({
   integrationAccessed: false as boolean,
   toolTransformCalled: false as boolean,
   sessionToolPart: undefined as { start: unknown; complete: unknown; fail: unknown } | undefined,
+  sessionForm: undefined as { create: unknown; get: unknown; cancel: unknown } | undefined,
+  appVersion: undefined as string | undefined,
   presence: { available: true, version: "1.5.30", minimum: "1.5.22" } as AgentPresence,
 }))
 
@@ -51,7 +51,6 @@ const acpConfigMock = {
   acp_sandbox: false,
   acp_auto_approve: false,
   acp_gemini_dir: "",
-  acp_auto_compact_override: "85%",
   acp_tool_narration: "summary",
   acp_thought_level: undefined,
   default_profile: "default",
@@ -140,7 +139,9 @@ function baseModel(id: string, providerID: string): DeepMutable<Model.Info> {
 
 async function host() {
   const models = new Map<string, DeepMutable<Model.Info>>()
-  const provider = { ...Provider.Info.empty(Provider.ID.google), name: "Google", package: "@opencode/google" }
+    const provider = { ...Provider.Info.empty(Provider.ID.google), name: "Google", package: "@opencode/google" }
+    const acpProviders = new Map<string, DeepMutable<Provider.Info>>()
+    acpProviders.set("google", provider)
   const events = new EventEmitter<{ event: [V2Event] }>()
   const sdkHooks = new Map<string, (event: AISDKHooks["sdk"]) => Promise<void> | void>()
   let modelTransform: ((editor: ModelEditor) => void) | undefined
@@ -158,8 +159,15 @@ async function host() {
     models.set(id, model)
   }
   const providerEditor = {
-    get: () => provider,
-    update: (_id: string, update: (input: typeof provider) => void) => update(provider),
+    get: (id: string) => acpProviders.get(id),
+    add: (entry: { info: DeepMutable<Provider.Info>; models: DeepMutable<Model.Info>[] }) => {
+      acpProviders.set(String(entry.info.id), entry.info)
+    },
+    update: (id: string, update: (input: DeepMutable<Provider.Info>) => void) => {
+      const target = acpProviders.get(id) ?? provider
+      update(target)
+      acpProviders.set(id, target)
+    },
     models: { update: updateModel, remove: (_provider: string, id: string) => { models.delete(id) } },
   } as unknown as ProviderEditor
   const modelEditor = {
@@ -170,6 +178,7 @@ async function host() {
   } as unknown as ModelEditor
   const ctx = {
     options: { discoverModels: false },
+    app: state.appVersion !== undefined ? { version: state.appVersion } : undefined,
     location: { directory: "/tmp/antigravity-v2-test" },
     storage: {
       get: vi.fn(async (key: string) => state.storage.get(key)),
@@ -212,6 +221,7 @@ async function host() {
     },
     session: {
       ...(state.sessionToolPart !== undefined ? { toolPart: state.sessionToolPart } : {}),
+      ...(state.sessionForm !== undefined ? { form: state.sessionForm } : {}),
       hook: vi.fn(
         async (_name: string, _callback: unknown, _options?: { providerID?: string }) => {
           state.sessionHookCalls.push([_name, _callback, _options])
@@ -239,7 +249,7 @@ async function host() {
   const cleanup = await AntigravityV2Plugin.setup(ctx)
   if (cleanup) cleanups.push(cleanup)
   const boundCleanup = cleanup ? (async () => await cleanup()) : (async () => undefined)
-  return { models, provider, sdkHooks, cleanup: boundCleanup, disposals, storage: state.storage, ctx, emit: (event: V2Event) => events.emit("event", event), rpcRegister, rpcDispose }
+  return { models, provider, providers: acpProviders, sdkHooks, cleanup: boundCleanup, disposals, storage: state.storage, ctx, emit: (event: V2Event) => events.emit("event", event), rpcRegister, rpcDispose }
 }
 
 beforeEach(() => {
@@ -253,6 +263,8 @@ beforeEach(() => {
   state.integrationAccessed = false
   state.toolTransformCalled = false
   state.sessionToolPart = undefined
+  state.sessionForm = undefined
+  state.appVersion = undefined
   state.presence = { available: true, version: "1.5.30", minimum: "1.5.22" }
   settingsServiceDeps.length = 0
 })
@@ -308,12 +320,30 @@ describe("AntigravityV2Plugin ACP-only setup", () => {
     expect(nativeHook).toBeUndefined()
   })
 
-  it("registers the ACP sdk hook and does not hook the google provider", async () => {
-    await host()
-    const acpSdk = state.aisdkHookCalls.find(([, , scope]) => scope.providerID === "antigravity-acp")
-    expect(acpSdk).toBeDefined()
-    const googleSdk = state.aisdkHookCalls.find(([, , scope]) => scope.providerID === "google")
-    expect(googleSdk).toBeUndefined()
+  it("registers the native google provider package with dummy settings and http.request short-circuit", async () => {
+    const adapter = await host()
+    const acpProvider = adapter.providers.get("antigravity-acp")
+    expect(acpProvider?.package).toBe("@opencode/ai/providers/google")
+    expect(acpProvider?.settings).toEqual({
+      apiKey: "antigravity-acp-oauth",
+      baseURL: "https://antigravity-acp.invalid/v1beta",
+    })
+    const neon = adapter.models.get("gemini-4-neon")
+    expect(neon?.package).toBe("@opencode/ai/providers/google")
+    const httpRequestHook = state.sessionHookCalls.find(([name]) => name === "http.request")
+    expect(httpRequestHook).toBeDefined()
+    expect(httpRequestHook?.[2]?.providerID).toBe("antigravity-acp")
+    const callback = httpRequestHook?.[1] as (event: { request: Request; response?: Response }) => Promise<void>
+    const event: { request: Request; response?: Response } = {
+      request: new Request("https://antigravity-acp.invalid/v1beta/models/gemini-4-neon:streamGenerateContent?alt=sse", {
+        method: "POST",
+        headers: { "x-opencode-session-id": "ses_1" },
+        body: "{}",
+      }),
+    }
+    await callback(event)
+    expect(event.response).toBeInstanceOf(Response)
+    expect(state.aisdkHookCalls).toHaveLength(0)
   })
 
   it("does not access ctx.integration", async () => {
@@ -334,18 +364,21 @@ describe("AntigravityV2Plugin ACP-only setup", () => {
     }
   })
 
-  it("applies ACP model limits from the compaction plan", async () => {
+  it("advertises full real base context windows for ACP models", async () => {
     const adapter = await host()
     for (const modelInfo of groupAcpModelFamilies(ACP_STATIC_CATALOG)) {
       const model = adapter.models.get(modelInfo.modelId)
       expect(model).toBeDefined()
-      const baseWindow = acpBaseModelWindow(modelInfo.modelId) ?? ACP_FALLBACK_WINDOW
-      const plan = deriveCompactionPlan({
-        modelWindow: baseWindow.context,
-        overrideText: acpConfigMock.acp_auto_compact_override ?? "",
-        agyDefaultTokens: AGY_DEFAULT_COMPACTION_TOKENS,
-      })
-      expect(model?.limit).toEqual(acpModelLimits(modelInfo.modelId, plan))
+      expect(model?.limit).toEqual(acpModelLimits(modelInfo.modelId))
+    }
+    expect(adapter.models.get("gemini-4-neon")?.limit).toEqual({ context: 1_048_576, output: 262_144 })
+  })
+
+  it("advertises pdf input capability alongside text and image on ACP models", async () => {
+    const adapter = await host()
+    for (const modelInfo of groupAcpModelFamilies(ACP_STATIC_CATALOG)) {
+      const model = adapter.models.get(modelInfo.modelId)
+      expect(model?.capabilities.input).toEqual(expect.arrayContaining(["text", "image", "pdf"]))
     }
   })
 
@@ -436,8 +469,22 @@ describe("AntigravityV2Plugin ACP-only setup", () => {
   })
 
   function transportOptions() {
-    return (vi.mocked(ProfileRuntimeManager).mock.calls[0]?.[0] as { transportConfig?: { toolParts?: unknown; toolNarration?: unknown } } | undefined)?.transportConfig
+    return (vi.mocked(ProfileRuntimeManager).mock.calls[0]?.[0] as { transportConfig?: { toolParts?: unknown; toolNarration?: unknown; formsAvailable?: boolean } } | undefined)?.transportConfig
   }
+
+  it("sets formsAvailable false on stock OpenCode hosts without toolPart API", async () => {
+    state.sessionForm = { create: vi.fn(), get: vi.fn(), cancel: vi.fn() }
+    state.appVersion = "2.6.8"
+    await host()
+    expect(transportOptions()?.formsAvailable).toBe(false)
+  })
+
+  it("sets formsAvailable true on capable fork OpenCode hosts", async () => {
+    state.sessionForm = { create: vi.fn(), get: vi.fn(), cancel: vi.fn() }
+    state.appVersion = "2.6.7-fork.5"
+    await host()
+    expect(transportOptions()?.formsAvailable).toBe(true)
+  })
 
   it("selects native tool display when the host exposes the tool-part capability", async () => {
     state.sessionToolPart = { start: vi.fn(async () => true), complete: vi.fn(async () => true), fail: vi.fn(async () => true) }

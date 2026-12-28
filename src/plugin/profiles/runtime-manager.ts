@@ -1,6 +1,6 @@
 // Purpose: Per-profile ACP runtime management creating one lazy ProfileStack (transport + runtime) per profile with a profile-specific child env.
-// Data & Logic Flow: getStackForModel derives a compaction plan, recreates the stack when the override env changes, clears stored records for that profile, and applies AGY_CLI_AUTO_COMPACT_OVERRIDE only through the stack spawn env.
-// Key Components: ProfileRuntimeManager, ProfileStack, ProfileRuntimeManagerOptions, getStack, getStackForModel, createStack, setCompactionOverride
+// Data & Logic Flow: getStack and getStackForModel return the lazy per-profile stack and strip any inherited AGY_CLI_AUTO_COMPACT_OVERRIDE from the stack spawn env.
+// Key Components: ProfileRuntimeManager, ProfileStack, ProfileRuntimeManagerOptions, getStack, getStackForModel, createStack
 
 /**
  * Per-profile ACP runtime management.
@@ -40,8 +40,6 @@ import { buildProfileEnvironment } from "./dotfiles"
 import type { ProfileInfo } from "./service"
 import type { ProfileHealthStore } from "./health"
 import type { AcpNotice } from "../acp/dialect"
-import { deriveCompactionPlan, type CompactionPlan, AGY_DEFAULT_COMPACTION_TOKENS } from "../compaction/alignment"
-import { acpBaseModelWindow, ACP_FALLBACK_WINDOW } from "../acp/model-windows"
 
 export interface ProfileStack {
   transport: AcpTransport
@@ -67,9 +65,6 @@ export interface ProfileRuntimeManagerOptions {
   buildProfileEnvironment: typeof buildProfileEnvironment
   baseEnv?: NodeJS.ProcessEnv
   blockedVariables?: readonly string[]
-  // The validated acp_auto_compact_override text (e.g. "85%"). Applied only
-  // through the profile stack spawn environment, never process-wide.
-  autoCompactOverride?: string
   // When true, each profile stack provisions the agy subagent-reporter hook
   // bundle under its persistent gemini root (option 3b). Provisioning is
   // fail-open: a failure degrades the shadow bridge to ACP-only signals.
@@ -97,15 +92,11 @@ export class ProfileRuntimeManager {
   private readonly buildProfileEnvironment: typeof buildProfileEnvironment
   private readonly baseEnv: NodeJS.ProcessEnv
   private readonly blockedVariables: readonly string[]
-  private autoCompactOverride: string
   private readonly healthStore: ProfileHealthStore | undefined
   private readonly provisionSubagentReporter: boolean
   // Per-profile gemini roots backing the subagent-reporter bundle (option 3b).
   private readonly subagentRoots = new Map<string, string>()
   private disposed = false
-  // The compaction env value last used to create each profile's stack, so a
-  // change to the effective override disposes and recreates the stack.
-  private readonly stackEnv = new Map<string, string | undefined>()
   constructor(opts: ProfileRuntimeManagerOptions) {
     this.sessionBindings = opts.sessionBindings
     this.storage = opts.storage
@@ -121,7 +112,6 @@ export class ProfileRuntimeManager {
     this.buildProfileEnvironment = opts.buildProfileEnvironment
     this.baseEnv = opts.baseEnv ?? process.env
     this.blockedVariables = opts.blockedVariables ?? []
-    this.autoCompactOverride = opts.autoCompactOverride ?? ""
     this.healthStore = opts.healthStore
     this.provisionSubagentReporter = opts.provisionSubagentReporter ?? false
   }
@@ -139,68 +129,12 @@ export class ProfileRuntimeManager {
   }
 
   /**
-   * Returns the stack for the profile that runs the given model. Derives the
-   * model's compaction plan and, when the effective override env differs from
-   * the active stack's env, disposes that stack, clears its stored session
-   * records (so the next turn does a full transcript replay), and creates a
-   * new stack with the new env. The compaction env is applied only through the
-   * profile stack spawn environment, never process-wide.
+   * Returns the lazy stack for the profile. Compaction is governed solely by
+   * OpenCode's configuration, so no model-dependent override env or stack
+   * recreation occurs here.
    */
-  async getStackForModel(profile: ProfileInfo, modelId: string): Promise<ProfileStack> {
-    if (this.disposed) {
-      throw new Error("ProfileRuntimeManager has been disposed")
-    }
-    const baseWindow = acpBaseModelWindow(modelId) ?? ACP_FALLBACK_WINDOW
-    const plan: CompactionPlan = deriveCompactionPlan({
-      modelWindow: baseWindow.context,
-      overrideText: this.autoCompactOverride,
-      agyDefaultTokens: AGY_DEFAULT_COMPACTION_TOKENS,
-    })
-    const envValue = plan.envValue
-    const existing = this.stacks.get(profile.id)
-    if (existing !== undefined && this.stackEnv.get(profile.id) === envValue) {
-      return existing
-    }
-    if (existing !== undefined) {
-      await existing.dispose()
-      this.stacks.delete(profile.id)
-      const oldStore = this.stores.get(profile.id)
-      this.stores.delete(profile.id)
-      await this.clearStoredRecordsForProfile(profile.id, oldStore)
-    }
-    const stack = this.createStack(profile, envValue)
-    this.stacks.set(profile.id, stack)
-    this.stackEnv.set(profile.id, envValue)
-    return stack
-  }
-
-  /**
-   * Updates the effective compaction override. The next `getStackForModel` call
-   * for a profile whose stack was created under a different override disposes
-   * that stack and recreates it with the new env.
-   */
-  setCompactionOverride(overrideText: string): void {
-    this.autoCompactOverride = overrideText
-  }
-
-  /**
-   * Removes every persisted session record and session binding for a profile,
-   * so a stack recreated on a new compaction env replays the full transcript.
-   */
-  private async clearStoredRecordsForProfile(profileID: string, oldStore: ReturnType<typeof createOpencodeSessionStore> | undefined): Promise<void> {
-    const bindings = await this.sessionBindings.bindings()
-    const auxKinds: ("title" | "compaction" | "generate")[] = ["title", "compaction", "generate"]
-    for (const [sessionID, boundProfile] of Object.entries(bindings)) {
-      if (boundProfile !== profileID) continue
-      await this.sessionBindings.remove(sessionID)
-      const keyIDs = [
-        sessionKeyId({ kind: "primary", openCodeSessionID: sessionID }),
-        ...auxKinds.map((kind) => sessionKeyId({ kind: "aux", openCodeSessionID: sessionID, requestKind: kind })),
-      ]
-      for (const keyID of keyIDs) {
-        await oldStore?.remove(keyID).catch(() => undefined)
-      }
-    }
+  async getStackForModel(profile: ProfileInfo, _modelId: string): Promise<ProfileStack> {
+    return this.getStack(profile)
   }
 
   hasLiveRuntime(profileID: string): boolean {
@@ -268,21 +202,16 @@ export class ProfileRuntimeManager {
     await Promise.all(stacks.map((stack) => stack.dispose().catch(() => undefined)))
   }
 
-  private createStack(profile: ProfileInfo, compactOverride?: string): ProfileStack {
+  private createStack(profile: ProfileInfo): ProfileStack {
     const spawnEnv = this.buildProfileEnvironment({
       baseEnv: this.baseEnv,
       profileHome: profile.home,
       blockedVariables: this.blockedVariables,
       isDefaultHome: profile.builtin,
     })
-    // The compaction override is applied only through this profile's spawn
-    // environment; real HOME is never merged back in and the value never leaks
-    // to the process environment. A stale host value is removed first so the
-    // manager is the single source of truth for this variable.
+    // OpenCode's own compaction configuration governs solely; strip any
+    // inherited AGY_CLI_AUTO_COMPACT_OVERRIDE and never inject one.
     delete spawnEnv.AGY_CLI_AUTO_COMPACT_OVERRIDE
-    if (compactOverride !== undefined && compactOverride.length > 0) {
-      spawnEnv.AGY_CLI_AUTO_COMPACT_OVERRIDE = compactOverride
-    }
     const store = createOpencodeSessionStore(this.storage, profile.id)
     this.stores.set(profile.id, store)
     // Verified per-model windows are stored under per-model keys so concurrent
@@ -306,7 +235,12 @@ export class ProfileRuntimeManager {
     // Subagent reporter (option 3b): resolve this profile's persistent gemini
     // root and provision the hook bundle fail-open. A failure (or an
     // unresolvable root) degrades shadow sessions to ACP-only signals.
-    const subagentRoot = resolveSubagentGeminiRoot({ explicitGeminiDir: geminiDir, mcpScope })
+    const subagentRoot = resolveSubagentGeminiRoot({
+      explicitGeminiDir: geminiDir,
+      mcpScope,
+      profileHome: profile.home,
+      isBuiltin: profile.builtin,
+    })
     if (subagentRoot !== undefined) {
       this.subagentRoots.set(profile.id, subagentRoot)
       if (this.provisionSubagentReporter) {
@@ -334,6 +268,7 @@ export class ProfileRuntimeManager {
       integrationEnabled: config.acpDeidIntegration ?? true,
       mode: config.acpDeidMode ?? "partial",
       profileHome: profile.home,
+      isBuiltin: profile.builtin,
       explicitGeminiDir: geminiDir,
       mcpScope,
       hostStateFile: join(paths.stateDir, "deid", "host-secret-state.jsonl"),

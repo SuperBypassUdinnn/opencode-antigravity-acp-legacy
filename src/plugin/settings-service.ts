@@ -20,7 +20,6 @@
 import { type AntigravityConfig, DEFAULT_CONFIG, SETTINGS, settingDefinition, type SettingKey } from "./config/registry"
 import { loadConfigState, type ConfigDiagnostic, type LoadedConfig } from "./config/loader"
 import { writeUserConfig, type BackupInfo } from "./config/writer"
-import { parseCompactionOverride } from "./compaction/override"
 import { createLogger } from "./logger"
 
 const log = createLogger("settings-service")
@@ -179,13 +178,6 @@ export class SettingsService {
       if (!this.isEditable(settingKey)) {
         notEditableKeys.push(key)
         continue
-      }
-      if (settingKey === "acp_auto_compact_override" && typeof value === "string") {
-        const parsed = parseCompactionOverride(value)
-        if (!parsed.ok) {
-          validationErrors.push(parsed.message)
-          continue
-        }
       }
       if (configRecord[settingKey] !== value && def.applies === "spawn") {
         changedSpawnKeys.push(settingKey)

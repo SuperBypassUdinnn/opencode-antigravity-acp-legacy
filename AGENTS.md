@@ -127,8 +127,8 @@ All model requests go through `agy acp`. The plugin performs zero direct request
 ### 4. Persistent notice benching
 TOS, verification, and license notices bench the profile immediately. The bench is persisted under `profile/health` and clears only through explicit `retry after review`, which disposes that profile stack and clears its stale session records. Auth, quota, and security notices do not bench.
 
-### 5. Compaction override validation and alignment
-`acp_auto_compact_override` (default `85%`) is parsed as an integer `50%`-`95%` or absolute tokens (floor 128K). `deriveCompactionPlan` guarantees `triggerTokens <= advertisedWindow <= modelWindow`; ineffective overrides send no `AGY_CLI_AUTO_COMPACT_OVERRIDE` env.
+### 5. Full context windows and OpenCode-managed compaction
+`acpModelLimits(modelId)` advertises each model's full base context window directly (e.g., `1,048,576` for 1M models). `AGY_CLI_AUTO_COMPACT_OVERRIDE` is never injected and any inherited host value is stripped from `spawnEnv`. `acp_auto_compact_override` is retired in `OBSOLETE_CONFIG_KEYS` (legacy-key diagnostic on load, dropped on save/migrate).
 
 ### 6. Session-map commit on success
 `AcpSessionMap` commits only the delivered prefix on establishment. The current user message commits only in post-prompt bookkeeping on success; any prompt failure leaves the mapping unchanged or invalidated, never advanced.

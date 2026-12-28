@@ -1,8 +1,8 @@
 /**
  * ACP model limits advertised to OpenCode.
  *
- * Purpose: Re-export acpModelLimits from model-windows; advertised context comes from the compaction plan.
- * Data & Logic Flow: acpModelLimits(modelId, plan) returns { context: plan.advertisedWindow, output: base.output }.
+ * Purpose: Re-export acpModelLimits from model-windows; advertises full base context window and output limit.
+ * Data & Logic Flow: acpModelLimits(modelId) returns { context: base.context, output: base.output }.
  * Key Components: acpModelLimits, AcpModelLimits (re-exported from model-windows).
  *
  * Purpose:

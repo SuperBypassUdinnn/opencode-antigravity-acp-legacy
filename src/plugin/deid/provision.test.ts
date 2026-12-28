@@ -363,4 +363,72 @@ describe("resolveGeminiRoot", () => {
       managedGeminiDir(),
     )
   })
+
+  it("resolveGeminiRoot resolves <profileHome>/.gemini for non-builtin named profiles on inherit scope", () => {
+    expect(
+      resolveGeminiRoot({
+        explicitGeminiDir: "",
+        mcpScope: "inherit",
+        profileHome: "/state/profiles/work/home",
+        isBuiltin: false,
+      }),
+    ).toBe(join("/state/profiles/work/home", ".gemini"))
+    expect(
+      resolveGeminiRoot({
+        explicitGeminiDir: "",
+        mcpScope: "inherit",
+        profileHome: "  /state/profiles/work/home  ",
+        isBuiltin: false,
+      }),
+    ).toBe(join("/state/profiles/work/home", ".gemini"))
+  })
+
+  it("resolveGeminiRoot fails closed for builtin inherit, missing/empty/whitespace profileHome, and non-builtin isolated", () => {
+    expect(() =>
+      resolveGeminiRoot({
+        explicitGeminiDir: "",
+        mcpScope: "inherit",
+        profileHome: "/real/home",
+        isBuiltin: true,
+      }),
+    ).toThrow(DeidActivationError)
+    expect(() =>
+      resolveGeminiRoot({
+        explicitGeminiDir: "",
+        mcpScope: "inherit",
+        profileHome: "/real/home",
+      }),
+    ).toThrow(DeidActivationError)
+    expect(() =>
+      resolveGeminiRoot({
+        explicitGeminiDir: "",
+        mcpScope: "inherit",
+        profileHome: "",
+        isBuiltin: false,
+      }),
+    ).toThrow(DeidActivationError)
+    expect(() =>
+      resolveGeminiRoot({
+        explicitGeminiDir: "",
+        mcpScope: "inherit",
+        profileHome: "   ",
+        isBuiltin: false,
+      }),
+    ).toThrow(DeidActivationError)
+    expect(() =>
+      resolveGeminiRoot({
+        explicitGeminiDir: "",
+        mcpScope: "inherit",
+        isBuiltin: false,
+      }),
+    ).toThrow(DeidActivationError)
+    expect(() =>
+      resolveGeminiRoot({
+        explicitGeminiDir: "",
+        mcpScope: "isolated",
+        profileHome: "/state/profiles/work/home",
+        isBuiltin: false,
+      }),
+    ).toThrow(DeidActivationError)
+  })
 })

@@ -796,20 +796,31 @@ describe("AcpTransport", () => {
     })
   })
 
-  it("fork scenario: diverged history triggers forkSession and turn succeeds on new session id", async () => {
+  it("revert scenario: diverged history triggers replayFresh (session/new) with zero forkSession calls", async () => {
+    const forkSpy = vi.spyOn(AcpConnection.prototype, "forkSession")
+    const newSessionSpy = vi.spyOn(AcpConnection.prototype, "newSession")
     const transport = new AcpTransport({
       config: { ...spawnOpts(), idleMs: 5000, permissionFallback: "deny" },
       cwd: "/tmp/agy-acp-transport-test",
-      spawnProcess: () => createFakeAgy("fork"),
+      spawnProcess: () => createFakeAgy("catalog", { sessionCount: 2 }),
     })
-    // First turn establishes the session
-    await post(transport, "gemini-4-neon-high", { contents: contents("turn one") })
-    // Second turn with diverged history triggers fork
-    const res = await post(transport, "gemini-4-neon-high", {
-      contents: contents("turn one").concat(contents("turn two diverged")),
-    })
-    expect(res.status).toBe(200)
-    await transport.dispose()
+    try {
+      // First turn establishes the session with two messages
+      await post(transport, "gemini-4-neon-high", {
+        contents: contents("turn one").concat(contents("reverted answer")),
+      }, true, { "x-opencode-session-id": "ses_revert" })
+      // Second turn reverts the tail and sends a different follow-up
+      const res = await post(transport, "gemini-4-neon-high", {
+        contents: contents("turn one").concat(contents("turn two diverged")),
+      }, true, { "x-opencode-session-id": "ses_revert" })
+      expect(res.status).toBe(200)
+      expect(forkSpy).not.toHaveBeenCalled()
+      expect(newSessionSpy).toHaveBeenCalledTimes(2)
+    } finally {
+      forkSpy.mockRestore()
+      newSessionSpy.mockRestore()
+      await transport.dispose()
+    }
   })
 
   it("regenerate: stored two-turn map then incoming [u1] runs replayFresh, no fork call", async () => {
@@ -976,7 +987,7 @@ describe("AcpTransport", () => {
     await post(
       transport,
       "gemini-4-neon-high",
-      { contents: contents("second turn") },
+      { contents: contents("first turn").concat(contents("second turn")) },
       true,
       { "x-opencode-session-id": "ses_header" },
     )
@@ -1326,14 +1337,14 @@ describe("AcpTransport", () => {
       expect(calls.length).toBeGreaterThan(callsBefore)
     })
 
-    it("fork session: set_model issued on the forked session", async () => {
+    it("replayFresh session: set_model issued on the new session", async () => {
       const calls: string[] = []
       const transport = new AcpTransport({
         config: { ...spawnOpts(), idleMs: 5000, permissionFallback: "deny" },
         cwd: "/tmp/agy-acp-transport-test",
-        spawnProcess: () => createFakeAgy("fork", { setModelCalls: calls }),
+        spawnProcess: () => createFakeAgy("fork", { setModelCalls: calls, sessionCount: 2, distinctSessionIds: true }),
       })
-      // Turn 1 stores two fingerprints; turn 2 diverges at the second -> fork.
+      // Turn 1 stores two fingerprints; turn 2 diverges at the second -> replayFresh.
       await post(transport, "gemini-4-hydrogen-high", {
         contents: contents("turn one").concat(contents("turn two")),
       })
@@ -1342,7 +1353,7 @@ describe("AcpTransport", () => {
       })
       await transport.dispose()
       // fork's availableModels lists only gemini-4-neon-high, so straight to base id,
-      // once on the fresh session and once on the forked session.
+      // once on the first session and once on the fresh replay session.
       expect(calls).toEqual(["gemini-4-hydrogen", "gemini-4-hydrogen"])
     })
 
@@ -1609,11 +1620,11 @@ describe("AcpTransport", () => {
         expect(res.status).toBe(200)
         expect(configCalls.some((c) => c.configId === "thought_level" && c.value === "low")).toBe(true)
 
-        // The rejection cleared the tracking entry, so the next turn retries.
+        // The rejection cleared the tracking entry, so the next delta turn retries.
         await post(
           transport,
           "gemini-4-hydrogen-high",
-          { contents: contents("u2"), providerOptions: { google: { thinkingLevel: "low" } } },
+          { contents: contents("u1").concat(contents("u2")), providerOptions: { google: { thinkingLevel: "low" } } },
           true,
           { "x-opencode-session-id": sessionID },
         )

@@ -166,17 +166,14 @@ describe("SettingsService.list", () => {
     expect(idle.sourcePath).toBe(join(f.directory, ".opencode", "antigravity.json"));
   });
 
-  it("marks an invalid compaction value as invalid-fallback with the default effective", async () => {
+  it("reports legacy acp_auto_compact_override as a legacy-key diagnostic", async () => {
     const f = createFixture();
-    f.writeConfig({ ...DEFAULT_CONFIG, acp_auto_compact_override: "not-a-percent" });
+    f.writeConfig({ ...DEFAULT_CONFIG, acp_auto_compact_override: "85%" });
     const service = f.newService();
 
     const { settings, diagnostics } = await service.list();
-    const compact = settings.find((s) => s.key === "acp_auto_compact_override")!;
-    expect(compact.validation).toBe("invalid-fallback");
-    expect(compact.validationMessage).toBeDefined();
-    expect(compact.effective).toBe("85%");
-    expect(diagnostics.some((d) => d.key === "acp_auto_compact_override" && d.code === "invalid-value")).toBe(true);
+    expect(settings.find((s) => String(s.key) === "acp_auto_compact_override")).toBeUndefined();
+    expect(diagnostics.some((d) => d.key === "acp_auto_compact_override" && d.code === "legacy-key")).toBe(true);
   });
 });
 
@@ -266,16 +263,17 @@ describe("SettingsService.save", () => {
     expect(result.value.preservedUnknownKeys).toContain("unknown_custom_key");
   });
 
-  it("rejects invalid compaction text with a validation error", async () => {
+  it("removes legacy acp_auto_compact_override on explicit save", async () => {
     const f = createFixture();
+    f.writeConfig({ ...DEFAULT_CONFIG, acp_auto_compact_override: "85%" });
     const service = f.newService();
 
-    const result = await service.save({ updates: { acp_auto_compact_override: "99%" }, confirmRisky: false });
+    const result = await service.save({ updates: { acp_idle_ms: 120000 }, confirmRisky: false });
 
-    expect(result.ok).toBe(false);
-    if (result.ok) throw new Error("expected not ok");
-    expect(result.code).toBe("validation");
-    expect(f.readConfig().acp_auto_compact_override).toBe("85%");
+    expect(result.ok).toBe(true);
+    if (!result.ok) throw new Error("expected ok");
+    expect(result.value.removedKeys).toContain("acp_auto_compact_override");
+    expect((f.readConfig() as Record<string, unknown>).acp_auto_compact_override).toBeUndefined();
   });
 
   it("rejects non-editable keys with not-editable and unknown keys with validation", async () => {
@@ -326,11 +324,11 @@ describe("SettingsService.save", () => {
     const service = f.newService();
 
     await service.save({ updates: { acp_idle_ms: 120000 }, confirmRisky: false });
-    await service.save({ updates: { acp_auto_compact_override: "50%" }, confirmRisky: false });
+    await service.save({ updates: { acp_sandbox: true }, confirmRisky: false });
     await service.save({ updates: { debug: true }, confirmRisky: false });
     await service.save({ updates: { acp_idle_ms: 120000 }, confirmRisky: false }); // unchanged
 
-    expect(f.restartPendingKeys).toEqual(["acp_idle_ms", "acp_auto_compact_override"]);
+    expect(f.restartPendingKeys).toEqual(["acp_idle_ms", "acp_sandbox"]);
   });
 });
 

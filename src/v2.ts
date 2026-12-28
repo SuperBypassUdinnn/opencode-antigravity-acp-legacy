@@ -1,12 +1,9 @@
 import { homedir } from "node:os"
 import { join } from "node:path"
-import { createRequire } from "node:module"
-import { pathToFileURL } from "node:url"
 import { z } from "zod"
-import { createGoogleGenerativeAI } from "@ai-sdk/google"
 import { Model, Plugin, Provider } from "@opencode/plugin"
 
-import { createOpencodeFormGateway } from "./plugin/acp/host/opencode-form-gateway"
+import { createOpencodeFormGateway, supportsInteractiveAcpForms } from "./plugin/acp/host/opencode-form-gateway"
 import { activeFetch, clearActiveRouter, DISPOSED_MESSAGE, setActiveRouter } from "./plugin/acp/active-router"
 import { createOpencodeToolPartGateway, detectToolPartAPI } from "./plugin/acp/host/opencode-tool-part-gateway"
 import { createOpencodeEditAttributionWriter } from "./plugin/acp/host/opencode-edit-attribution"
@@ -49,18 +46,11 @@ import { createAgyAuthService } from "./plugin/profiles/auth"
 import { SettingsService } from "./plugin/settings-service"
 import { registerDashboardRpc } from "./plugin/dashboard-rpc"
 
-import { deriveCompactionPlan, AGY_DEFAULT_COMPACTION_TOKENS } from "./plugin/compaction/alignment"
-import { acpBaseModelWindow, ACP_FALLBACK_WINDOW } from "./plugin/acp/model-windows"
-
 const ACP_PROVIDER_ID = "antigravity-acp"
 const ACP_API_KEY = "antigravity-acp-oauth"
 const ACP_DUMMY_BASE_URL = "https://antigravity-acp.invalid/v1beta"
 const ACP_MODEL_CATALOG_KEY = "acp-model-catalog"
-
-const SDK_PACKAGE = typeof import.meta.resolve === "function"
-  ? import.meta.resolve("@ai-sdk/google")
-  : pathToFileURL(createRequire(import.meta.url).resolve("@ai-sdk/google")).href
-const GOOGLE_PACKAGE = `aisdk:${SDK_PACKAGE}`
+const GOOGLE_PACKAGE = "@opencode/ai/providers/google"
 
 const AcpModelInfoSchema = z.object({ modelId: z.string(), name: z.string() })
 const AcpCatalogCacheSchema = z.object({ version: z.number(), updatedAt: z.number(), models: z.array(AcpModelInfoSchema) })
@@ -153,11 +143,68 @@ export const AntigravityV2Plugin = Plugin.define({
     // checked by the router before a profile stack is spawned or dispatched to.
     const healthStore = createProfileHealthStore(ctx.storage)
     const toolPartAPI = detectToolPartAPI(ctx.session)
+    type AcpFormCreateInput = {
+      sessionID: string
+      title: string
+      metadata?: Record<string, unknown>
+      fields: AcpFormField[]
+    }
+    type AcpFormAPI = {
+      create: (input: AcpFormCreateInput) => Promise<{ id: string }>
+      get: (input: {
+        sessionID: string
+        formID: string
+      }) => Promise<{ state: { status: string; answer?: Record<string, unknown> } }>
+      cancel: (input: {
+        sessionID: string
+        formID: string
+        message?: string
+      }) => Promise<void>
+    }
+    const lifetime = new AbortController()
+    const sessionForm = (ctx.session as unknown as { form?: unknown } | undefined)?.form
+    const formAPI: AcpFormAPI | undefined =
+      sessionForm !== null && typeof sessionForm === "object"
+        ? (sessionForm as AcpFormAPI)
+        : undefined
+    // The host exposes `ctx.session.form`, but only fork builds that emit
+    // locationless form events (PR #2 in 2.6.7-fork.2+, or any host exposing
+    // `ctx.session.toolPart`) render plugin-created forms reliably. Stock
+    // OpenCode hosts fall back immediately to agy's numbered text question.
+    const appVersion = (ctx.app as { version?: string } | undefined)?.version
+    const formsAvailable =
+      formAPI !== undefined &&
+      supportsInteractiveAcpForms({ appVersion, hasToolPartAPI: toolPartAPI !== undefined })
+    const acpFormGateway = createOpencodeFormGateway({
+      form:
+        formAPI ?? {
+          create: async () => {
+            throw new Error("ACP form bridge is not available in this OpenCode version")
+          },
+          get: async () => {
+            throw new Error("ACP form bridge is not available in this OpenCode version")
+          },
+          cancel: async () => undefined,
+        },
+      events: ctx.event.subscribe({ signal: lifetime.signal }) as unknown as AsyncIterable<{
+        type: string
+        data?: { id?: string; sessionID?: string; form?: { id?: string }; answer?: Record<string, unknown> }
+      }>,
+      assert: async (input) => {
+        await ctx.permission.assert({
+          sessionID: input.sessionID,
+          action: input.action,
+          resources: input.resources,
+        })
+      },
+      onDiagnostic,
+    })
     const toolPartGateway = toolPartAPI
       ? createOpencodeToolPartGateway({
           toolPart: toolPartAPI,
           onDiagnostic,
           workspaceRoot: ctx.location.directory,
+          questionState: acpFormGateway,
         })
       : undefined
     // Content-free ACP edit attribution (P-20261227-01): agy executes file
@@ -238,62 +285,6 @@ export const AntigravityV2Plugin = Plugin.define({
     })
     const acpPromptPolicy = createPromptPolicy({ overlay: AGY_OVERLAY_TEXT })
 
-    type AcpFormCreateInput = {
-      sessionID: string
-      title: string
-      metadata?: Record<string, unknown>
-      fields: AcpFormField[]
-    }
-    type AcpFormAPI = {
-      create: (input: AcpFormCreateInput) => Promise<{ id: string }>
-      get: (input: {
-        sessionID: string
-        formID: string
-      }) => Promise<{ state: { status: string; answer?: Record<string, unknown> } }>
-      cancel: (input: {
-        sessionID: string
-        formID: string
-        message?: string
-      }) => Promise<void>
-    }
-    const lifetime = new AbortController()
-    const sessionForm = (ctx.session as unknown as { form?: unknown } | undefined)?.form
-    const formAPI: AcpFormAPI | undefined =
-      sessionForm !== null && typeof sessionForm === "object"
-        ? (sessionForm as AcpFormAPI)
-        : undefined
-    // The host exposes the server-side form bridge (`ctx.session.form`). This
-    // capability flag only says the form API exists; it does not identify the
-    // client. A headless `opencode run` client receives `form.created` and
-    // auto-cancels the form with a non-interactive cancellation message, which
-    // the form gateway translates into an elicitation error so agy falls back
-    // to its numbered text question.
-    const formsAvailable = formAPI !== undefined
-    const acpFormGateway = createOpencodeFormGateway({
-      form:
-        formAPI ?? {
-          create: async () => {
-            throw new Error("ACP form bridge is not available in this OpenCode version")
-          },
-          get: async () => {
-            throw new Error("ACP form bridge is not available in this OpenCode version")
-          },
-          cancel: async () => undefined,
-        },
-      events: ctx.event.subscribe({ signal: lifetime.signal }) as unknown as AsyncIterable<{
-        type: string
-        data?: { id?: string; sessionID?: string; form?: { id?: string }; answer?: Record<string, unknown> }
-      }>,
-      assert: async (input) => {
-        await ctx.permission.assert({
-          sessionID: input.sessionID,
-          action: input.action,
-          resources: input.resources,
-        })
-      },
-      onDiagnostic,
-    })
-
     const acpTransportConfig = {
       agyPath: acpConfig.agy_path,
       minVersion: acpConfig.acp_min_version,
@@ -349,7 +340,6 @@ export const AntigravityV2Plugin = Plugin.define({
       buildProfileEnvironment,
       baseEnv: process.env,
       blockedVariables: S1_BLOCKED_ENV_VARIABLES,
-      autoCompactOverride: acpConfig.acp_auto_compact_override,
       provisionSubagentReporter: subagentShadowEnabled && shadowSessionApi !== undefined,
       healthStore,
     })
@@ -429,7 +419,7 @@ export const AntigravityV2Plugin = Plugin.define({
         },
         migrationBackups: [],
         legacyArtifacts: [],
-        compaction: { configured: acpConfig.acp_auto_compact_override, bounds: { percentMin: 50, percentMax: 95, tokenFloor: 131072 } },
+        compaction: { configured: "opencode-managed", bounds: { percentMin: 50, percentMax: 95, tokenFloor: 131072 } },
         toolParts: { mode: "narration", narration: acpConfig.acp_tool_narration },
         expose: { enabled: false, allowlist: [], bridgeInjected: false, capabilities: [] },
         staleSessionMappings: [],
@@ -497,10 +487,24 @@ export const AntigravityV2Plugin = Plugin.define({
 
     // Register the antigravity-acp provider with static ACP catalog models.
     registrations.push(await ctx.provider.transform((editor) => {
+      const providerSettings = {
+        apiKey: ACP_API_KEY,
+        baseURL: ACP_DUMMY_BASE_URL,
+      }
       if (!editor.get(ACP_PROVIDER_ID)) {
         editor.add({
-          info: { ...Provider.Info.empty(Provider.ID.make(ACP_PROVIDER_ID)), name: "Antigravity ACP", package: GOOGLE_PACKAGE },
+          info: {
+            ...Provider.Info.empty(Provider.ID.make(ACP_PROVIDER_ID)),
+            name: "Antigravity ACP",
+            package: GOOGLE_PACKAGE,
+            settings: providerSettings,
+          },
           models: [],
+        })
+      } else {
+        editor.update(ACP_PROVIDER_ID, (target) => {
+          target.package = GOOGLE_PACKAGE
+          target.settings = providerSettings
         })
       }
       const acpProviderID = Provider.ID.make(ACP_PROVIDER_ID)
@@ -517,20 +521,20 @@ export const AntigravityV2Plugin = Plugin.define({
       for (const modelInfo of groupAcpModelFamilies(acpModels)) {
         const id = String(Model.ID.make(modelInfo.modelId))
         const representative = acpRepresentativeWireId(modelInfo)
-        // Derive the compaction plan for this model from the base window and
-        // the validated override; the advertised context is the plan window.
-        const baseWindow = acpBaseModelWindow(representative) ?? ACP_FALLBACK_WINDOW
-        const plan = deriveCompactionPlan({
-          modelWindow: baseWindow.context,
-          overrideText: acpConfig.acp_auto_compact_override,
-          agyDefaultTokens: AGY_DEFAULT_COMPACTION_TOKENS,
-        })
         editor.models.update(ACP_PROVIDER_ID, id, (model) => {
-          Object.assign(model, structuredClone(Model.Info.default(acpProviderID, Model.ID.make(modelInfo.modelId))), {
+          const defaultModel = structuredClone(Model.Info.default(acpProviderID, Model.ID.make(modelInfo.modelId)))
+          const input = defaultModel.capabilities.input.includes("pdf")
+            ? defaultModel.capabilities.input
+            : [...defaultModel.capabilities.input, "pdf"]
+          Object.assign(model, defaultModel, {
             name: modelInfo.name,
             enabled: !acpDisabled,
             package: GOOGLE_PACKAGE,
-            limit: acpModelLimits(representative, plan),
+            capabilities: {
+              ...defaultModel.capabilities,
+              input,
+            },
+            limit: acpModelLimits(representative),
             ...(modelInfo.tiers.length > 0
               ? {
                   variants: modelInfo.tiers.map((tier) => ({
@@ -582,16 +586,19 @@ export const AntigravityV2Plugin = Plugin.define({
       ),
     )
 
-    // ACP SDK hook: route SDK requests through the ACP transport fetch.
+    // ACP http.request hook: short-circuit native Gemini HTTP requests through
+    // the active ACP transport router so progressive usageMetadata frames reach
+    // OpenCode's native Gemini parser without hitting the network. The local
+    // parameter type widens the older @opencode/plugin@^2.1.2 SessionHttpRequest
+    // type with `response?: Response` (supported at runtime in OpenCode 2.6.7+).
     registrations.push(
-      await ctx.aisdk.hook("sdk", async (event) => {
-        event.sdk = createGoogleGenerativeAI({
-          ...event.options,
-          fetch: (input, init) => activeFetch()(input, init),
-          apiKey: ACP_API_KEY,
-          baseURL: event.options.baseURL ?? ACP_DUMMY_BASE_URL,
-        })
-      }, { providerID: ACP_PROVIDER_ID }),
+      await ctx.session.hook(
+        "http.request",
+        async (event: { request: Request; response?: Response }) => {
+          event.response = await activeFetch()(event.request)
+        },
+        { providerID: ACP_PROVIDER_ID },
+      ),
     )
 
     // ACP model.transform: apply enabled/disabled from presence probe only.

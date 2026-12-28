@@ -49,6 +49,7 @@ import {
  */
 export const OBSOLETE_CONFIG_KEYS: ReadonlySet<string> = new Set([
   "account_selection_strategy",
+  "acp_auto_compact_override",
   "auto_resume",
   "auto_update",
   "cli_first",

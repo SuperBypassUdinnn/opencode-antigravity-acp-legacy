@@ -56,22 +56,6 @@ const defaultProfileSchema = z.string().default("default");
 const maxProfilesSchema = z.number().int().min(1).max(10).default(5);
 const acpAuxRequestsSchema = z.enum(["agy", "skip"]).default("agy");
 
-const autoCompactOverrideSchema = z.string().refine((value) => {
-  const percent = /^([0-9]+)%$/.exec(value);
-  if (percent) {
-    const n = Number(percent[1]);
-    return n >= 50 && n <= 95;
-  }
-  const tokens = /^([0-9]+)([KkMm])?$/.exec(value);
-  if (tokens) {
-    const multiplier = tokens[2] === undefined ? 1 : tokens[2].toLowerCase() === "k" ? 1024 : 1048576;
-    return Number(tokens[1]) * multiplier >= 131072;
-  }
-  return false;
-}, {
-  message: "expected an integer percentage from 50% through 95% or at least 128K tokens",
-}).default("85%");
-
 const agyPathSchema = z.string().default("agy");
 const acpMinVersionSchema = z.string().default("1.5.22");
 const acpSandboxSchema = z.boolean().default(false);
@@ -104,7 +88,6 @@ export const AntigravityConfigSchema = z.object({
   default_profile: defaultProfileSchema,
   max_profiles: maxProfilesSchema,
   acp_aux_requests: acpAuxRequestsSchema,
-  acp_auto_compact_override: autoCompactOverrideSchema,
   agy_path: agyPathSchema,
   acp_min_version: acpMinVersionSchema,
   acp_sandbox: acpSandboxSchema,
@@ -205,17 +188,6 @@ export const SETTINGS: readonly SettingDefinition[] = [
     since: "1.6.0",
     scope: "both",
     description: "How auxiliary OpenCode requests (title, compaction, generate) are handled: agy routes them through isolated agy ACP sessions; skip fails them locally without spawning agy.",
-  },
-  {
-    key: "acp_auto_compact_override",
-    schema: autoCompactOverrideSchema,
-    defaultValue: "85%",
-    channel: "spawn-env",
-    applies: "spawn",
-    status: "verified",
-    since: "1.6.0",
-    scope: "both",
-    description: "Compaction threshold sent to agy as AGY_CLI_AUTO_COMPACT_OVERRIDE. Integer percentage 50% through 95%, or absolute integer tokens (optional K or M suffix) of at least 128K (131072). Out-of-window values fall back to 85% at model selection.",
   },
   {
     key: "agy_path",

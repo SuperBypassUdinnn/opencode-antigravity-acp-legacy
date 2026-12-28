@@ -28,7 +28,6 @@ import { readHeartbeat, type ShimHeartbeat } from "./deid/shim-core"
 import { detectVault } from "./deid/engine-host"
 import { deidAdapterPaths, resolveGeminiRoot } from "./deid/provision"
 import { DEFAULT_STRICT_MEDIA_EXTENSIONS, buildStrictPosture, type StrictMediaSource } from "./deid/strict-settings"
-import { parseCompactionOverride, type ParsedOverride } from "./compaction/override"
 import { normalizeAllowlist } from "./expose/aggregator"
 import { detectToolPartAPI } from "./acp/host/opencode-tool-part-gateway"
 import type { SessionProfileStore } from "./profiles/store"
@@ -94,7 +93,6 @@ export interface DoctorReport {
   legacyAccountsStatus?: LegacyAccountsResult
   compaction: {
     configured: string
-    effective?: ParsedOverride
     bounds: { percentMin: 50; percentMax: 95; tokenFloor: 131072 }
     diagnostic?: string
   }
@@ -269,15 +267,23 @@ async function collectDeid(loaded: LoadedConfig): Promise<DoctorReport["deid"]> 
   }
 
   const hooks: DoctorReport["deid"]["hooks"] = []
-  const profileIDs = ["default", ...Object.keys(loaded.config.profiles)]
+  const profiles = loaded.config.profiles as Record<string, { home?: string }>
+  const profileIDs = ["default", ...Object.keys(profiles)]
   for (const profileID of profileIDs) {
     let geminiRoot: string | undefined
     let provisioned = false
     let heartbeat: ShimHeartbeat | null = null
     try {
+      const isBuiltin = profileID === "default"
+      const explicitGeminiDir = loaded.config.acp_gemini_dir
+      const mcpScope =
+        explicitGeminiDir === "" && !isBuiltin ? "inherit" : loaded.config.acp_mcp_scope
+      const profileHome = isBuiltin ? undefined : profiles[profileID]?.home
       const root = resolveGeminiRoot({
-        explicitGeminiDir: loaded.config.acp_gemini_dir,
-        mcpScope: loaded.config.acp_mcp_scope,
+        explicitGeminiDir,
+        mcpScope,
+        profileHome,
+        isBuiltin,
       })
       geminiRoot = root
       const { pluginDir, heartbeatPath } = deidAdapterPaths(root)
@@ -371,9 +377,8 @@ export async function collectDoctorReport(input: CollectDoctorReportInput): Prom
     collectStaleMappings(loaded, sessionBindings),
   ])
 
-  const compactionParsed = parseCompactionOverride(loaded.config.acp_auto_compact_override)
-  const compactionInvalid = loaded.diagnostics.find(
-    (diagnostic) => diagnostic.key === "acp_auto_compact_override" && diagnostic.code === "invalid-value",
+  const legacyCompaction = loaded.diagnostics.find(
+    (diagnostic) => diagnostic.key === "acp_auto_compact_override" && diagnostic.code === "legacy-key",
   )
 
   const incidents: DoctorIncident[] = []
@@ -416,14 +421,13 @@ export async function collectDoctorReport(input: CollectDoctorReportInput): Prom
     legacyArtifacts: listLegacyArtifacts(paths.configDir),
     ...(legacyAccountsStatus !== undefined ? { legacyAccountsStatus } : {}),
     compaction: {
-      configured: loaded.config.acp_auto_compact_override,
-      ...(compactionParsed.ok ? { effective: compactionParsed.value } : {}),
+      configured: "opencode-managed",
       bounds: {
         percentMin: COMPACTION_PERCENT_MIN,
         percentMax: COMPACTION_PERCENT_MAX,
         tokenFloor: COMPACTION_TOKEN_FLOOR,
       },
-      diagnostic: compactionInvalid?.message,
+      ...(legacyCompaction !== undefined ? { diagnostic: legacyCompaction.message } : {}),
     },
     toolParts: {
       mode: toolPartAPI ? "native" : "narration",

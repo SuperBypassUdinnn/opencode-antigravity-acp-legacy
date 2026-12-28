@@ -143,6 +143,13 @@ describe("mapToolForDisplay", () => {
     })
   })
 
+  it("maps ask_question to the native question card with canonical questions field", () => {
+    expect(mapToolForDisplay("ask_question")).toEqual({
+      name: "question",
+      inputFields: [{ key: "questions", aliases: ["Questions"] }],
+    })
+  })
+
   it("maps invoke_subagent to the native subagent card with agy's real fields and keeps manage_subagents named", () => {
     expect(mapToolForDisplay("invoke_subagent")).toEqual({
       name: "subagent",
@@ -160,6 +167,14 @@ describe("mapToolForDisplay", () => {
         { key: "agent_name", aliases: ["AgentName"] },
         { key: "prompt", aliases: ["Prompt"] },
       ],
+    })
+  })
+
+  it("maps update_steps to the native todowrite card accepting steps and Todos", () => {
+    expect(mapToolForDisplay("update_steps")).toEqual({
+      name: "todowrite",
+      inputFields: [{ key: "todos", aliases: ["steps", "Steps", "Todos"] }],
+      todo: true,
     })
   })
 
@@ -259,6 +274,10 @@ describe("normalizeTodoStatus", () => {
     ["running", "in_progress"],
     ["queued", "pending"],
     ["unknown", "pending"],
+    ["skipped", "cancelled"],
+    ["failed", "cancelled"],
+    ["cancelled", "cancelled"],
+    ["canceled", "cancelled"],
   ])("normalizes %s to %s", (input, expected) => {
     expect(normalizeTodoStatus(input)).toBe(expected)
   })

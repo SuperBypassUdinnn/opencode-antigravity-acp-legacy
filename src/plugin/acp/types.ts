@@ -5,6 +5,7 @@
 export type AcpContentBlock =
   | { type: "text"; text: string }
   | { type: "image"; data: string; mimeType: string }
+  | { type: "resource"; resource: { uri: string; mimeType: string; blob: string } }
 
 export interface AcpModelInfo {
   modelId: string

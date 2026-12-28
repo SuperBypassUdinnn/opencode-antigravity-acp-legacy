@@ -1,5 +1,5 @@
 // Purpose: Tests AcpSessionMap turn planning plus bounded-handoff helpers: fingerprints, block mapping, compaction checkpoint detection, the 32,000-byte prefix budget.
-// Data & Logic Flow: planTurn classifies delta, forkAndContinue, replayFresh, or freshCompaction via checkpoint detection and longest-common-prefix; commits advance fingerprints; boundedPrefixBlocks keeps newest blocks within budget without splitting UTF-8 surrogates.
+// Data & Logic Flow: planTurn classifies delta, replayFresh, or freshCompaction via checkpoint detection and longest-common-prefix; commits advance fingerprints; boundedPrefixBlocks keeps newest blocks within budget without splitting UTF-8 surrogates.
 // Key Components: AcpSessionMap, COMPACTION_CHECKPOINT_TAG, isCompactionCheckpoint, planTurn, commitFresh, commitDelta, contentFingerprint, geminiPartsToAcpBlocks, boundedPrefixBlocks, utf8TrimToBytes.
 
 import { describe, expect, it } from "vitest"
@@ -97,6 +97,37 @@ describe("geminiPartsToAcpBlocks", () => {
     expect(geminiPartsToAcpBlocks([image("image/png", "abc")])).toEqual([{ type: "image", data: "abc", mimeType: "image/png" }])
   })
 
+  it("maps non-image inlineData (such as application/pdf) to ACP resource embedded blobs", () => {
+    expect(
+      geminiPartsToAcpBlocks([
+        { inlineData: { mimeType: "application/pdf", data: "JVBERi0=" } },
+        image("image/png", "abc"),
+      ]),
+    ).toEqual([
+      {
+        type: "resource",
+        resource: {
+          uri: expect.stringMatching(/^attachment:\/\//),
+          mimeType: "application/pdf",
+          blob: "JVBERi0=",
+        },
+      },
+      { type: "image", data: "abc", mimeType: "image/png" },
+    ])
+  })
+
+  it("counts resource blob sizes in blockBytes and drops oversized resource blobs without truncating them", () => {
+    const olderText = { type: "text" as const, text: "older" }
+    const resourceBlock = {
+      type: "resource" as const,
+      resource: { uri: "attachment://inline-0", mimeType: "application/pdf", blob: "a".repeat(120) },
+    }
+    const newerText = { type: "text" as const, text: "newer" }
+    expect(blockBytes(resourceBlock)).toBe(120)
+    expect(boundedPrefixBlocks([olderText, resourceBlock, newerText], 100, 0)).toEqual([newerText])
+    expect(boundedPrefixBlocks([resourceBlock], 120, 0)).toEqual([resourceBlock])
+  })
+
   it("skips empty and reasoning-metadata-only parts", () => {
     expect(
       geminiPartsToAcpBlocks([
@@ -192,14 +223,14 @@ describe("AcpSessionMap.planTurn", () => {
     expect(delta.promptBlocks).toEqual(blocks("u2"))
   })
 
-  it("diverge-with-append -> forkAndContinue with prompt from LCP", () => {
+  it("diverge-with-append (revert) -> replayFresh with only surviving prefix and new prompt", () => {
     const map = new AcpSessionMap()
     map.commitFresh("s2", "agy-2", "gemini-2.5", [u1, a1, u2])
     const plan = map.planTurn("s2", [u1, a1, u2b])
 
-    const fork = expectPlanKind(plan, "forkAndContinue")
-    expect(fork.forkFrom).toBe("agy-2")
-    expect(fork.promptBlocks).toEqual(blocks("u2-b"))
+    const replay = expectPlanKind(plan, "replayFresh")
+    expect(replay.prefixBlocks).toEqual(blocks("u1", "a1"))
+    expect(replay.promptBlocks).toEqual(blocks("u2-b"))
   })
 
   it("regenerate (shorter than stored) -> replayFresh with empty prefix and prompt = last", () => {
@@ -283,13 +314,14 @@ describe("AcpSessionMap.planTurn", () => {
     expect(replay.promptBlocks).toEqual([{ type: "text", text: checkpointText }])
   })
 
-  it("non-checkpoint divergence still forks and a checkpoint appended later is not a boundary", () => {
+  it("non-checkpoint divergence uses replayFresh and a checkpoint appended later is not a boundary", () => {
     const map = new AcpSessionMap()
     map.commitFresh("cp5", "agy-old", "gemini-helium-high", [u1, a1, u2])
-    const fork = expectPlanKind(map.planTurn("cp5", [u1, a1, u2b]), "forkAndContinue")
-    expect(fork.forkFrom).toBe("agy-old")
-    const appended = expectPlanKind(map.planTurn("cp5", [u1, cp]), "forkAndContinue")
-    expect(appended.forkFrom).toBe("agy-old")
+    const replay = expectPlanKind(map.planTurn("cp5", [u1, a1, u2b]), "replayFresh")
+    expect(replay.prefixBlocks).toEqual(blocks("u1", "a1"))
+    expect(replay.promptBlocks).toEqual(blocks("u2-b"))
+    const appended = expectPlanKind(map.planTurn("cp5", [u1, cp]), "replayFresh")
+    expect(appended.prefixBlocks).toEqual(blocks("u1"))
     expect(appended.promptBlocks).toEqual([{ type: "text", text: checkpointText }])
   })
 })
@@ -353,12 +385,13 @@ describe("AcpSessionMap lifecycle", () => {
     ])
 
     map.commitFresh("v2-1", "agy-v2", "gemini-4-neon", [u1, toolCallMsg, toolResultA])
-    const forked = expectPlanKind(map.planTurn("v2-1", [u1, toolCallMsg, toolResultB, u2]), "forkAndContinue")
-    expect(forked.forkFrom).toBe("agy-v2")
-    expect(forked.promptBlocks).toEqual([
+    const replayed = expectPlanKind(map.planTurn("v2-1", [u1, toolCallMsg, toolResultB, u2]), "replayFresh")
+    expect(replayed.prefixBlocks).toEqual([
+      { type: "text", text: "u1" },
+      { type: "text", text: `${TOOL_CALL_TAG}{"id":"c1","name":"bash","args":{"cmd":"ls"}}` },
       { type: "text", text: `${TOOL_RESULT_TAG}{"id":"c1","name":"bash","response":{"content":"b.txt"}}` },
-      { type: "text", text: "u2" },
     ])
+    expect(replayed.promptBlocks).toEqual([{ type: "text", text: "u2" }])
   })
 
   it("commitDelta stores the mapped session and advances fingerprints", () => {

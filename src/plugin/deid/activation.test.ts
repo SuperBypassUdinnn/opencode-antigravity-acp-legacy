@@ -479,4 +479,24 @@ describe("createDeidActivation", () => {
       rmSync(root, { recursive: true, force: true })
     }
   })
+
+  it("forwards profileHome and isBuiltin to resolveGeminiRoot", () => {
+    vi.mocked(engineHost.detectVault).mockReturnValue("/vault.json")
+    const resolveSpy = vi.mocked(provision.resolveGeminiRoot)
+    resolveSpy.mockClear()
+
+    createDeidActivation({
+      ...baseOpts,
+      mcpScope: "inherit",
+      profileHome: "/state/profiles/work/home",
+      isBuiltin: false,
+    })
+
+    expect(resolveSpy).toHaveBeenCalledWith({
+      explicitGeminiDir: "",
+      mcpScope: "inherit",
+      profileHome: "/state/profiles/work/home",
+      isBuiltin: false,
+    })
+  })
 })

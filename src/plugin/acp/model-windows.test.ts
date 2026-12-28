@@ -32,39 +32,27 @@ describe("acpBaseModelWindow", () => {
 })
 
 describe("acpModelLimits", () => {
-  const plan: { envValue?: string; advertisedWindow: number; triggerTokens: number; diagnostic?: string } = {
-    envValue: "85%",
-    advertisedWindow: 891_289,
-    triggerTokens: 825_753,
-  }
-
-  it("advertises the plan's advertisedWindow as the context limit", () => {
-    const limits = acpModelLimits("gemini-4-neon-high", plan)
-    expect(limits.context).toBe(891_289)
+  it("advertises the full base context window and model output", () => {
+    const limits = acpModelLimits("gemini-4-neon-high")
+    expect(limits.context).toBe(1_048_576)
     expect(limits.output).toBe(262_144)
   })
 
-  it("advertises the plan window for claude models with their own output", () => {
-    const limits = acpModelLimits("claude-opus-5-5-medium", { ...plan, advertisedWindow: 170_000 })
-    expect(limits.context).toBe(170_000)
+  it("advertises the full context window for claude models with their own output", () => {
+    const limits = acpModelLimits("claude-opus-5-5-medium")
+    expect(limits.context).toBe(200_000)
     expect(limits.output).toBe(64_000)
   })
 
-  it("advertises the plan window for helium with its own output", () => {
-    const limits = acpModelLimits("gemini-helium-xhigh", plan)
-    expect(limits.context).toBe(891_289)
+  it("advertises the full context window for helium with its own output", () => {
+    const limits = acpModelLimits("gemini-helium-xhigh")
+    expect(limits.context).toBe(1_048_576)
     expect(limits.output).toBe(65_536)
   })
 
-  it("uses the fallback output for a model with no base window", () => {
-    const limits = acpModelLimits("does-not-exist", plan)
-    expect(limits.context).toBe(891_289)
+  it("uses the fallback context and output for a model with no base window", () => {
+    const limits: AcpModelLimits = acpModelLimits("does-not-exist")
+    expect(limits.context).toBe(200_000)
     expect(limits.output).toBe(64_000)
-  })
-
-  it("never advertises a context above the plan window", () => {
-    const limits: AcpModelLimits = acpModelLimits("gemini-4-neon-high", { ...plan, advertisedWindow: 500_000 })
-    expect(limits.context).toBe(500_000)
-    expect(limits.context).toBeLessThanOrEqual(1_048_576)
   })
 })

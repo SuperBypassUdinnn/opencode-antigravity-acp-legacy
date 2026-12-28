@@ -35,7 +35,7 @@ describe("v2 schema defaults", () => {
     expect(DEFAULT_CONFIG.acp_thought_level).toBeUndefined();
     expect(DEFAULT_CONFIG.acp_tool_narration).toBe("summary");
     expect(DEFAULT_CONFIG.acp_aux_requests).toBe("agy");
-    expect(DEFAULT_CONFIG.acp_auto_compact_override).toBe("85%");
+    expect(DEFAULT_CONFIG).not.toHaveProperty("acp_auto_compact_override");
     expect(DEFAULT_CONFIG.profiles).toEqual({});
     expect(DEFAULT_CONFIG.default_profile).toBe("default");
     expect(DEFAULT_CONFIG.max_profiles).toBe(5);

@@ -698,11 +698,10 @@ async function scenarioQuestionHeadless() {
 }
 
 const ACP_NATIVE_CONTEXT_LIMIT = 1048576 // antigravity-gemini-4-neon / -hydrogen: context 1048576, output 262144
-// Task 10 (spec 7.3, S3): the advertised window is the S3-aligned value, not the raw
-// native window: deriveCompactionPlan publishes floor(native * 0.85) = 891289 for 1M
-// models, with the compaction trigger below it. The old OpenCode-default 200000 would
-// collapse the trigger to 180000.
-const ACP_ADVERTISED_CONTEXT_LIMIT = 891_289
+// R19: advertise the full real model base context window so OpenCode's own
+// compaction settings govern solely (no 85% shrinkage and no
+// AGY_CLI_AUTO_COMPACT_OVERRIDE env sent to agy).
+const ACP_ADVERTISED_CONTEXT_LIMIT = ACP_NATIVE_CONTEXT_LIMIT
 const OLD_COMPACTION_TRIGGER = 180000 // trigger under the old OpenCode-default limit of 200000
 const STREAMING_GAP_MS = 100 // minimum firstToken-to-streamed gap that counts as visible progressive delivery
 
@@ -731,9 +730,9 @@ async function scenarioCompactionTrigger() {
       return recordFinding(
         name,
         "FAIL",
-        `advertised context limit is ${JSON.stringify(limit)}, expected the S3-aligned advertised window ` +
-          `${ACP_ADVERTISED_CONTEXT_LIMIT} (floor of 85% of the native ${ACP_NATIVE_CONTEXT_LIMIT}, per Task 10 ` +
-          `alignment; the OpenCode default 200000 would collapse the compaction trigger to ${OLD_COMPACTION_TRIGGER}); ` +
+        `advertised context limit is ${JSON.stringify(limit)}, expected the full model window ` +
+          `${ACP_ADVERTISED_CONTEXT_LIMIT} (OpenCode's compaction config governs solely; ` +
+          `the OpenCode default 200000 would collapse the compaction trigger to ${OLD_COMPACTION_TRIGGER}); ` +
           `raw context response: ${raw.slice(0, 600)}`,
       )
     }
@@ -748,7 +747,7 @@ async function scenarioCompactionTrigger() {
     return recordFinding(
       name,
       "PASS",
-      `context limit ${limit} (S3-aligned advertised window) with compaction trigger ${trigger}` +
+      `context limit ${limit} (full base model window) with compaction trigger ${trigger}` +
         (reserve != null ? ` (reserve ${reserve})` : "") +
         `, well above the old ${OLD_COMPACTION_TRIGGER} trigger`,
     )
@@ -872,20 +871,12 @@ async function checkAuxiliarySessionPersistence() {
 }
 
 /**
- * Task 15 harness check 3: compaction env/limit alignment.
- * AGY_CLI_AUTO_COMPACT_OVERRIDE is applied through the profile stack spawn
- * environment only, never process-wide; advertised context <= model window.
+ * Task 15 harness check 3 (retired by R19): AGY_CLI_AUTO_COMPACT_OVERRIDE is
+ * never injected and OpenCode's compaction settings govern solely.
  */
 async function checkCompactionEnvAlignment() {
   const name = "check 3: compaction env/limit alignment"
-  try {
-    return recordFinding(name, "NOT PERFORMED", "compaction alignment requires a live OpenCode server exercising per-profile compaction env; cannot be verified without running the real entrypoint against an agy turn")
-  } catch (error) {
-    if (error.message === AGY_AUTH_BLOCKER) {
-      return recordFinding(name, "NOT PERFORMED", AGY_AUTH_BLOCKER)
-    }
-    return recordFinding(name, "NOT PERFORMED", `scenario aborted: ${String(error)}`)
-  }
+  return recordFinding(name, "NOT PERFORMED", "acp_auto_compact_override is retired (R19); OpenCode's compaction settings govern solely and AGY_CLI_AUTO_COMPACT_OVERRIDE is stripped from spawnEnv")
 }
 
 /**
