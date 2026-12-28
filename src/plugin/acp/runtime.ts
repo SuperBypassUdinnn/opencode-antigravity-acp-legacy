@@ -285,7 +285,12 @@ export class AcpRuntime {
   private readonly sessionMap = new AcpSessionMap()
   private noticeMessage = ""
   private noticeAppealUrl = ""
-  private connectionJustRespawned = false
+  // Per-connection set of agy session ids confirmed resident in that child's
+  // memory (via session/new, session/load, or session/fork). Keyed by
+  // AcpConnection so primary and auxiliary connections stay isolated and so a
+  // respawn or sibling session never suppresses session/load for another
+  // persisted session.
+  private readonly loadedSessions = new WeakMap<AcpConnection, Set<string>>()
   private readonly systemPromptAppendCache = new Map<
     AcpConnection,
     { supported: boolean; shape: "session-new-param" | "prompt-param" | "unsupported" } | null
@@ -302,9 +307,13 @@ export class AcpRuntime {
   // Auxiliary tool guard (S7), enforced for non-primary turns before the
   // prompt is delivered.
   private readonly auxiliaryTools?: AuxiliaryToolGuard
-  // Last applied session config values per agy session id, so a reused session
-  // only receives `session/set_config_option` for values that changed.
-  private readonly appliedConfig = new Map<string, { thoughtLevel?: string; mode?: string }>()
+  // Last applied session config values per connection and agy session id, so
+  // a reused session only receives `session/set_config_option` for values that
+  // changed, and auxiliary connection churn never wipes primary state.
+  private readonly appliedConfig = new WeakMap<
+    AcpConnection,
+    Map<string, { thoughtLevel?: string; mode?: string }>
+  >()
   // Outbound deid transform applied to every turn; undefined when deid is off.
   private readonly deid?: (systemPrompt: string | undefined, contents: GeminiContent[]) => {
     systemPrompt: string | undefined
@@ -810,8 +819,6 @@ export class AcpRuntime {
     const conn = isPrimaryKey(input.key)
       ? await this.ensureConnection()
       : await this.ensureAuxiliaryConnection()
-    const wasRespawned = this.connectionJustRespawned
-    this.connectionJustRespawned = false
 
     let systemPromptSupported = false
     if (input.systemPrompt !== undefined && !this.systemPromptDegraded) {
@@ -893,6 +900,7 @@ export class AcpRuntime {
       if (plan.kind === "forkAndContinue") {
         const forked = await conn.forkSession(plan.forkFrom, sessionCwd, mcpServers)
         sessionId = forked.sessionId
+        this.markSessionLoaded(conn, sessionId)
         newDeltaModelId = forked.models.currentModelId
         await conn.setModel(sessionId, input.modelId, forked.models.availableModels)
         await this.applyTurnConfig(conn, sessionId, input)
@@ -953,9 +961,9 @@ export class AcpRuntime {
         await this.applyTurnConfig(conn, sessionId, input)
       } else {
         const mapped = this.sessionMap.get(key)
-        if (mapped && !wasRespawned) {
+        if (mapped && this.loadedSet(conn).has(mapped.agySessionId)) {
           sessionId = mapped.agySessionId
-        } else if (mapped && wasRespawned) {
+        } else if (mapped) {
           // Rebuild the MCP list from the recorded server names against the
           // current catalog so a reload never re-sends stale definitions.
           const loadServers = await this.rebuiltMcpServers(persisted)
@@ -980,6 +988,7 @@ export class AcpRuntime {
               loadServers,
             )
             sessionId = info.sessionId
+            this.markSessionLoaded(conn, sessionId)
             await conn.setModel(sessionId, input.modelId, info.models.availableModels)
             await this.applyTurnConfig(conn, sessionId, input)
             newDeltaModelId = info.models.currentModelId
@@ -992,11 +1001,11 @@ export class AcpRuntime {
             if (classifyNoticeText(String(err)).kind !== "none") {
               throw this.enrichTurnFailure(err)
             }
-            await this.store.remove(input.key.openCodeSessionID).catch((removeError) => {
+            await this.store.remove(key).catch((removeError) => {
               this.onDiagnostic(
                 "warn",
                 "ACP: failed to remove persisted session record after load failure",
-                { openCodeSessionID: input.key.openCodeSessionID, error: String(removeError) },
+                { keyID: key, openCodeSessionID: input.key.openCodeSessionID, error: String(removeError) },
               )
             })
             const info = await this.establishFreshSession(
@@ -1193,6 +1202,16 @@ export class AcpRuntime {
         })
         if (failure !== null) throw failure
         return result
+      } catch (err) {
+        if (isSessionNotFoundError(err)) {
+          this.unmarkSessionLoaded(conn, sessionId)
+          this.onDiagnostic(
+            "warn",
+            "ACP: agy reported session not found during prompt; cleared connection load state so the next turn reloads it",
+            { agySessionID: sessionId, openCodeSessionID: input.key.openCodeSessionID },
+          )
+        }
+        throw err
       } finally {
         this.headlessByAgySession.delete(sessionId)
         this.endActivity()
@@ -1291,7 +1310,7 @@ export class AcpRuntime {
     for (const key of keys) {
       const mapped = this.sessionMap.get(key)
       if (mapped !== undefined) {
-        this.appliedConfig.delete(mapped.agySessionId)
+        this.unmarkSessionLoadedEverywhere(mapped.agySessionId)
       }
       this.sessionMap.delete(key)
       this.sessionOpenCodeIDs.delete(key)
@@ -1329,9 +1348,10 @@ export class AcpRuntime {
       })
     }
     this.sessionOpenCodeIDs.clear()
-    // Identity-level invalidation drops every agy session of this connection,
-    // so no stale per-session config tracking may survive it.
-    this.appliedConfig.clear()
+    // Identity-level invalidation drops every agy session of both connections,
+    // so no stale load or per-session config tracking may survive it.
+    this.clearConnectionState(this.connection)
+    this.clearConnectionState(this.auxiliaryConnection)
   }
 
   /**
@@ -1478,8 +1498,9 @@ export class AcpRuntime {
     this.releaseSlot()
     this.releaseAuxiliarySlot()
     // The connections (and every agy session they held) are disposed, so drop
-    // all per-session config tracking.
-    this.appliedConfig.clear()
+    // all per-connection load and config tracking.
+    this.clearConnectionState(this.connection)
+    this.clearConnectionState(this.auxiliaryConnection)
   }
 
   private armIdleTimer(): void {
@@ -1600,20 +1621,16 @@ export class AcpRuntime {
         throw new Error("runtime disposed")
       }
       this.connection = connection
-      this.connectionJustRespawned = true
       this.mcpServersCache = null
-      // A fresh connection carries fresh agy sessions, so no config tracking
-      // from the previous connection may survive it.
-      this.appliedConfig.clear()
       this.activityCount = 0
       this.armIdleTimer()
       connection.process.exited().then(() => {
         this.removeIsolatedDir()
         this.releaseSlot()
-        this.connection = null
-        // The child died and every agy session of this connection died with it;
-        // drop all per-session config tracking.
-        this.appliedConfig.clear()
+        this.clearConnectionState(connection)
+        if (this.connection === connection) {
+          this.connection = null
+        }
       })
       return connection
     } catch (err) {
@@ -1665,16 +1682,12 @@ export class AcpRuntime {
         throw new Error("runtime disposed")
       }
       this.auxiliaryConnection = connection
-      this.connectionJustRespawned = true
-      // A fresh connection carries fresh agy sessions, so no config tracking
-      // from the previous connection may survive it.
-      this.appliedConfig.clear()
       connection.process.exited().then(() => {
-        this.auxiliaryConnection = null
         this.releaseAuxiliarySlot()
-        // The child died and every agy session of this connection died with it;
-        // drop all per-session config tracking.
-        this.appliedConfig.clear()
+        this.clearConnectionState(connection)
+        if (this.auxiliaryConnection === connection) {
+          this.auxiliaryConnection = null
+        }
       })
       return connection
     } catch (err) {
@@ -1772,7 +1785,7 @@ export class AcpRuntime {
     const mapped = this.sessionMap.get(keyID)
     this.sessionMap.delete(keyID)
     if (mapped !== undefined) {
-      this.appliedConfig.delete(mapped.agySessionId)
+      this.unmarkSessionLoadedEverywhere(mapped.agySessionId)
     }
     this.onDiagnostic(
       "warn",
@@ -1789,6 +1802,44 @@ export class AcpRuntime {
     }
   }
 
+  private loadedSet(conn: AcpConnection): Set<string> {
+    let set = this.loadedSessions.get(conn)
+    if (!set) {
+      set = new Set()
+      this.loadedSessions.set(conn, set)
+    }
+    return set
+  }
+
+  private markSessionLoaded(conn: AcpConnection, sessionId: string): void {
+    this.loadedSet(conn).add(sessionId)
+  }
+
+  private unmarkSessionLoaded(conn: AcpConnection, sessionId: string): void {
+    this.loadedSessions.get(conn)?.delete(sessionId)
+    this.appliedConfig.get(conn)?.delete(sessionId)
+  }
+
+  private unmarkSessionLoadedEverywhere(sessionId: string): void {
+    if (this.connection !== null) this.unmarkSessionLoaded(this.connection, sessionId)
+    if (this.auxiliaryConnection !== null) this.unmarkSessionLoaded(this.auxiliaryConnection, sessionId)
+  }
+
+  private configMap(conn: AcpConnection): Map<string, { thoughtLevel?: string; mode?: string }> {
+    let map = this.appliedConfig.get(conn)
+    if (!map) {
+      map = new Map()
+      this.appliedConfig.set(conn, map)
+    }
+    return map
+  }
+
+  private clearConnectionState(conn: AcpConnection | null): void {
+    if (!conn) return
+    this.loadedSessions.delete(conn)
+    this.appliedConfig.delete(conn)
+  }
+
   /**
    * Apply per-turn session config options to an agy session: `thought_level`
    * from the selected variant's tier (`input.thoughtLevel`), falling back to
@@ -1796,18 +1847,19 @@ export class AcpRuntime {
    * `mode` through the same mechanism. When neither source provides a value,
    * nothing is sent and agy's own default applies.
    *
-   * The last applied values are tracked per agy session id, so only the diff
-   * is sent: a reused session switching variant mid-session receives exactly
-   * one `session/set_config_option` on the next turn. A rejection never fails
-   * the turn; the rejected value's tracking entry is cleared so the next turn
-   * retries it.
+   * The last applied values are tracked per connection and agy session id, so
+   * only the diff is sent: a reused session switching variant mid-session
+   * receives exactly one `session/set_config_option` on the next turn. A
+   * rejection never fails the turn; the rejected value's tracking entry is
+   * cleared so the next turn retries it.
    */
   private async applyTurnConfig(
     conn: AcpConnection,
     sessionId: string,
     input: { thoughtLevel?: string; mode?: string },
   ): Promise<void> {
-    const previous = this.appliedConfig.get(sessionId)
+    const config = this.configMap(conn)
+    const previous = config.get(sessionId)
     const pending: Array<{ configId: string; value: string }> = []
     const effectiveThoughtLevel = input.thoughtLevel ?? this.config.acp_thought_level
     if (effectiveThoughtLevel !== undefined && previous?.thoughtLevel !== effectiveThoughtLevel) {
@@ -1843,7 +1895,7 @@ export class AcpRuntime {
         }
       }
     }
-    this.appliedConfig.set(sessionId, now)
+    config.set(sessionId, now)
   }
 
   /**
@@ -1866,14 +1918,18 @@ export class AcpRuntime {
         ? { antigravity: { systemPrompt: { append: systemPrompt } } }
         : undefined
     try {
-      return await conn.newSession(cwd, meta, mcpServers)
+      const info = await conn.newSession(cwd, meta, mcpServers)
+      this.markSessionLoaded(conn, info.sessionId)
+      return info
     } catch (err) {
       if (meta !== undefined && !this.systemPromptDegraded) {
         this.systemPromptDegraded = true
         console.warn(
           "ACP: systemPrompt.append rejected by agy; degrading to no-append for this conversation",
         )
-        return await conn.newSession(cwd, undefined, mcpServers)
+        const info = await conn.newSession(cwd, undefined, mcpServers)
+        this.markSessionLoaded(conn, info.sessionId)
+        return info
       }
       throw err
     }
@@ -1949,6 +2005,11 @@ function normalizeToolTarget(source: {
 
 function nonEmptyToolCallId(value: unknown): string | undefined {
   return typeof value === "string" && value.length > 0 ? value : undefined
+}
+
+function isSessionNotFoundError(err: unknown): boolean {
+  const message = err instanceof Error ? err.message : String(err)
+  return message.includes("-32002") || /session not found/i.test(message)
 }
 
 function toolCallIdFromUpdate(update: Record<string, unknown>): string | undefined {

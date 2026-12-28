@@ -210,6 +210,18 @@ includes serialized tool parts): restored legacy records without
 `fingerprintVersion` default to `1` so active sessions keep matching stored
 fingerprints without spurious forks, while fresh sessions commit `2`.
 
+Session residency is tracked per `AcpConnection` via `WeakMap` sets
+(`loadedSessions`, plus per-connection `appliedConfig`), rather than a single
+runtime-wide respawn boolean. Primary and auxiliary connections never share or
+clear each other's load or config state. On a respawned connection (or whenever
+another session ran first), every persisted session missing from that
+connection's `loadedSessions` runs `session/load` before `session/prompt`; a
+failed `session/load` removes the record under its namespaced `keyID` (not the
+bare OpenCode session id) before replaying fresh, and a `-32002` /
+`Session not found` rejection from `session/prompt` evicts that session id from
+the active connection's `loadedSessions` so the next turn reloads it instead of
+repeating a bare prompt.
+
 ### 7. Single-use permission replies
 
 `selectPermissionOption` returns only `allow_once`/`reject_once` matches;
