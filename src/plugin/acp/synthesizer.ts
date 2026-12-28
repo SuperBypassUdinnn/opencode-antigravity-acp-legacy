@@ -37,7 +37,7 @@ import type { AcpTurnResult, AcpUpdate } from "./types"
 import type { AcpToolNarrationMode } from "./dialect"
 import { formatToolFailure, formatToolNarration, toolFailureStatus } from "./dialect"
 import type { AcpToolCallObservation, AcpToolContentBlock, AcpToolContentChunk } from "./ports"
-import { resolveTurnUsage } from "./turn-usage"
+import { clampOccupancyPromptTokens, resolveTurnUsage } from "./turn-usage"
 import type { VerifiedWindow } from "./verified-window"
 
 // Format authority (one `data: ` JSON line per frame, the native
@@ -133,6 +133,9 @@ export class SseSynthesizer {
   // onTurnDone can report the verified window without confusing a genuine
   // { used: 0, size: 0 } observation with "nothing recorded".
   private attributed = false
+  // Last clamped promptTokenCount emitted in a progressive mid-turn usage
+  // frame, used to deduplicate unchanged usage_update notifications.
+  private lastEmittedPromptTokens = 0
   // The ReadableStream controller, attached once stream() is called. Frames
   // pushed before the controller exists are buffered by frames[] and flushed
   // when the stream starts; frames pushed afterwards are enqueued directly.
@@ -201,6 +204,7 @@ export class SseSynthesizer {
     this.promptWritten = false
     this.outputProduced = false
     this.attributed = false
+    this.lastEmittedPromptTokens = 0
   }
 
   /** Records that this turn's session/prompt frame was written to agy. */
@@ -305,13 +309,20 @@ export class SseSynthesizer {
         // model window, not token counters (spec 7.1.1). Attribute it to the
         // turn only after the session/prompt frame was written AND the turn
         // produced output; setup/resume notifications arriving before are
-        // dropped. Token counters come from the turn result.
+        // dropped. Progressive occupancy-only usageMetadata frames are emitted
+        // whenever clamped `used` changes so mid-turn consumers and aborted
+        // turns observe live occupancy; final counters come from onTurnDone.
         if (!this.promptWritten || !this.outputProduced) return
         const used = asNumber(u.update["used"])
         const size = asNumber(u.update["size"])
         if (used !== undefined) {
           this.peakOccupancy.used = Math.max(this.peakOccupancy.used, used)
           this.attributed = true
+          const clampedUsed = clampOccupancyPromptTokens(this.modelId, used)
+          if (clampedUsed > 0 && clampedUsed !== this.lastEmittedPromptTokens) {
+            this.lastEmittedPromptTokens = clampedUsed
+            this.enqueueUsageDelta(clampedUsed)
+          }
         }
         if (size !== undefined) {
           this.peakOccupancy.size = Math.max(this.peakOccupancy.size, size)
@@ -439,6 +450,9 @@ export class SseSynthesizer {
   fail(error: Error): void {
     if (this.finished || this.cancelled) return
     this.finished = true
+    if (this.attributed && this.onVerifiedWindow) {
+      this.onVerifiedWindow(this.modelId, { used: this.peakOccupancy.used, size: this.peakOccupancy.size })
+    }
     const message = String(error.message ?? error)
     this.enqueue(
       `data: ${JSON.stringify({
@@ -540,6 +554,21 @@ export class SseSynthesizer {
           content: { role: CONTENT_ROLE, parts: [{ text: thinking, thought: true }] },
         },
       ],
+    })}\n\n`)
+  }
+
+  /**
+   * Emits a progressive occupancy-only usageMetadata frame mid-turn.
+   * Omits `candidates` and cache/output counters because agy's `usage_update`
+   * carries context occupancy only; the final `onTurnDone` frame supplies the
+   * complete resolved usageMetadata.
+   */
+  private enqueueUsageDelta(promptTokens: number): void {
+    this.enqueue(`data: ${JSON.stringify({
+      usageMetadata: {
+        promptTokenCount: promptTokens,
+        totalTokenCount: promptTokens,
+      },
     })}\n\n`)
   }
 }

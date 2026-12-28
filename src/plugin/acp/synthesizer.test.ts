@@ -246,7 +246,7 @@ describe("SseSynthesizer", () => {
     expect(narrations).toHaveLength(2)
   })
 
-  it("usage_update records context occupancy (used, size) instead of token counters", () => {
+  it("usage_update records context occupancy (used, size) and emits progressive usageMetadata frames", () => {
     const s = synth()
     s.markPromptWritten()
     // Output must be produced before a usage_update can be attributed to the
@@ -256,12 +256,77 @@ describe("SseSynthesizer", () => {
     s.onUpdate(usageUpdate({ used: 800_000, size: 1_048_576 }))
     s.onTurnDone({ stopReason: "end_turn", usage: { inputTokens: 10, outputTokens: 13, thoughtTokens: 0, cachedReadTokens: 0, cachedWriteTokens: 0, totalTokens: 23 } })
     const usageFrames = s.chunks().filter((c) => c.includes("usageMetadata"))
-    expect(usageFrames).toHaveLength(1)
-    // Attributed occupancy (800,000) drives prompt; output and thought come from the turn result.
-    expect(usageFrames[0]).toContain("totalTokenCount\":800013")
-    expect(usageFrames[0]).toContain("promptTokenCount\":800000")
-    expect(usageFrames[0]).toContain("cachedContentTokenCount\":0")
+    expect(usageFrames).toHaveLength(3)
+    // Two progressive occupancy-only frames precede the final turn-done frame.
+    expect(JSON.parse(usageFrames[0]!.slice(5).slice(0, -2))).toEqual({
+      usageMetadata: { promptTokenCount: 400_000, totalTokenCount: 400_000 },
+    })
+    expect(JSON.parse(usageFrames[1]!.slice(5).slice(0, -2))).toEqual({
+      usageMetadata: { promptTokenCount: 800_000, totalTokenCount: 800_000 },
+    })
+    // Attributed occupancy (800,000) drives final prompt; output and thought come from the turn result.
+    expect(usageFrames[2]).toContain("totalTokenCount\":800013")
+    expect(usageFrames[2]).toContain("promptTokenCount\":800000")
+    expect(usageFrames[2]).toContain("cachedContentTokenCount\":0")
     expect(s.occupancy()).toEqual({ used: 800_000, size: 1_048_576 })
+  })
+
+  it("progressive usage frames deduplicate unchanged values, clamp to model window, and track mid-turn drops", () => {
+    const s = synth()
+    s.markPromptWritten()
+    s.onUpdate(messageChunk("working"))
+    s.onUpdate(usageUpdate({ used: 0, size: 1_048_576 })) // ignored (non-positive)
+    s.onUpdate(usageUpdate({ used: 400_000, size: 1_048_576 }))
+    s.onUpdate(usageUpdate({ used: 400_000, size: 1_048_576 })) // duplicate suppressed
+    s.onUpdate(usageUpdate({ used: 2_000_000, size: 2_000_000 })) // clamped to 1_048_576
+    s.onUpdate(usageUpdate({ used: 1_500_000, size: 2_000_000 })) // still clamps to 1_048_576 -> suppressed
+    s.onUpdate(usageUpdate({ used: 220_000, size: 1_048_576 })) // mid-turn compaction drop emitted
+    const usageFrames = s
+      .chunks()
+      .filter((c) => c.includes("usageMetadata"))
+      .map((c) => JSON.parse(c.slice(5).slice(0, -2)))
+    expect(usageFrames).toEqual([
+      { usageMetadata: { promptTokenCount: 400_000, totalTokenCount: 400_000 } },
+      { usageMetadata: { promptTokenCount: 1_048_576, totalTokenCount: 1_048_576 } },
+      { usageMetadata: { promptTokenCount: 220_000, totalTokenCount: 220_000 } },
+    ])
+    // Peak occupancy retains the maximum observed value.
+    expect(s.occupancy()).toEqual({ used: 2_000_000, size: 2_000_000 })
+  })
+
+  it("delivers progressive usageMetadata frames over stream() before onTurnDone", async () => {
+    const s = synth()
+    s.markPromptWritten()
+    const reader = s.stream().getReader()
+    s.onUpdate(messageChunk("step 1"))
+    expect(new TextDecoder().decode((await reader.read()).value!)).toContain('"text":"step 1"')
+    s.onUpdate(usageUpdate({ used: 310_000, size: 1_048_576 }))
+    const liveUsage = new TextDecoder().decode((await reader.read()).value!)
+    expect(JSON.parse(liveUsage.slice(5).slice(0, -2))).toEqual({
+      usageMetadata: { promptTokenCount: 310_000, totalTokenCount: 310_000 },
+    })
+    s.onTurnDone(result)
+    const finalFrame = new TextDecoder().decode((await reader.read()).value!)
+    expect(finalFrame).toContain('"finishReason":"STOP"')
+    expect((await reader.read()).done).toBe(true)
+  })
+
+  it("fail() persists attributed verified window and retains progressive usage frames", () => {
+    const windows: Array<{ modelId: string; used: number; size: number }> = []
+    const s = new SseSynthesizer({
+      modelId: "gemini-4-neon-high",
+      promptEstimateTokens: 0,
+      onVerifiedWindow: (modelId, window) => {
+        windows.push({ modelId, used: window.used, size: window.size })
+      },
+    })
+    s.start()
+    s.markPromptWritten()
+    s.onUpdate(messageChunk("part"))
+    s.onUpdate(usageUpdate({ used: 500_000, size: 1_048_576 }))
+    s.fail(new Error("aborted"))
+    expect(windows).toEqual([{ modelId: "gemini-4-neon-high", used: 500_000, size: 1_048_576 }])
+    expect(s.chunks().some((c) => c.includes('"promptTokenCount":500000'))).toBe(true)
   })
 
   it("usage_update no longer accumulates inputTokens or outputTokens", () => {
@@ -381,6 +446,55 @@ describe("SseSynthesizer", () => {
     }
     expect(text).toBe("PONG")
     expect(finishReason).toEqual({ unified: "stop", raw: "STOP" })
+  })
+
+  it("frames with progressive usage_update chunks parse cleanly through @ai-sdk/google", async () => {
+    const s = synth()
+    s.markPromptWritten()
+    s.onUpdate(messageChunk("PO"))
+    s.onUpdate(usageUpdate({ used: 350_000, size: 1_048_576 }))
+    s.onUpdate(messageChunk("NG"))
+    s.onUpdate(usageUpdate({ used: 420_000, size: 1_048_576 }))
+    s.onTurnDone({
+      stopReason: "end_turn",
+      usage: {
+        inputTokens: 20,
+        outputTokens: 5,
+        thoughtTokens: 2,
+        cachedReadTokens: 80,
+        cachedWriteTokens: 0,
+        totalTokens: 107,
+      },
+    })
+    const sse = s.chunks().join("")
+    const google = createGoogleGenerativeAI({
+      apiKey: "test",
+      baseURL: "https://antigravity-acp.invalid/v1beta",
+      fetch: async () => new Response(sse, { headers: { "content-type": "text/event-stream" } }),
+    })
+    const { stream } = await google("gemini-4-neon-high").doStream({
+      prompt: [{ role: "user", content: [{ type: "text", text: "hi" }] }],
+    })
+    let text = ""
+    let finishReason: unknown
+    let finalUsage: unknown
+    const reader = stream.getReader()
+    for (;;) {
+      const { done, value } = await reader.read()
+      if (done) break
+      const part = value as { type: string; delta?: string; finishReason?: unknown; usage?: unknown }
+      if (part.type === "text-delta") text += part.delta
+      if (part.type === "finish") {
+        finishReason = part.finishReason
+        finalUsage = part.usage
+      }
+    }
+    expect(text).toBe("PONG")
+    expect(finishReason).toEqual({ unified: "stop", raw: "STOP" })
+    expect(finalUsage).toMatchObject({
+      inputTokens: { total: 420_000, cacheRead: 336_000 },
+      outputTokens: { text: 5, reasoning: 2 },
+    })
   })
 
   it("delivers frames pushed after the stream was created", async () => {

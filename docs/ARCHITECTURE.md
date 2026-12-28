@@ -195,6 +195,21 @@ only after prompt success. A failed fresh session or prompt leaves the prior
 mapping in place and the next turn retries. Continuation after a committed
 checkpoint is a normal delta, while non-checkpoint divergence still forks.
 
+When handing OpenCode history to a fresh or replayed ACP session,
+`geminiPartsToAcpBlocks` serializes historical `functionCall`,
+`functionResponse` (emitting nested `inlineData` attachments as separate image
+blocks rather than inlining base64 into JSON), `fileData`, and any unrecognized
+non-text Gemini part shapes into tagged text blocks (`[tool_call]`,
+`[tool_result]`, `[tool_file]`, `[tool_part]`) instead of silently dropping
+them. `filterReasoningParts` strips `thoughtSignature` from non-text content
+parts (`functionCall`, `functionResponse`, `inlineData`, `fileData`) so Gemini
+3 replay signatures such as `skip_thought_signature_validator` do not cause
+historical tool calls or media to be discarded. Session records carry an
+optional `fingerprintVersion` (`1` = legacy text/image-only formula, `2` =
+includes serialized tool parts): restored legacy records without
+`fingerprintVersion` default to `1` so active sessions keep matching stored
+fingerprints without spurious forks, while fresh sessions commit `2`.
+
 ### 7. Single-use permission replies
 
 `selectPermissionOption` returns only `allow_once`/`reject_once` matches;
@@ -360,11 +375,13 @@ heartbeat watch.
 
 On every turn, `AcpRuntime.establishAndDispatch` applies the activation's
 outbound transform immediately after `filterReasoningParts` and before session
-planning: the system prompt and message contents are pseudonymized, and every
-later use (fresh-session establishment, prefix replay, commit contents) switches
-to the masked values. An engine() throw fails the turn before `conn.prompt` is
-dispatched. Auxiliary turns flow through the same path and are masked by
-construction.
+planning: the system prompt and message contents (including string payloads
+inside `functionCall.args`, `functionResponse.response`, `fileData.fileUri`,
+and unrecognized part shapes, while leaving binary `inlineData` untouched) are
+pseudonymized, and every later use (fresh-session establishment, prefix replay,
+commit contents) switches to the masked values. An engine() throw fails the
+turn before `conn.prompt` is dispatched. Auxiliary turns flow through the same
+path and are masked by construction.
 
 Every emitted session update passes through the activation's inbound transform
 inside `AcpConnection.emitUpdate` (a single choke point covering SSE-sourced and
@@ -452,11 +469,20 @@ selected variant (authoritative) with the request body thinking config as
 fallback. The final SSE usage frame derives `promptTokenCount` from the
 attributed `usage_update` occupancy (clamped to the base model window), falling
 back to an outbound prompt estimate computed from the system prompt and
-contents. `cachedContentTokenCount` is scaled from the turn result's cache-read
-share over input plus cache read and write so cache never exceeds prompt; output
-and thought counts remain the turn totals and `totalTokenCount` is their sum.
-Cumulative multi-step agy totals are not emitted, while `usage_update` still
-feeds verified-window persistence. When a turn carrying both
+contents (including serialized tool parts). During a turn, attributed
+`usage_update` notifications that change the clamped occupancy also emit
+progressive occupancy-only SSE `usageMetadata` frames (`promptTokenCount` and
+`totalTokenCount`, omitting `candidates` and cache/output counters so
+mid-stream consumers do not misread an unknown cache count as a cold start);
+verified-window persistence runs on both `onTurnDone` and `fail` when occupancy
+was attributed. Live mid-turn context-meter rendering in the OpenCode TUI
+further requires host-side streaming usage propagation before
+`session.step.ended`, because current native Gemini stream parsing buffers
+`usageMetadata` until stream finish. `cachedContentTokenCount` is scaled from
+the turn result's cache-read share over input plus cache read and write so
+cache never exceeds prompt; output and thought counts remain the turn totals
+and `totalTokenCount` is their sum. Cumulative multi-step agy totals are not
+emitted, while `usage_update` still feeds verified-window persistence. When a turn carrying both
 `systemPrompt.append` and mirrored MCP servers fails with
 `RESOURCE_EXHAUSTED`/429 before any update reaches the sink, the runtime degrades
 once to an append-free session for that key and retries the turn transparently.

@@ -3,7 +3,7 @@
 // Key Components: AcpSessionKey, AcpSessionRecord, SessionStore, PermissionGateway, FormGateway, ToolPartGateway, McpCatalog.
 
 import type { AcpPermissionOption } from "./types"
-import type { GeminiContent } from "./session-map"
+import type { FingerprintVersion, GeminiContent } from "./session-map"
 
 export type AcpRequestKind = "primary" | "title" | "compaction" | "generate"
 
@@ -18,6 +18,7 @@ export interface AcpSessionRecord {
   agySessionID: string
   modelID: string
   fingerprints: string[]
+  fingerprintVersion?: FingerprintVersion
   mcpServers: string[]
   mcpSignature: string
   updatedAt: string

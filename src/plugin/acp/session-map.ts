@@ -1,6 +1,6 @@
 // Purpose: Bounded handoff primitives and the AcpSessionMap planning delta/fork/replayFresh/freshCompaction turns and committing session state.
-// Data & Logic Flow: boundedPrefixBlocks trims blocks newest-to-oldest within the budget; planTurn checks for a new leading compaction checkpoint, then computes the fingerprint LCP and returns a plan.
-// Key Components: BOUNDED_HANDOFF_BUDGET_BYTES, CHECKPOINT_CARVE_OUT_CHARS, COMPACTION_CHECKPOINT_TAG, isCompactionCheckpoint, blockBytes, utf8TrimToBytes, boundedPrefixBlocks, TurnPlan, AcpSessionMap.
+// Data & Logic Flow: boundedPrefixBlocks trims blocks newest-to-oldest within the budget; planTurn checks for a new leading compaction checkpoint, then computes the fingerprint LCP and returns a plan; geminiPartsToAcpBlocks serializes text, images, and historical tool parts into prompt blocks.
+// Key Components: BOUNDED_HANDOFF_BUDGET_BYTES, CHECKPOINT_CARVE_OUT_CHARS, COMPACTION_CHECKPOINT_TAG, isCompactionCheckpoint, blockBytes, utf8TrimToBytes, boundedPrefixBlocks, GeminiPart tool shapes, contentFingerprint (versioned), geminiPartsToAcpBlocks, TurnPlan, AcpSessionMap.
 
 import type { AcpContentBlock } from "./types"
 
@@ -103,9 +103,30 @@ export function boundedPrefixBlocks(
   return kept
 }
 
+export interface GeminiFunctionCall {
+  id?: string
+  name: string
+  args?: unknown
+}
+
+export interface GeminiFunctionResponse {
+  id?: string
+  name: string
+  response: unknown
+  parts?: Array<{ inlineData?: { mimeType: string; data: string } }>
+}
+
+export interface GeminiFileData {
+  mimeType: string
+  fileUri: string
+}
+
 export interface GeminiPart {
   text?: string
   inlineData?: { mimeType: string; data: string }
+  functionCall?: GeminiFunctionCall
+  functionResponse?: GeminiFunctionResponse
+  fileData?: GeminiFileData
   thought?: boolean
   thoughtSignature?: string
 }
@@ -115,7 +136,40 @@ export interface GeminiContent {
   parts: GeminiPart[]
 }
 
-export function contentFingerprint(c: GeminiContent): string {
+/**
+ * Fingerprint formula version. Version 1 is the pre-tool-history shape
+ * (`role` + text parts + images only) that every persisted session record
+ * before tool-history serialization was written with; version 2 additionally
+ * covers tool calls/results and other non-text parts. A version-1 mapping
+ * keeps hashing with the legacy formula so an existing session's stored
+ * fingerprints keep matching (a silent formula switch would fork the LCP and
+ * resend already-delivered history into a live agy session).
+ */
+export type FingerprintVersion = 1 | 2
+
+/** True when a part carries any content worth serializing or hashing. */
+export function hasSerializablePart(part: GeminiPart): boolean {
+  return (
+    typeof part.text === "string" ||
+    part.inlineData !== undefined ||
+    part.functionCall !== undefined ||
+    part.functionResponse !== undefined ||
+    part.fileData !== undefined ||
+    // Anything else with defined content keys (an unrecognized Gemini part
+    // shape) still counts; pure metadata (`{}`, undefined fields, reasoning
+    // flags) does not.
+    Object.entries(part).some(
+      ([key, value]) => key !== "thought" && key !== "thoughtSignature" && value !== undefined,
+    )
+  )
+}
+
+/**
+ * The per-content fingerprint as persisted records before tool-history
+ * serialization computed it. Kept so restored legacy mappings (v1) stay
+ * byte-compatible with their stored fingerprint arrays.
+ */
+export function legacyContentFingerprint(c: GeminiContent): string {
   const textParts = c.parts
     .filter((part): part is { text: string } => typeof part.text === "string")
     .map((part) => part.text)
@@ -125,6 +179,89 @@ export function contentFingerprint(c: GeminiContent): string {
   return JSON.stringify({ role: c.role, textParts, images })
 }
 
+/** Markers prefixed to serialized historical tool parts (single-line JSON after the tag). */
+export const TOOL_CALL_TAG = "[tool_call] "
+export const TOOL_RESULT_TAG = "[tool_result] "
+export const TOOL_FILE_TAG = "[tool_file] "
+export const TOOL_PART_TAG = "[tool_part] "
+
+function nonReasoningKeys(part: GeminiPart): Record<string, unknown> {
+  const cleaned: Record<string, unknown> = {}
+  for (const [key, value] of Object.entries(part)) {
+    if (key === "thought" || key === "thoughtSignature") continue
+    if (value !== undefined) cleaned[key] = value
+  }
+  return cleaned
+}
+
+function serializeToolPart(part: GeminiPart): string {
+  if (part.functionCall !== undefined) {
+    const call = part.functionCall
+    return (
+      TOOL_CALL_TAG +
+      JSON.stringify({
+        ...(typeof call.id === "string" ? { id: call.id } : {}),
+        name: call.name,
+        ...(call.args !== undefined ? { args: call.args } : {}),
+      })
+    )
+  }
+  if (part.functionResponse !== undefined) {
+    const response = part.functionResponse
+    return (
+      TOOL_RESULT_TAG +
+      JSON.stringify({
+        ...(typeof response.id === "string" ? { id: response.id } : {}),
+        name: response.name,
+        response: response.response,
+      })
+    )
+  }
+  if (part.fileData !== undefined) {
+    return TOOL_FILE_TAG + JSON.stringify({ mimeType: part.fileData.mimeType, fileUri: part.fileData.fileUri })
+  }
+  return TOOL_PART_TAG + JSON.stringify(nonReasoningKeys(part))
+}
+
+function functionResponseImages(part: GeminiPart): Array<{ mimeType: string; data: string }> {
+  const nested = part.functionResponse?.parts
+  if (!Array.isArray(nested)) return []
+  const images: Array<{ mimeType: string; data: string }> = []
+  for (const item of nested) {
+    if (item?.inlineData !== undefined) {
+      images.push({ mimeType: item.inlineData.mimeType, data: item.inlineData.data })
+    }
+  }
+  return images
+}
+
+/**
+ * Current per-content fingerprint. Identical to the legacy shape for
+ * text/image-only contents (so the two formulas agree wherever v1 records can
+ * appear), and extends the JSON with serialized tool calls/results and other
+ * non-text parts otherwise. Reasoning metadata (`thought`, `thoughtSignature`)
+ * is excluded so signature-only differences never perturb the fingerprint.
+ */
+export function contentFingerprint(c: GeminiContent): string {
+  const textParts = c.parts
+    .filter((part): part is { text: string } => typeof part.text === "string")
+    .map((part) => part.text)
+  const images = c.parts
+    .filter((part): part is { inlineData: { mimeType: string; data: string } } => !!part.inlineData)
+    .map((part) => ({ mimeType: part.inlineData.mimeType, data: part.inlineData.data }))
+  const toolParts: string[] = []
+  for (const part of c.parts) {
+    if (typeof part.text === "string" || part.inlineData !== undefined) continue
+    if (!hasSerializablePart(part)) continue
+    toolParts.push(serializeToolPart(part))
+    for (const img of functionResponseImages(part)) {
+      images.push(img)
+    }
+  }
+  if (toolParts.length === 0) return JSON.stringify({ role: c.role, textParts, images })
+  return JSON.stringify({ role: c.role, textParts, images, toolParts })
+}
+
 export function geminiPartsToAcpBlocks(parts: GeminiPart[]): AcpContentBlock[] {
   const blocks: AcpContentBlock[] = []
   for (const part of parts) {
@@ -132,8 +269,15 @@ export function geminiPartsToAcpBlocks(parts: GeminiPart[]): AcpContentBlock[] {
       blocks.push({ type: "text", text: part.text })
     } else if (part.inlineData) {
       blocks.push({ type: "image", data: part.inlineData.data, mimeType: part.inlineData.mimeType })
+    } else if (hasSerializablePart(part)) {
+      // Tool calls/results (and any other non-text part shape) are serialized
+      // as text so historical tool work survives a fresh-session handoff
+      // instead of being silently dropped (spec 6.1).
+      blocks.push({ type: "text", text: serializeToolPart(part) })
+      for (const img of functionResponseImages(part)) {
+        blocks.push({ type: "image", data: img.data, mimeType: img.mimeType })
+      }
     }
-    // parts with neither text nor inlineData are skipped (spec 6.1)
   }
   return blocks
 }
@@ -142,6 +286,12 @@ export interface MappedSession {
   agySessionId: string
   fingerprints: string[]
   modelId: string
+  /** Fingerprint formula the stored arrays were computed with (1 = legacy text/image only, 2 = includes tool parts). */
+  fingerprintVersion?: FingerprintVersion
+}
+
+function fingerprintForVersion(version: FingerprintVersion | undefined): (c: GeminiContent) => string {
+  return version === 1 ? legacyContentFingerprint : contentFingerprint
 }
 
 export type TurnPlan =
@@ -155,7 +305,8 @@ export class AcpSessionMap {
 
   planTurn(key: string, contents: GeminiContent[]): TurnPlan {
     const mapped = this.sessions.get(key)
-    const fingerprints = contents.map(contentFingerprint)
+    const fp = fingerprintForVersion(mapped?.fingerprintVersion)
+    const fingerprints = contents.map(fp)
 
     const checkpoint =
       contents.length > 0 && contents[0] !== undefined && isCompactionCheckpoint(contents[0])
@@ -205,17 +356,24 @@ export class AcpSessionMap {
   }
 
   commitDelta(key: string, mapped: MappedSession, newTail: GeminiContent[]): void {
-    // Advance stored fingerprints by the newly-sent tail so the next delta
-    // re-sends only truly-new messages (spec 5.4). Without this, already-sent
-    // messages would be re-appended into the live agy session on every turn.
+    // Advance stored fingerprints by the newly-sent tail using the session's
+    // existing fingerprint formula so the next delta re-sends only truly-new
+    // messages (spec 5.4). Without this, already-sent messages would be
+    // re-appended into the live agy session on every turn.
+    const fp = fingerprintForVersion(mapped.fingerprintVersion)
     this.sessions.set(key, {
       ...mapped,
-      fingerprints: [...mapped.fingerprints, ...newTail.map(contentFingerprint)],
+      fingerprints: [...mapped.fingerprints, ...newTail.map(fp)],
     })
   }
 
   commitFresh(key: string, agySessionId: string, modelId: string, contents: GeminiContent[]): void {
-    this.sessions.set(key, { agySessionId, fingerprints: contents.map(contentFingerprint), modelId })
+    this.sessions.set(key, {
+      agySessionId,
+      fingerprints: contents.map(contentFingerprint),
+      modelId,
+      fingerprintVersion: 2,
+    })
   }
 
   invalidateAll(): void {
@@ -225,10 +383,23 @@ export class AcpSessionMap {
   /**
    * Restore a persisted record into the map so the next `planTurn` uses the
    * stored fingerprints and agy session id instead of starting from scratch.
-   * Used after a persisted record is loaded from the session store.
+   * Used after a persisted record is loaded from the session store. Defaults to
+   * fingerprint version 1 when omitted so pre-tool-history persisted records
+   * keep matching their stored fingerprints without spurious forks.
    */
-  restore(key: string, agySessionId: string, modelId: string, fingerprints: string[]): void {
-    this.sessions.set(key, { agySessionId, fingerprints: [...fingerprints], modelId })
+  restore(
+    key: string,
+    agySessionId: string,
+    modelId: string,
+    fingerprints: string[],
+    fingerprintVersion: FingerprintVersion = 1,
+  ): void {
+    this.sessions.set(key, {
+      agySessionId,
+      fingerprints: [...fingerprints],
+      modelId,
+      fingerprintVersion,
+    })
   }
 
   get(key: string): MappedSession | undefined {

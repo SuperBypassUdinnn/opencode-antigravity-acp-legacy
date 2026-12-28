@@ -858,7 +858,13 @@ export class AcpRuntime {
       const record = await this.store.load(key)
       persisted = record
       if (record) {
-        this.sessionMap.restore(key, record.agySessionID, record.modelID, record.fingerprints)
+        this.sessionMap.restore(
+          key,
+          record.agySessionID,
+          record.modelID,
+          record.fingerprints,
+          record.fingerprintVersion ?? 1,
+        )
       }
     } catch (error) {
       this.onDiagnostic("warn", "ACP: failed to load persisted session record", {
@@ -1248,6 +1254,9 @@ export class AcpRuntime {
         agySessionID: mapped.agySessionId,
         modelID: mapped.modelId,
         fingerprints: [...mapped.fingerprints],
+        ...(mapped.fingerprintVersion !== undefined
+          ? { fingerprintVersion: mapped.fingerprintVersion }
+          : {}),
         // Only server names and the signature are persisted: environment
         // values, headers, and URLs never reach plugin storage.
         mcpServers: mcpServers.map((server) => server.name),

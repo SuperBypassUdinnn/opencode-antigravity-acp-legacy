@@ -81,6 +81,44 @@ describe("filterReasoningParts", () => {
     const contents: GeminiContent[] = [{ role: "user", parts: [{ text: "hello" }] }]
     expect(filterReasoningParts(contents)).toBe(contents)
   })
+
+  it("preserves functionCall, inlineData, and fileData carrying Gemini 3 thoughtSignature while stripping the signature", () => {
+    const contents: GeminiContent[] = [
+      {
+        role: "model",
+        parts: [
+          { text: "thinking", thought: true, thoughtSignature: "sig-thought" },
+          {
+            functionCall: { id: "c1", name: "read", args: { path: "a.ts" } },
+            thoughtSignature: "skip_thought_signature_validator",
+          },
+          {
+            inlineData: { mimeType: "image/png", data: "abc" },
+            thoughtSignature: "sig-img",
+          },
+          {
+            fileData: { mimeType: "application/pdf", fileUri: "gs://x/y.pdf" },
+            thoughtSignature: "sig-file",
+          },
+          {
+            executableCode: { language: "PYTHON", code: "print(1)" },
+            thoughtSignature: "sig-exec",
+          } as unknown as GeminiContent["parts"][number],
+        ],
+      },
+    ]
+    expect(filterReasoningParts(contents)).toEqual([
+      {
+        role: "model",
+        parts: [
+          { functionCall: { id: "c1", name: "read", args: { path: "a.ts" } } },
+          { inlineData: { mimeType: "image/png", data: "abc" } },
+          { fileData: { mimeType: "application/pdf", fileUri: "gs://x/y.pdf" } },
+          { executableCode: { language: "PYTHON", code: "print(1)" } },
+        ],
+      },
+    ])
+  })
 })
 
 describe("fingerprintContents", () => {
@@ -96,6 +134,28 @@ describe("fingerprintContents", () => {
   it("differs when visible text differs", () => {
     const a: GeminiContent[] = [{ role: "user", parts: [{ text: "hello" }] }]
     const b: GeminiContent[] = [{ role: "user", parts: [{ text: "hello!" }] }]
+    expect(fingerprintContents(a)).not.toBe(fingerprintContents(b))
+  })
+
+  it("includes tool-only messages and ignores thoughtSignature on functionCall", () => {
+    const a: GeminiContent[] = [
+      { role: "model", parts: [{ functionCall: { id: "c1", name: "read", args: { path: "a.ts" } } }] },
+    ]
+    const aSigned: GeminiContent[] = [
+      {
+        role: "model",
+        parts: [
+          {
+            functionCall: { id: "c1", name: "read", args: { path: "a.ts" } },
+            thoughtSignature: "skip_thought_signature_validator",
+          },
+        ],
+      },
+    ]
+    const b: GeminiContent[] = [
+      { role: "model", parts: [{ functionCall: { id: "c1", name: "read", args: { path: "b.ts" } } }] },
+    ]
+    expect(fingerprintContents(a)).toBe(fingerprintContents(aSigned))
     expect(fingerprintContents(a)).not.toBe(fingerprintContents(b))
   })
 })

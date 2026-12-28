@@ -23,7 +23,7 @@ import type {
 } from "./ports"
 import { sessionKeyId } from "./ports"
 import type { AcpUpdate } from "./types"
-import { contentFingerprint, type GeminiContent } from "./session-map"
+import { contentFingerprint, legacyContentFingerprint, TOOL_CALL_TAG, TOOL_RESULT_TAG, type GeminiContent } from "./session-map"
 import type { AcpNotice } from "./dialect"
 import { AcpConnection, type SpawnAcpProcess } from "./connection"
 import { createFakeAgy, type FakeAgy } from "./testing/fake-agy"
@@ -2643,6 +2643,103 @@ describe("Compaction checkpoint reset", () => {
     } finally {
       await runtime.dispose()
       newSessionSpy.mockRestore()
+    }
+  })
+
+  it("preserves historical Gemini functionCall (with thoughtSignature) and functionResponse on fresh handoff and persists fingerprintVersion 2", async () => {
+    const stored = new Map<string, AcpSessionRecord>()
+    const store: SessionStore = {
+      load: vi.fn().mockImplementation(async (keyID: string) => stored.get(keyID)),
+      save: vi.fn().mockImplementation(async (record: AcpSessionRecord) => { stored.set(record.keyID, record) }),
+      remove: vi.fn().mockResolvedValue(undefined),
+    }
+    const promptSpy = vi.spyOn(AcpConnection.prototype, "prompt")
+    const { fake } = spawnSpy("pong", { sessionCount: 4, distinctSessionIds: true })
+    const runtime = buildRuntime(fake, { store })
+    const sink = { onUpdate: (_update: AcpUpdate): void => {} }
+    const history: GeminiContent[] = [
+      { role: "user", parts: [{ text: "check file" }] },
+      {
+        role: "model",
+        parts: [
+          { text: "internal thought", thought: true, thoughtSignature: "sig-thought" },
+          {
+            functionCall: { id: "tc_1", name: "read", args: { path: "README.md" } },
+            thoughtSignature: "skip_thought_signature_validator",
+          },
+        ],
+      },
+      {
+        role: "user",
+        parts: [
+          { functionResponse: { id: "tc_1", name: "read", response: { content: "# Title" } } },
+        ],
+      },
+      { role: "user", parts: [{ text: "summarize" }] },
+    ]
+    try {
+      await (await runtime.startTurn({ key, modelId, contents: history }, sink)).done
+      const sentBlocks = promptSpy.mock.calls[0]?.[1]
+      expect(sentBlocks).toEqual([
+        { type: "text", text: "check file" },
+        { type: "text", text: `${TOOL_CALL_TAG}{"id":"tc_1","name":"read","args":{"path":"README.md"}}` },
+        { type: "text", text: `${TOOL_RESULT_TAG}{"id":"tc_1","name":"read","response":{"content":"# Title"}}` },
+        { type: "text", text: "summarize" },
+      ])
+      const saved = stored.get("primary:ses_1")
+      expect(saved?.fingerprintVersion).toBe(2)
+      expect(saved?.fingerprints).toHaveLength(4)
+    } finally {
+      await runtime.dispose()
+      promptSpy.mockRestore()
+    }
+  })
+
+  it("restores a legacy persisted record without fingerprintVersion as v1 without spurious fork", async () => {
+    const toolCallMsg: GeminiContent = {
+      role: "model",
+      parts: [{ functionCall: { id: "tc_1", name: "read", args: { path: "a.ts" } } }],
+    }
+    const u1: GeminiContent = { role: "user", parts: [{ text: "u1" }] }
+    const u2: GeminiContent = { role: "user", parts: [{ text: "u2" }] }
+    const stored = new Map<string, AcpSessionRecord>([
+      [
+        "primary:ses_1",
+        {
+          v: 1,
+          keyID: "primary:ses_1",
+          openCodeSessionID: "ses_1",
+          agySessionID: "agy-legacy-1",
+          modelID: modelId,
+          fingerprints: [u1, toolCallMsg].map(legacyContentFingerprint),
+          mcpServers: [],
+          mcpSignature: "",
+          updatedAt: "2026-12-27T00:00:00.000Z",
+        },
+      ],
+    ])
+    const store: SessionStore = {
+      load: vi.fn().mockImplementation(async (keyID: string) => stored.get(keyID)),
+      save: vi.fn().mockImplementation(async (record: AcpSessionRecord) => { stored.set(record.keyID, record) }),
+      remove: vi.fn().mockResolvedValue(undefined),
+    }
+    const loadSpy = vi.spyOn(AcpConnection.prototype, "loadSession")
+    const forkSpy = vi.spyOn(AcpConnection.prototype, "forkSession")
+    const promptSpy = vi.spyOn(AcpConnection.prototype, "prompt")
+    const { fake } = spawnSpy("pong", { sessionCount: 4, distinctSessionIds: true })
+    const runtime = buildRuntime(fake, { store })
+    const sink = { onUpdate: (_update: AcpUpdate): void => {} }
+    try {
+      await (await runtime.startTurn({ key, modelId, contents: [u1, toolCallMsg, u2] }, sink)).done
+      expect(loadSpy).toHaveBeenCalledTimes(1)
+      expect(forkSpy).not.toHaveBeenCalled()
+      expect(promptSpy.mock.calls[0]?.[1]).toEqual([{ type: "text", text: "u2" }])
+      expect(stored.get("primary:ses_1")?.fingerprintVersion).toBe(1)
+    } finally {
+      await runtime.dispose()
+      loadSpy.mockRestore()
+      forkSpy.mockRestore()
+      promptSpy.mockRestore()
     }
   })
 })
