@@ -395,12 +395,17 @@ hosts exposing `ctx.session.toolPart` or a `-fork.<N>` version at or after
 without a timeout until the user replies or cancels, the event stream ends,
 `cancelAll` runs, or the plugin disposes. Stock OpenCode hosts without form
 event support report `formsAvailable: false` and fall back immediately to agy's
-numbered text question. `formWaitTimeoutMs` remains optional for tests. An
-ordinary user cancellation still answers `cancel` so agy skips the question
-tool. `ask_question` maps to the native `question` tool card in
+numbered text question. `formWaitTimeoutMs` remains optional for tests. An ordinary interactive user cancellation answers `cancel` and immediately
+sends a `session/cancel` JSON-RPC notification (`AcpConnection.cancelSession`)
+so agy stops the active turn; headless auto-cancels and other errors respond
+with a JSON-RPC error without sending `session/cancel`, so agy falls back to
+its numbered text question. `ask_question` maps to the native `question` tool card in
 `src/plugin/acp/tool-display.ts`, and accepted form replies pass
 `input.questions`, `metadata.answers`, and formatted `Q:/A:` fallback `output`
-from `opencode-form-gateway.ts` into `opencode-tool-part-gateway.ts`.
+from `opencode-form-gateway.ts` into `opencode-tool-part-gateway.ts`, using
+`field.description ?? field.title ?? field.key` for both pending `peekQuestions`
+and settled `consumeAnswer` cards so full question text is shown instead of
+short tab headers.
 `update_steps` maps to the native `todowrite` card, normalizing `steps`
 (array or JSON string) to `{ todos: [{ content, status }] }` with ASCII
 checklist fallback output.
@@ -410,6 +415,12 @@ Interactive questions map agy's `requestedSchema` to OpenCode form fields in
 become option fields, and a plain string companion property keyed
 `<question>_other` is folded into its options field as the inline custom row
 (`custom: true`) so the write-in answer stays on the same question screen.
+Schema `description` values are preserved on mapped fields. Short non-question
+titles (non-empty, at most 24 characters, no `?`) stay unchanged (preserving
+any separate `description`); otherwise, when a title or description is present,
+the full question text (original title if present, else description) is placed
+in `field.description` and the visible field receives a sequential short tab
+header (`Q1`, `Q2`, ...) without counting folded `<question>_other` companions.
 `mapFormAnswer` routes an option selection back under the question key and
 custom text back to `<question>_other`, matching agy's requested schema.
 

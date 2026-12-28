@@ -655,9 +655,10 @@ export class AcpRuntime {
   /**
    * Answer an `elicitation/create` server request from the agy child through
    * the form gateway. Accept replies complete the question tool inside the
-   * same turn; a cancelled form answers `cancel` (tool skipped); any error
-   * (headless turn, denied permission, unsupported schema, timeout) answers a
-   * JSON-RPC error so agy falls back to the numbered text question.
+   * same turn; a cancelled form answers `cancel` and immediately sends
+   * `session/cancel` to stop the active agy turn; any error (headless turn,
+   * denied permission, unsupported schema, timeout) answers a JSON-RPC error
+   * without cancelling so agy falls back to the numbered text question.
    */
   private async handleElicitationRequest(req: AcpServerRequest): Promise<void> {
     const conn = this.connection
@@ -719,6 +720,7 @@ export class AcpRuntime {
     }
     if (result.action === "cancel") {
       conn.respondToServerRequest(req.id, { action: "cancel" })
+      conn.cancelSession(agySessionID)
       return
     }
     conn.failServerRequest(req.id, result.message)

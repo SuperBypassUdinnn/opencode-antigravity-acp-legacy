@@ -132,6 +132,90 @@ describe("mapElicitationSchema", () => {
     const result = mapElicitationSchema({ type: "object", properties: { q4: { type: "number" } } })
     expect("error" in result).toBe(true)
   })
+
+  it("assigns short Q tab headers for long or question titles and preserves full text in description", () => {
+    const firstQuestion = "Kalau lagi fokus kerja atau ngoding, minuman andalan kamu apa?"
+    const secondQuestion = "Prefer hot or iced?"
+    const result = mapElicitationSchema({
+      type: "object",
+      properties: {
+        drink: {
+          type: "string",
+          title: firstQuestion,
+          oneOf: [{ const: "coffee", title: "Coffee" }, { const: "tea", title: "Tea" }],
+        },
+        drink_other: {
+          type: "string",
+          title: "Other drink option if not listed above?",
+        },
+        temp: {
+          type: "string",
+          title: secondQuestion,
+        },
+      },
+      required: ["drink"],
+    })
+    expect(result).toEqual({
+      fields: [
+        {
+          key: "drink",
+          type: "string",
+          title: "Q1",
+          description: firstQuestion,
+          required: true,
+          options: [
+            { value: "coffee", label: "Coffee" },
+            { value: "tea", label: "Tea" },
+          ],
+          custom: true,
+        },
+        {
+          key: "temp",
+          type: "string",
+          title: "Q2",
+          description: secondQuestion,
+          required: false,
+        },
+      ],
+    })
+  })
+
+  it("preserves both short non-question title and separate description", () => {
+    const result = mapElicitationSchema({
+      type: "object",
+      properties: {
+        mode: {
+          type: "array",
+          title: "Build mode",
+          description: "Choose one or more target environments",
+          items: { anyOf: [{ const: "dev", title: "Dev" }] },
+        },
+        notes: {
+          type: "string",
+          description: "Optional context for the selected target",
+        },
+      },
+    })
+    expect(result).toEqual({
+      fields: [
+        {
+          key: "mode",
+          type: "multiselect",
+          title: "Build mode",
+          description: "Choose one or more target environments",
+          required: false,
+          options: [{ value: "dev", label: "Dev" }],
+        },
+        {
+          key: "notes",
+          type: "string",
+          title: "Q1",
+          description: "Optional context for the selected target",
+          required: false,
+        },
+      ],
+    })
+  })
 })
 
 describe("mapFormAnswer", () => {

@@ -416,6 +416,72 @@ describe("createOpencodeFormGateway", () => {
     expect(g.consumeAnswer("ses_1")).toBeUndefined()
   })
 
+  it("prefers field description over short Q tab title in peekQuestions and consumeAnswer", async () => {
+    const fullQuestion = "Kalau lagi fokus kerja atau ngoding, minuman andalan kamu apa?"
+    const { stream, emit } = eventStream()
+    const g = createOpencodeFormGateway({
+      form: {
+        create: async () => ({ id: "frm_desc" }),
+        get: async () => ({ state: { status: "pending" } }),
+        cancel: async () => undefined,
+      },
+      events: stream,
+      assert: async () => undefined,
+      onDiagnostic: () => undefined,
+    })
+
+    const promise = g.request(
+      {
+        agySessionID: "agy_1",
+        message: "Quick poll",
+        requestedSchema: {
+          type: "object",
+          properties: {
+            drink: {
+              type: "string",
+              title: fullQuestion,
+              oneOf: [{ const: "coffee", title: "Coffee" }, { const: "tea", title: "Tea" }],
+            },
+            note: {
+              type: "string",
+              title: "Note",
+              description: "Optional note with extra context",
+            },
+            labelOnly: {
+              type: "string",
+              title: "Short label",
+            },
+          },
+        },
+      },
+      { openCodeSessionID: "ses_desc", headless: false },
+    )
+
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(g.peekQuestions("ses_desc")).toEqual([
+      { question: fullQuestion },
+      { question: "Optional note with extra context" },
+      { question: "Short label" },
+    ])
+
+    emit({
+      type: "form.replied",
+      data: { id: "frm_desc", answer: { drink: "coffee", note: "less ice", labelOnly: "ok" } },
+    })
+    const result = await promise
+    expect(result.action).toBe("accept")
+    expect(g.consumeAnswer("ses_desc")).toEqual({
+      questions: [
+        { question: fullQuestion },
+        { question: "Optional note with extra context" },
+        { question: "Short label" },
+      ],
+      answers: [["Coffee"], ["less ice"], ["ok"]],
+      output: `Q: ${fullQuestion}\nA: Coffee\n\nQ: Optional note with extra context\nA: less ice\n\nQ: Short label\nA: ok`,
+    })
+  })
+
   it("does not enqueue answers for cancelled, errored, or headless forms and clears on cancelAll", async () => {
     const { stream, emit } = eventStream()
     const g = createOpencodeFormGateway({

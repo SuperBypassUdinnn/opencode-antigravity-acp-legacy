@@ -1228,9 +1228,9 @@ describe("AcpRuntime", () => {
     }
   })
 
-  it("answers a cancelled elicitation with the cancel action", async () => {
+  it("answers a cancelled elicitation with the cancel action and cancels the agy turn", async () => {
     const formRequest = vi.fn().mockResolvedValue({ action: "cancel" })
-    const { fake } = spawnSpy("elicit-accept")
+    const { fake, writes } = spawnSpy("elicit-accept")
     const runtime = buildRuntime(fake, {
       forms: { request: formRequest, cancelAll: async (): Promise<void> => undefined },
     })
@@ -1242,6 +1242,47 @@ describe("AcpRuntime", () => {
       const results = fake.elicitationResults
       expect(results).toHaveLength(1)
       expect(results[0]).toEqual({ action: "cancel" })
+      const parsed = writes()
+        .map((line) => {
+          try {
+            return JSON.parse(line) as { id?: unknown; method?: unknown; params?: unknown; result?: unknown }
+          } catch {
+            return undefined
+          }
+        })
+        .filter((msg): msg is { id?: unknown; method?: unknown; params?: unknown; result?: unknown } => msg !== undefined)
+      expect(parsed.some((msg) => msg.id === "elicit-1" && msg.method === undefined && JSON.stringify(msg.result) === JSON.stringify({ action: "cancel" }))).toBe(true)
+      const cancelNotifications = parsed.filter((msg) => msg.method === "session/cancel")
+      expect(cancelNotifications).toHaveLength(1)
+      expect(cancelNotifications[0]).toEqual({
+        jsonrpc: "2.0",
+        method: "session/cancel",
+        params: { sessionId: "fake-session-1" },
+      })
+    } finally {
+      await runtime.dispose()
+    }
+  })
+
+  it("answers an elicitation error with JSON-RPC error and does not send session/cancel", async () => {
+    const formRequest = vi.fn().mockResolvedValue({
+      action: "error",
+      message: "elicitation is not available in this run",
+    } as const)
+    const { fake, writes } = spawnSpy("elicit-accept")
+    const runtime = buildRuntime(fake, {
+      forms: { request: formRequest, cancelAll: async (): Promise<void> => undefined },
+    })
+    const sink = { onUpdate: (update: AcpUpdate): void => {} }
+    try {
+      await (await runtime.startTurn({ key, modelId, contents }, sink)).done
+      expect(fake.elicitationResults).toHaveLength(1)
+      expect(fake.elicitationResults[0]).toEqual({
+        action: "error",
+        message: "elicitation is not available in this run",
+      })
+      const cancelNotifications = writes().filter((line) => line.includes('"session/cancel"'))
+      expect(cancelNotifications).toHaveLength(0)
     } finally {
       await runtime.dispose()
     }

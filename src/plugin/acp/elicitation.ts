@@ -12,6 +12,17 @@ export interface AcpFormField {
   custom?: boolean
 }
 
+const MAX_TAB_TITLE_LENGTH = 24
+
+function isTabSafeTitle(title: string | undefined): boolean {
+  return (
+    title !== undefined &&
+    title.trim().length > 0 &&
+    title.length <= MAX_TAB_TITLE_LENGTH &&
+    !title.includes("?")
+  )
+}
+
 /**
  * Map an agy `elicitation/create` `requestedSchema` to OpenCode form fields.
  *
@@ -26,6 +37,13 @@ export interface AcpFormField {
  * A plain `string` property keyed `<base>_other` whose `<base>` sibling maps to
  * an options field is folded into that field as its inline custom row
  * (`custom: true`) so the free-text answer stays on the same question screen.
+ *
+ * A visible (non-folded) field keeps its `title` when it is non-empty, at most
+ * 24 characters long, and contains no `?` (preserving any separate `description`
+ * as well). Otherwise, when a title or description is present, the field gets a
+ * sequential short tab header (`Q1`, `Q2`, ...) and `description` holds the
+ * full question text (the original title if present, else the description).
+ * Folded `<base>_other` companions do not consume a `Q` number.
  *
  * A property listed in `requestedSchema.required` is marked `required: true`.
  */
@@ -72,8 +90,20 @@ export function mapElicitationSchema(
     base.custom = true
     folded.add(field.key)
   }
-  if (folded.size === 0) return { fields }
-  return { fields: fields.filter((field) => !folded.has(field.key)) }
+  const visibleFields =
+    folded.size === 0 ? fields : fields.filter((field) => !folded.has(field.key))
+  let questionNumber = 0
+  for (const field of visibleFields) {
+    if (isTabSafeTitle(field.title)) continue
+    const hasTitle = field.title !== undefined && field.title.trim().length > 0
+    const hasDescription =
+      field.description !== undefined && field.description.trim().length > 0
+    if (!hasTitle && !hasDescription) continue
+    questionNumber += 1
+    field.description = hasTitle ? field.title : field.description
+    field.title = `Q${questionNumber}`
+  }
+  return { fields: visibleFields }
 }
 
 function mapProperty(
@@ -87,6 +117,13 @@ function mapProperty(
   const record = property as Record<string, unknown>
   const title = record["title"]
   const fieldTitle = typeof title === "string" ? title : undefined
+  const description = record["description"]
+  const fieldDescription =
+    typeof description === "string" && description.trim().length > 0
+      ? description
+      : undefined
+  const descriptionPatch =
+    fieldDescription !== undefined ? { description: fieldDescription } : {}
 
   // oneOf of { const, title } -> single-select string field.
   const oneOf = record["oneOf"]
@@ -99,7 +136,7 @@ function mapProperty(
       }
       options.push(mapped)
     }
-    return { key, type: "string", title: fieldTitle, required, options }
+    return { key, type: "string", title: fieldTitle, ...descriptionPatch, required, options }
   }
 
   // type array with items.anyOf -> multiselect field.
@@ -120,6 +157,7 @@ function mapProperty(
           key,
           type: "multiselect",
           title: fieldTitle,
+          ...descriptionPatch,
           required,
           options,
         }
@@ -130,7 +168,7 @@ function mapProperty(
 
   // any other string property -> plain string field.
   if (record["type"] === "string") {
-    return { key, type: "string", title: fieldTitle, required }
+    return { key, type: "string", title: fieldTitle, ...descriptionPatch, required }
   }
 
   return { error: "unsupported schema" }

@@ -68,7 +68,7 @@ function buildSettledQuestionAnswer(
   answer: Record<string, unknown>,
 ): SettledQuestionAnswer {
   const questions = fields.map((field) => ({
-    question: field.title ?? field.description ?? field.key,
+    question: field.description ?? field.title ?? field.key,
   }))
   const answers = fields.map((field) => {
     const raw = answer[field.key]
@@ -218,7 +218,7 @@ export function createOpencodeFormGateway(options: {
       return { action: "error", message: `failed to create form: ${message}` }
     }
     const questions = fields.map((field) => ({
-      question: field.title ?? field.description ?? field.key,
+      question: field.description ?? field.title ?? field.key,
     }))
     pending.set(formID, { sessionID: meta.openCodeSessionID, formID, questions })
 
