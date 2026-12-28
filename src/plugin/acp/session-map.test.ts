@@ -116,19 +116,16 @@ describe("geminiPartsToAcpBlocks", () => {
     ])
   })
 
-  it("counts and trims resource blob sizes safely in blockBytes and boundedPrefixBlocks", () => {
+  it("counts resource blob sizes in blockBytes and drops oversized resource blobs without truncating them", () => {
+    const olderText = { type: "text" as const, text: "older" }
     const resourceBlock = {
       type: "resource" as const,
       resource: { uri: "attachment://inline-0", mimeType: "application/pdf", blob: "a".repeat(120) },
     }
+    const newerText = { type: "text" as const, text: "newer" }
     expect(blockBytes(resourceBlock)).toBe(120)
-    const kept = boundedPrefixBlocks([resourceBlock], 100, 0)
-    expect(kept).toEqual([
-      {
-        type: "resource",
-        resource: { uri: "attachment://inline-0", mimeType: "application/pdf", blob: "a".repeat(100) },
-      },
-    ])
+    expect(boundedPrefixBlocks([olderText, resourceBlock, newerText], 100, 0)).toEqual([newerText])
+    expect(boundedPrefixBlocks([resourceBlock], 120, 0)).toEqual([resourceBlock])
   })
 
   it("skips empty and reasoning-metadata-only parts", () => {

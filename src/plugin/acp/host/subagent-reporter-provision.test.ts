@@ -35,6 +35,14 @@ describe("resolveSubagentGeminiRoot", () => {
       resolveSubagentGeminiRoot({
         explicitGeminiDir: "",
         mcpScope: "inherit",
+        profileHome: "  /state/profiles/work/home  ",
+        isBuiltin: false,
+      }),
+    ).toBe(join("/state/profiles/work/home", ".gemini"))
+    expect(
+      resolveSubagentGeminiRoot({
+        explicitGeminiDir: "",
+        mcpScope: "inherit",
         profileHome: "/real/home",
         isBuiltin: true,
       }),
@@ -44,6 +52,14 @@ describe("resolveSubagentGeminiRoot", () => {
         explicitGeminiDir: "",
         mcpScope: "inherit",
         profileHome: "",
+        isBuiltin: false,
+      }),
+    ).toBeUndefined()
+    expect(
+      resolveSubagentGeminiRoot({
+        explicitGeminiDir: "",
+        mcpScope: "inherit",
+        profileHome: "   ",
         isBuiltin: false,
       }),
     ).toBeUndefined()

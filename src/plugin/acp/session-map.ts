@@ -70,9 +70,10 @@ export function utf8TrimToBytes(text: string, maxBytes: number): string {
 /**
  * Trims a transcript prefix to the bounded handoff budget, preserving the
  * newest messages and dropping the oldest overflow. Blocks are walked
- * newest-to-oldest; each block that fits is kept whole, the first block that
- * does not fit is trimmed UTF-8-safely to the remaining bytes (or dropped when
- * no bytes remain), and every older block is dropped.
+ * newest-to-oldest; each block that fits is kept whole, the first text or
+ * image block that does not fit is trimmed UTF-8-safely to the remaining bytes
+ * (binary `resource` blocks are dropped whole rather than corrupted), and every
+ * older block is dropped.
  */
 export function boundedPrefixBlocks(
   blocks: AcpContentBlock[],
@@ -100,19 +101,9 @@ export function boundedPrefixBlocks(
         if (trimmed.length > 0) {
           kept.unshift({ type: "image", data: trimmed, mimeType: block.mimeType })
         }
-      } else {
-        const trimmed = utf8TrimToBytes(block.resource.blob, remaining)
-        if (trimmed.length > 0) {
-          kept.unshift({
-            type: "resource",
-            resource: {
-              uri: block.resource.uri,
-              mimeType: block.resource.mimeType,
-              blob: trimmed,
-            },
-          })
-        }
       }
+      // Binary resource blocks (e.g. application/pdf) are never sliced because
+      // a truncated base64 blob is invalid on replay; drop this block and stop.
       remaining = 0
     }
     // No room left (and nothing to trim): this and every older block is dropped.

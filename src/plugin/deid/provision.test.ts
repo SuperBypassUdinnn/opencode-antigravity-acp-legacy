@@ -373,9 +373,17 @@ describe("resolveGeminiRoot", () => {
         isBuiltin: false,
       }),
     ).toBe(join("/state/profiles/work/home", ".gemini"))
+    expect(
+      resolveGeminiRoot({
+        explicitGeminiDir: "",
+        mcpScope: "inherit",
+        profileHome: "  /state/profiles/work/home  ",
+        isBuiltin: false,
+      }),
+    ).toBe(join("/state/profiles/work/home", ".gemini"))
   })
 
-  it("resolveGeminiRoot fails closed for builtin inherit, missing/empty profileHome, and non-builtin isolated", () => {
+  it("resolveGeminiRoot fails closed for builtin inherit, missing/empty/whitespace profileHome, and non-builtin isolated", () => {
     expect(() =>
       resolveGeminiRoot({
         explicitGeminiDir: "",
@@ -396,6 +404,14 @@ describe("resolveGeminiRoot", () => {
         explicitGeminiDir: "",
         mcpScope: "inherit",
         profileHome: "",
+        isBuiltin: false,
+      }),
+    ).toThrow(DeidActivationError)
+    expect(() =>
+      resolveGeminiRoot({
+        explicitGeminiDir: "",
+        mcpScope: "inherit",
+        profileHome: "   ",
         isBuiltin: false,
       }),
     ).toThrow(DeidActivationError)

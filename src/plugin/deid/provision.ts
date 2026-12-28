@@ -53,13 +53,10 @@ export function resolveGeminiRoot(opts: {
   if (opts.mcpScope === "managed") {
     return managedGeminiDir()
   }
-  if (
-    opts.mcpScope === "inherit" &&
-    opts.isBuiltin === false &&
-    typeof opts.profileHome === "string" &&
-    opts.profileHome.length > 0
-  ) {
-    return join(opts.profileHome, ".gemini")
+  const trimmedProfileHome =
+    typeof opts.profileHome === "string" ? opts.profileHome.trim() : ""
+  if (opts.mcpScope === "inherit" && opts.isBuiltin === false && trimmedProfileHome.length > 0) {
+    return join(trimmedProfileHome, ".gemini")
   }
   throw new DeidActivationError(
     `deid activation failed: mcp scope "${opts.mcpScope}" cannot guarantee a persistent gemini root in phase 1; use acp_mcp_scope "managed" or set acp_gemini_dir`,
