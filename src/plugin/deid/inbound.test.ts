@@ -1,7 +1,4 @@
-// Purpose: Pin inbound deid display restore behavior (no mutation, fail-closed).
-// Data & Logic Flow: restore display fields only; degrade to original on error.
-// Key Components: transformInboundUpdate, createChunkRestorer
-// Purpose: Pin the inbound deid display restore for ACP session updates: canonical restore of agent_message_chunk/agent_thought_chunk text and tool_call/tool_call_update display strings (title, content text blocks, output/rawOutput), no input mutation, reference-equal passthrough when nothing changed, fail-closed on restore errors, and the cross-chunk placeholder restorer.
+// Purpose: Pin the inbound deid display restore for ACP session updates: canonical restore of agent_message_chunk/agent_thought_chunk text and tool_call/tool_call_update display strings (title, content text blocks, output/rawOutput, rawInput), no input mutation, reference-equal passthrough when nothing changed, fail-closed on restore errors, and the cross-chunk placeholder restorer.
 // Data & Logic Flow: vitest suites build an in-memory vault, run buildEngine, and assert transformInboundUpdate restores masked shapes in display fields only with canonical=true, returns the input reference unchanged when nothing matched, degrades to the original masked update when restore throws, ignores updates without a sessionUpdate payload, and that createChunkRestorer restores a placeholder split across two pushes after flush.
 // Key Components: transformInboundUpdate, createChunkRestorer
 
@@ -81,6 +78,45 @@ describe("transformInboundUpdate", () => {
     }
     const out2 = transformInboundUpdate(engine, update)
     expect(out2.update.rawOutput).toBe(`stream ${vaultValue} end`)
+  })
+
+  it("restores masked paths and strings in tool_call rawInput without mutating the input", () => {
+    const engine = makeEngine()
+    const call = {
+      sessionId: "s1",
+      update: {
+        sessionUpdate: "tool_call_update",
+        rawInput: {
+          Path: `/home/x/${ph("a1b2c3d4")}/file.txt`,
+          Content: `body ${tok("ID", 1)}`,
+          Flags: { Target: ph("abc123"), Count: 3 },
+          Items: [`one ${tok("ID", 1)}`, 42],
+        },
+      },
+    }
+    const out = transformInboundUpdate(engine, call)
+    const rawInput = out.update.rawInput as Record<string, unknown>
+    expect(rawInput.Path).toBe(`/home/x/${vaultValue}/file.txt`)
+    expect(rawInput.Content).toBe(`body ${vaultValue}`)
+    expect(rawInput.Flags).toEqual({ Target: splitValue, Count: 3 })
+    expect(rawInput.Items).toEqual([`one ${vaultValue}`, 42])
+    // No input mutation: the original still carries the masked shapes.
+    const original = call.update.rawInput as Record<string, unknown>
+    expect(original.Path).toBe(`/home/x/${ph("a1b2c3d4")}/file.txt`)
+    expect(original.Content).toBe(`body ${tok("ID", 1)}`)
+    expect((original.Flags as Record<string, unknown>).Target).toBe(ph("abc123"))
+  })
+
+  it("returns the tool_call reference unchanged when rawInput has no masked shapes", () => {
+    const engine = makeEngine()
+    const call = {
+      sessionId: "s1",
+      update: {
+        sessionUpdate: "tool_call",
+        rawInput: { CommandLine: "echo hi" },
+      },
+    }
+    expect(transformInboundUpdate(engine, call)).toBe(call)
   })
 
   it("never touches non-display fields and returns the same reference when nothing matched", () => {

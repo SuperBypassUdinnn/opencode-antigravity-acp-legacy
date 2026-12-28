@@ -248,8 +248,10 @@ queue with size-based trimming, and every sink failure demotes to a debug
 diagnostic so attribution can never break turns, display, or narration. The
 bridge is independent of the tool-part capability and records in narration mode
 too. Journals are written asynchronously (fire-and-forget), so consumers poll
-rather than assume synchronous visibility. Consumers (the
-session-files/worktree-session attribution layer) read
+rather than assume synchronous visibility. Journals carry restored paths: the
+deid inbound restore covers `rawInput`, so paths the model echoed in masked
+form are journaled as the real filesystem paths the claim registry needs.
+Consumers (the session-files/worktree-session attribution layer) read
 these journals as a fallback when their `OPENCODE_SESSION_ID` path yields
 nothing; the registry format and pre-commit hooks are unchanged.
 
@@ -352,7 +354,10 @@ construction.
 
 Every emitted session update passes through the activation's inbound transform
 inside `AcpConnection.emitUpdate` (a single choke point covering SSE-sourced and
-connection-synthetic updates). The transform restores only display fields and
+connection-synthetic updates). The transform restores only display fields —
+`title`, `content` text, `output`/`rawOutput`, and `rawInput` (recursively,
+bounded depth), so tool args the model echoed in masked form (e.g. file paths)
+reach OpenCode consumers as the real values the tools actually ran with — and
 degrades to the original masked update with a diagnostic on failure; permission
 server requests never pass through it. The live E2E check `deid` in `script/test-acp-engine.ts` drives a real `agy acp` turn against a disposable vault and gemini root and verifies the four spec section 10 observables: the masked prompt reaches agy, the restored tool call executes on real values, the tool result is masked before the model sees it, and the display is restored while the canonical stays masked. The live E2E check `deid-strict` in the same suite drives real `agy acp` turns through strict activation with a canary vault to verify three observables: a text-file read reaches the canonical transcript masked, a `.png` `read_file` call is denied by the shim's static media rule with its reason in the tool-call display, and an echoed raw canary is redacted with `[REDACTED:deid]` by the inbound scanner.
 

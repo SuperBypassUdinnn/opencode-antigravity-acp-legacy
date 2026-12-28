@@ -72,6 +72,41 @@ function applyString(
   return { restored, changed: restored !== value }
 }
 
+/** Bounds recursion when restoring nested rawInput structures. */
+const RESTORE_DEPTH_LIMIT = 4
+
+function restoreNestedValue(
+  transform: (value: string) => string,
+  value: unknown,
+  depth: number,
+): { value: unknown; changed: boolean } {
+  if (depth > RESTORE_DEPTH_LIMIT) return { value, changed: false }
+  if (typeof value === "string") {
+    const { restored, changed } = applyString(transform, value)
+    return { value: restored, changed }
+  }
+  if (Array.isArray(value)) {
+    let changed = false
+    const out = value.map((item) => {
+      const result = restoreNestedValue(transform, item, depth + 1)
+      changed = changed || result.changed
+      return result.value
+    })
+    return changed ? { value: out, changed: true } : { value, changed: false }
+  }
+  if (value !== null && typeof value === "object") {
+    let changed = false
+    const out: Record<string, unknown> = {}
+    for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
+      const result = restoreNestedValue(transform, item, depth + 1)
+      out[key] = result.value
+      changed = changed || result.changed
+    }
+    return changed ? { value: out, changed: true } : { value, changed: false }
+  }
+  return { value, changed: false }
+}
+
 function restoreChunkText(
   transform: (value: string) => string,
   update: AcpUpdate,
@@ -135,6 +170,17 @@ function restoreToolCallDisplay(
       const { restored, changed } = applyString(transform, value)
       if (changed) set(key, restored)
     }
+  }
+
+  // Tool input the model echoed back (e.g. masked file paths in write/edit
+  // args) is restored like every other display surface: OpenCode-side data is
+  // canonical, only what flows out to agy is masked. Without this, consumers
+  // of rawInput (tool parts, the edit-attribution journals) see masked paths
+  // that never match real filesystem paths.
+  const rawInput = u["rawInput"]
+  if (rawInput !== null && typeof rawInput === "object") {
+    const { value, changed } = restoreNestedValue(transform, rawInput, 0)
+    if (changed) set("rawInput", value)
   }
 
   if (!rewritten) return update

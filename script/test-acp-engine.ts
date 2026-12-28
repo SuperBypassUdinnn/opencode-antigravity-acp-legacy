@@ -1322,15 +1322,16 @@ async function checkDeid(): Promise<CheckResult> {
     const placeholderShapeRe = /\u00a7[0-9a-f]+\u00a7/
     const failures: string[] = []
 
-    // obs 1: masked prompt reached agy — the canonical tool_call args (the
-    // stream's tool_call rawInput, which the inbound transform never touches)
-    // carries the placeholder shape and NOT the canary; the model typed the
-    // placeholder because that is all it saw.
-    const canonicalInputMasked = collectTurn1.some((update) =>
-      toolCallRawInputTexts(update).some((t) => placeholderShapeRe.test(t) && !t.includes(canary)),
+    // obs 1: the inbound restore covers tool_call rawInput — the stream's
+    // rawInput carries the canary and NOT the placeholder. (The inbound
+    // transform restores rawInput since the rawInput journaling fix; the
+    // model-side masking itself is enforced by the outbound prompt transform
+    // plus the shim's execution-time restore — obs 2/3 cover those.)
+    const restoredInput = collectTurn1.some((update) =>
+      toolCallRawInputTexts(update).some((t) => t.includes(canary) && !placeholderShapeRe.test(t)),
     )
-    if (!canonicalInputMasked) {
-      failures.push("masked prompt did not reach agy: no canonical tool_call_update rawInput carries the placeholder shape without the canary")
+    if (!restoredInput) {
+      failures.push("inbound restore did not cover rawInput: no tool_call_update rawInput carries the canary without the placeholder")
     }
 
     // obs 2: restored tool call executed on real values — echo log contains
