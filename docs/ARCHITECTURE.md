@@ -288,9 +288,13 @@ tracker? }`, `call_mcp_tool` observations targeting `opencode-tools`
 failures (`failed`, `error`, `cancelled`/`canceled`) return `true` only when
 `tracker.consumeHandled(sessionID, toolName)` confirms the host bridge already
 received the call (pre-bridge failures with a missing tracker, empty inner tool
-name, or unmatched tracker entry still call `toolPart.fail`). When
-`bridgedTools` is absent or disabled, `opencode-tools` calls render normally;
-non-bridged MCP calls and `read_file` observations for
+name, or unmatched tracker entry still call `toolPart.fail`). Because agy may
+split a call across a full `tool_call` frame (name + rawInput) and sparse
+`tool_call_update` frames (only `toolCallId` + status), the gateway tracks
+bridged `toolCallId` -> inner tool name in a bounded per-gateway map (FIFO
+evicted at 256 entries) so sparse updates match the same call; terminal statuses
+clear the entry. When `bridgedTools` is absent or disabled, `opencode-tools`
+calls render normally; non-bridged MCP calls and `read_file` observations for
 `<gemini-dir>/antigravity-cli/mcp/opencode-tools/*.json` always render
 normally.
 

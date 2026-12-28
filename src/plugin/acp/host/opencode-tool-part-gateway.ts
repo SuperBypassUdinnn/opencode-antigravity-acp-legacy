@@ -114,6 +114,9 @@ function displayName(observation: AcpToolCallObservation): string {
  * `false`; the synthesizer then keeps the F-004 text narration for that call
  * so the transcript still shows the tool. The gateway never throws.
  */
+/** Maximum number of tracked bridged call ids per gateway (FIFO eviction). */
+const BRIDGED_CALL_MAP_CAP = 256
+
 export function createOpencodeToolPartGateway(options: {
   toolPart: AcpToolPartAPI
   onDiagnostic: (level: "warn" | "debug", message: string, fields?: Record<string, unknown>) => void
@@ -122,6 +125,20 @@ export function createOpencodeToolPartGateway(options: {
   bridgedTools?: { enabled: boolean; tracker?: BridgedCallTracker }
 }): ToolPartGateway {
   const { toolPart, onDiagnostic, workspaceRoot, questionState, bridgedTools } = options
+  // Bounded per-gateway map: toolCallId -> inner tool name for bridged
+  // opencode-tools calls. agy may split a call across a full `tool_call` frame
+  // (name + rawInput) and sparse `tool_call_update` frames (only toolCallId +
+  // status), so sparse updates are matched against this map and handled as the
+  // same bridged call. FIFO-evicted when the cap is reached so abandoned calls
+  // cannot leak memory.
+  const bridgedCallNames = new Map<string, string>()
+  function trackBridgedCall(toolCallId: string, innerToolName: string): void {
+    if (bridgedCallNames.size >= BRIDGED_CALL_MAP_CAP) {
+      const oldest = bridgedCallNames.keys().next().value
+      if (oldest !== undefined) bridgedCallNames.delete(oldest)
+    }
+    bridgedCallNames.set(toolCallId, innerToolName)
+  }
 
   async function reflect(
     observation: AcpToolCallObservation,
@@ -138,17 +155,39 @@ export function createOpencodeToolPartGateway(options: {
     const status = (observation.status ?? "in_progress").toLowerCase()
     // Bridged opencode-tools calls are already rendered as native tool parts
     // by ctx.session.tool.execute; suppress duplicate cards unless a terminal
-    // failure was never handed to the host bridge.
-    const isBridgedCall =
+    // failure was never handed to the host bridge. A call is bridged either
+    // because this frame carries name + rawInput, or because it is a sparse
+    // update for a previously tracked toolCallId.
+    const frameIsBridged =
       bridgedTools?.enabled === true &&
       observation.name === "call_mcp_tool" &&
       readStringField(observation.rawInput, "ServerName", "server") === BRIDGED_MCP_SERVER_NAME
+    const sparseBridged = !frameIsBridged && bridgedTools?.enabled === true && bridgedCallNames.has(id)
+    const isBridgedCall = frameIsBridged || sparseBridged
+    let innerToolName = ""
+    if (frameIsBridged) {
+      innerToolName = readStringField(observation.rawInput, "ToolName", "tool")
+      if (innerToolName.length > 0) trackBridgedCall(id, innerToolName)
+    } else if (sparseBridged) {
+      innerToolName = bridgedCallNames.get(id) ?? ""
+    }
     if (isBridgedCall) {
-      if (!FAILURE_STATUSES.has(status)) return true
-      const innerToolName = readStringField(observation.rawInput, "ToolName", "tool")
-      if (innerToolName.length > 0 && bridgedTools.tracker?.consumeHandled(sessionID, innerToolName) === true) {
+      if (!FAILURE_STATUSES.has(status)) {
+        // Non-failure statuses suppress the duplicate card. A completed call is
+        // terminal, so clear its entry; in-progress/pending/unknown keep it
+        // until a terminal frame arrives.
+        if (status === COMPLETED_STATUS) bridgedCallNames.delete(id)
         return true
       }
+      // Terminal failure: suppress only when the host bridge confirmed the
+      // call via the tracker (non-empty inner name required).
+      if (innerToolName.length > 0 && bridgedTools.tracker?.consumeHandled(sessionID, innerToolName) === true) {
+        bridgedCallNames.delete(id)
+        return true
+      }
+      // Pre-bridge failure or unconfirmed tracker: surface it normally, then
+      // clear the entry so the id can be reused independently.
+      bridgedCallNames.delete(id)
     }
     const fields = { openCodeSessionID: sessionID, toolCallId: id, status }
     // The L2 mapping table translates the agy tool name/kind into a native

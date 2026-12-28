@@ -625,6 +625,139 @@ describe("createOpencodeToolPartGateway", () => {
     ])
   })
 
+  it("suppresses a sparse completed update for a previously tracked bridged call", async () => {
+    const api = recordingAPI()
+    const tracker = createBridgedCallTracker()
+    const gateway = createOpencodeToolPartGateway({
+      toolPart: api.api,
+      onDiagnostic: () => undefined,
+      bridgedTools: { enabled: true, tracker },
+    })
+    const first = await gateway.reflect(
+      {
+        toolCallId: "call_sparse_1",
+        name: "call_mcp_tool",
+        status: "in_progress",
+        rawInput: { ServerName: "opencode-tools", ToolName: "subagent", Arguments: { prompt: "do work" } },
+      },
+      { openCodeSessionID: "ses_1" },
+    )
+    expect(first).toBe(true)
+    expect(api.calls).toEqual([])
+
+    const second = await gateway.reflect(
+      { toolCallId: "call_sparse_1", status: "completed" },
+      { openCodeSessionID: "ses_1" },
+    )
+    expect(second).toBe(true)
+    expect(api.calls).toEqual([])
+  })
+
+  it("suppresses a sparse failed update when the tracker confirms the inner tool", async () => {
+    const api = recordingAPI()
+    const tracker = createBridgedCallTracker()
+    tracker.markActive("ses_1", "subagent")
+    const gateway = createOpencodeToolPartGateway({
+      toolPart: api.api,
+      onDiagnostic: () => undefined,
+      bridgedTools: { enabled: true, tracker },
+    })
+    await gateway.reflect(
+      {
+        toolCallId: "call_sparse_fail_1",
+        name: "call_mcp_tool",
+        status: "in_progress",
+        rawInput: { ServerName: "opencode-tools", ToolName: "subagent" },
+      },
+      { openCodeSessionID: "ses_1" },
+    )
+    expect(api.calls).toEqual([])
+
+    const result = await gateway.reflect(
+      { toolCallId: "call_sparse_fail_1", status: "failed" },
+      { openCodeSessionID: "ses_1" },
+    )
+    expect(result).toBe(true)
+    expect(api.calls).toEqual([])
+    // consumeHandled consumed the single priming; a repeat consumes nothing.
+    expect(tracker.consumeHandled("ses_1", "subagent")).toBe(false)
+  })
+
+  it("renders a sparse failed update as toolPart.fail when the tracker does not confirm", async () => {
+    const api = recordingAPI()
+    const tracker = createBridgedCallTracker()
+    const gateway = createOpencodeToolPartGateway({
+      toolPart: api.api,
+      onDiagnostic: () => undefined,
+      bridgedTools: { enabled: true, tracker },
+    })
+    await gateway.reflect(
+      {
+        toolCallId: "call_sparse_fail_2",
+        name: "call_mcp_tool",
+        status: "in_progress",
+        rawInput: { ServerName: "opencode-tools", ToolName: "subagent" },
+      },
+      { openCodeSessionID: "ses_1" },
+    )
+    expect(api.calls).toEqual([])
+
+    const result = await gateway.reflect(
+      {
+        toolCallId: "call_sparse_fail_2",
+        status: "failed",
+        content: [{ type: "text", text: "pre-bridge crash" }],
+      },
+      { openCodeSessionID: "ses_1" },
+    )
+    expect(result).toBe(true)
+    expect(api.calls).toEqual([
+      { method: "fail", input: { sessionID: "ses_1", id: "call_sparse_fail_2", message: "pre-bridge crash" } },
+    ])
+    expect(tracker.consumeHandled("ses_1", "subagent")).toBe(false)
+  })
+
+  it("clears a tracked bridged entry on terminal completed so the id renders independently afterwards", async () => {
+    const api = recordingAPI()
+    const tracker = createBridgedCallTracker()
+    const gateway = createOpencodeToolPartGateway({
+      toolPart: api.api,
+      onDiagnostic: () => undefined,
+      bridgedTools: { enabled: true, tracker },
+    })
+    await gateway.reflect(
+      {
+        toolCallId: "call_cleanup_1",
+        name: "call_mcp_tool",
+        status: "in_progress",
+        rawInput: { ServerName: "opencode-tools", ToolName: "subagent" },
+      },
+      { openCodeSessionID: "ses_1" },
+    )
+    expect(api.calls).toEqual([])
+    const completed = await gateway.reflect(
+      { toolCallId: "call_cleanup_1", status: "completed" },
+      { openCodeSessionID: "ses_1" },
+    )
+    expect(completed).toBe(true)
+    expect(api.calls).toEqual([])
+
+    const nonBridged = await gateway.reflect(
+      {
+        toolCallId: "call_cleanup_1",
+        name: "read_file",
+        status: "completed",
+        content: [{ type: "text", text: "ok" }],
+      },
+      { openCodeSessionID: "ses_1" },
+    )
+    expect(nonBridged).toBe(true)
+    expect(api.calls).toEqual([
+      { method: "start", input: { sessionID: "ses_1", id: "call_cleanup_1", name: "read", input: undefined } },
+      { method: "complete", input: { sessionID: "ses_1", id: "call_cleanup_1", output: "ok" } },
+    ])
+  })
+
   it("renders opencode-tools call_mcp_tool normally when bridgedTools is disabled or absent", async () => {
     const tracker = createBridgedCallTracker()
     for (const bridgedTools of [undefined, { enabled: false, tracker }]) {
