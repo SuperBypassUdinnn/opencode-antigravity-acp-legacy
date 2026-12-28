@@ -147,6 +147,14 @@ export class ProfileRuntimeManager {
     return stack !== undefined && stack.runtime.isActive()
   }
 
+  resolveSessionContext(agySessionId: string): { openCodeSessionID: string; isAux: boolean } | undefined {
+    for (const stack of this.stacks.values()) {
+      const ctx = stack.runtime.resolveSessionContext(agySessionId)
+      if (ctx !== undefined) return ctx
+    }
+    return undefined
+  }
+
   /**
    * Resolves the subagent-reporter events journal for the session's bound
    * profile (option 3b). Undefined when the session has no bound profile or

@@ -123,9 +123,10 @@ src/
     │   ├── strict-watch.ts    # Counter-only shim heartbeat watcher for strict mid-session failure diagnostics
     │   ├── shim-core.ts       # Pure PreToolUse/PostToolUse decisions plus heartbeat records
     │   └── shim.ts            # Executable shim entry: stdin JSON in, decision JSON out
-    ├── expose/                    # tool-exposure bridge: capability adapters, V1 allowlist matcher/presets/hard denylist, stdio MCP aggregator (entry-guarded, allowlist from env), bridge entry builder
+    ├── expose/                    # tool-exposure bridge: capability adapters, V1 allowlist matcher/presets/hard denylist, loopback LocalToolBridgeServer, stdio MCP aggregator (entry-guarded, allowlist from env), bridge entry builder
     │   ├── capabilities/          # CapabilityAdapter contract + gamepad-list JSONL client over the gamepadd socket; socket errors report "connect" pre-connect and "call" once connected
     │   ├── allowlist.ts           # HARD_DENYLIST, ALLOWLIST_PRESETS (preset:coding, preset:gui, preset:v1), expandAllowlistTokens, isHardDenylisted, isToolAllowlisted, filterExposedTools
+    │   ├── host-server.ts         # LocalToolBridgeServer (127.0.0.1:0, bearer token), detectSessionToolAPI, createBridgedCallTracker
     │   ├── aggregator.ts          # runAggregator: expose allowlisted capabilities as MCP tools over stdio
     │   └── bridge.ts              # buildBridgeEntry: opencode-tools stdio descriptor with the allowlist baked into env
     ├── settings-service.ts          # SettingsService (list/save/migrate)
@@ -447,6 +448,8 @@ throws, and a failed append or an unusable directory is dropped silently.
 ### 16. Invariant guardrails (tool exposure)
 
 `src/plugin/expose/**` performs no permission handling and registers no native inference surface (`ctx.tool.transform`, `ctx.aisdk`, provider-stream hooks); `session/request_permission` is handled only through the gateway in `src/plugin/acp/runtime.ts`, `AUX_PERMISSIONS_DENY` covers `mcp(*)` for auxiliary sessions, and the aggregator error path fails with a bounded CapabilityError instead of hanging (the I6 guardrail asserts a 9-14 s window under a 15 s vitest timeout). V1 allowlist matching (`src/plugin/expose/allowlist.ts`) enforces empty-list fail-closed exposure (I3), supports exact ids/unambiguous names, `<namespace>:*` wildcards, and presets (`preset:coding`, `preset:gui`, `preset:v1`), ignores uninstalled entries silently, and applies a non-overridable hard denylist (`read`, `write`, `edit`, `patch`, `shell`, `grep`, `glob`, `question`, `todowrite`, `execute`, `file_diff`, `cancel`) blocking core built-in and loop tools even when explicitly listed or matched by wildcard/preset (I1/I2).
+
+Loopback host bridge (`src/plugin/expose/host-server.ts`): `detectSessionToolAPI(session)` fails closed unless `session.tool.execute` and `session.tool.definitions` are both functions. `startLocalToolBridgeServer` binds `127.0.0.1:0` with a 256-bit random hex bearer token verified via `timingSafeEqual` (401 on missing/wrong/wrong-length tokens, 404 on unknown paths, 405 on wrong methods) and never logs tokens, tool arguments, or payloads. `GET /tools/list` returns `{ tools }` filtered by `filterExposedTools`, enriches `subagent` with non-primary/non-hidden entries from `listAgents`, and appends explicitly allowlisted `CAPABILITIES` entries. `POST /tools/call` enforces a 2 MiB JSON body cap (413/400), resolves `meta["antigravity.google/conversation_id"]` across live profile stacks via `ProfileRuntimeManager.resolveSessionContext` and `AcpRuntime.resolveSessionContext` (tracking auxiliary sessions in `auxAgySessionIds`, cleared with `agyToOpenCodeSession` on invalidation/disposal), rejects missing/unknown/auxiliary sessions and non-allowlisted/denylisted tools with 403, executes local capabilities directly, or marks the bounded per-session FIFO `BridgedCallTracker` (cap 64) before calling `sessionTool.execute` and mapping completed/error/thrown outcomes to MCP `{ content, isError }`.
 
 ### 17. Shadow subagent sessions (option 3b)
 

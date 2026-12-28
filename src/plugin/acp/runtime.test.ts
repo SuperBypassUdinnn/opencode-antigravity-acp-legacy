@@ -1870,8 +1870,22 @@ describe("AcpRuntime auxiliary session isolation", () => {
         expect(typeof record.agySessionID).toBe("string")
         expect(typeof record.keyID).toBe("string")
       }
+      expect(runtime.resolveSessionContext(sessionIds[0]!)).toEqual({
+        openCodeSessionID: "ses_multi",
+        isAux: false,
+      })
+      for (const auxId of sessionIds.slice(1)) {
+        expect(runtime.resolveSessionContext(auxId)).toEqual({
+          openCodeSessionID: "ses_multi",
+          isAux: true,
+        })
+      }
+      expect(runtime.resolveSessionContext("unknown-agy-session")).toBeUndefined()
     } finally {
       await runtime.dispose()
+    }
+    for (const id of sessionIds) {
+      expect(runtime.resolveSessionContext(id)).toBeUndefined()
     }
   })
 

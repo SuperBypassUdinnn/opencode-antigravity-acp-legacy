@@ -251,6 +251,9 @@ export class AcpRuntime {
   // agy session id to OpenCode session id, filled when a session is created,
   // loaded, or forked, used to route permission requests to the right session.
   private readonly agyToOpenCodeSession = new Map<string, string>()
+  // Auxiliary agy session ids tracked separately so cross-profile tool-bridge
+  // lookups fail closed for non-primary sessions.
+  private readonly auxAgySessionIds = new Set<string>()
   private readonly spawnProcess: SpawnAcpProcess | undefined
   private readonly mcp: McpCatalog
   private readonly permission: PermissionGateway
@@ -1060,10 +1063,13 @@ export class AcpRuntime {
     this.agyToOpenCodeSession.set(sessionId, input.key.openCodeSessionID)
 
     if (isPrimaryKey(input.key)) {
+      this.auxAgySessionIds.delete(sessionId)
       this.onDiagnostic("debug", "ACP session established", {
         agySessionID: sessionId,
         openCodeSessionID: input.key.openCodeSessionID,
       })
+    } else {
+      this.auxAgySessionIds.add(sessionId)
     }
 
     // Auxiliary turns enforce the S7 tool-free mechanism before any prompt is
@@ -1284,6 +1290,12 @@ export class AcpRuntime {
     }
   }
 
+  resolveSessionContext(agySessionId: string): { openCodeSessionID: string; isAux: boolean } | undefined {
+    const openCodeSessionID = this.agyToOpenCodeSession.get(agySessionId)
+    if (openCodeSessionID === undefined) return undefined
+    return { openCodeSessionID, isAux: this.auxAgySessionIds.has(agySessionId) }
+  }
+
   forgetSession(openCodeSessionID: string, scope: "all" | AcpRequestKind = "all"): void {
     const keys: string[] = []
     if (scope === "all") {
@@ -1337,6 +1349,8 @@ export class AcpRuntime {
       })
     }
     this.sessionOpenCodeIDs.clear()
+    this.agyToOpenCodeSession.clear()
+    this.auxAgySessionIds.clear()
     // Identity-level invalidation drops every agy session of both connections,
     // so no stale load or per-session config tracking may survive it.
     this.clearConnectionState(this.connection)
@@ -1486,6 +1500,8 @@ export class AcpRuntime {
     }
     this.releaseSlot()
     this.releaseAuxiliarySlot()
+    this.agyToOpenCodeSession.clear()
+    this.auxAgySessionIds.clear()
     // The connections (and every agy session they held) are disposed, so drop
     // all per-connection load and config tracking.
     this.clearConnectionState(this.connection)

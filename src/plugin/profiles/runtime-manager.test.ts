@@ -470,3 +470,34 @@ describe("Deid activation wiring", () => {
   })
 })
 
+describe("ProfileRuntimeManager resolveSessionContext", () => {
+  it("returns the first matching session context across live stacks in insertion order without spawning", async () => {
+    const { manager, getSpawnCount } = makeManager()
+    expect(manager.resolveSessionContext("agy_missing")).toBeUndefined()
+
+    const alpha = manager.getStack(stackInfo("alpha", "/state/profiles/alpha/home"))
+    const beta = manager.getStack(stackInfo("beta", "/state/profiles/beta/home"))
+
+    const alphaSpy = vi.spyOn(alpha.runtime, "resolveSessionContext").mockImplementation((id) => {
+      if (id === "agy_primary") return { openCodeSessionID: "ses_alpha", isAux: false }
+      return undefined
+    })
+    const betaSpy = vi.spyOn(beta.runtime, "resolveSessionContext").mockImplementation((id) => {
+      if (id === "agy_aux") return { openCodeSessionID: "ses_beta", isAux: true }
+      if (id === "agy_primary") return { openCodeSessionID: "ses_beta_shadow", isAux: true }
+      return undefined
+    })
+
+    expect(manager.resolveSessionContext("agy_primary")).toEqual({ openCodeSessionID: "ses_alpha", isAux: false })
+    expect(alphaSpy).toHaveBeenCalledWith("agy_primary")
+    expect(betaSpy).not.toHaveBeenCalled()
+
+    expect(manager.resolveSessionContext("agy_aux")).toEqual({ openCodeSessionID: "ses_beta", isAux: true })
+    expect(manager.resolveSessionContext("agy_unknown")).toBeUndefined()
+    expect(getSpawnCount()).toBe(0)
+
+    await manager.dispose()
+    expect(manager.resolveSessionContext("agy_primary")).toBeUndefined()
+  })
+})
+
