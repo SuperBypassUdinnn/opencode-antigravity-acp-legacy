@@ -123,8 +123,9 @@ src/
     │   ├── strict-watch.ts    # Counter-only shim heartbeat watcher for strict mid-session failure diagnostics
     │   ├── shim-core.ts       # Pure PreToolUse/PostToolUse decisions plus heartbeat records
     │   └── shim.ts            # Executable shim entry: stdin JSON in, decision JSON out
-    ├── expose/                    # tool-exposure phase A: capability adapters, stdio MCP aggregator (entry-guarded, allowlist from env), bridge entry builder
+    ├── expose/                    # tool-exposure bridge: capability adapters, V1 allowlist matcher/presets/hard denylist, stdio MCP aggregator (entry-guarded, allowlist from env), bridge entry builder
     │   ├── capabilities/          # CapabilityAdapter contract + gamepad-list JSONL client over the gamepadd socket; socket errors report "connect" pre-connect and "call" once connected
+    │   ├── allowlist.ts           # HARD_DENYLIST, ALLOWLIST_PRESETS (preset:coding, preset:gui, preset:v1), expandAllowlistTokens, isHardDenylisted, isToolAllowlisted, filterExposedTools
     │   ├── aggregator.ts          # runAggregator: expose allowlisted capabilities as MCP tools over stdio
     │   └── bridge.ts              # buildBridgeEntry: opencode-tools stdio descriptor with the allowlist baked into env
     ├── settings-service.ts          # SettingsService (list/save/migrate)
@@ -445,7 +446,7 @@ throws, and a failed append or an unusable directory is dropped silently.
 
 ### 16. Invariant guardrails (tool exposure)
 
-`src/plugin/expose/**` performs no permission handling and registers no native inference surface (`ctx.tool.transform`, `ctx.aisdk`, provider-stream hooks); `session/request_permission` is handled only through the gateway in `src/plugin/acp/runtime.ts`, `AUX_PERMISSIONS_DENY` covers `mcp(*)` for auxiliary sessions, and the aggregator error path fails with a bounded CapabilityError instead of hanging (the I6 guardrail asserts a 9-14 s window under a 15 s vitest timeout).
+`src/plugin/expose/**` performs no permission handling and registers no native inference surface (`ctx.tool.transform`, `ctx.aisdk`, provider-stream hooks); `session/request_permission` is handled only through the gateway in `src/plugin/acp/runtime.ts`, `AUX_PERMISSIONS_DENY` covers `mcp(*)` for auxiliary sessions, and the aggregator error path fails with a bounded CapabilityError instead of hanging (the I6 guardrail asserts a 9-14 s window under a 15 s vitest timeout). V1 allowlist matching (`src/plugin/expose/allowlist.ts`) enforces empty-list fail-closed exposure (I3), supports exact ids/unambiguous names, `<namespace>:*` wildcards, and presets (`preset:coding`, `preset:gui`, `preset:v1`), ignores uninstalled entries silently, and applies a non-overridable hard denylist (`read`, `write`, `edit`, `patch`, `shell`, `grep`, `glob`, `question`, `todowrite`, `execute`, `file_diff`, `cancel`) blocking core built-in and loop tools even when explicitly listed or matched by wildcard/preset (I1/I2).
 
 ### 17. Shadow subagent sessions (option 3b)
 
