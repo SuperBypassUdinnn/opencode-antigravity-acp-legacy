@@ -412,6 +412,9 @@ export const AntigravityV2Plugin = Plugin.define({
       acpDeidMode: acpConfig.acp_deid_mode,
       acpDeidStrictMediaExtensions: acpConfig.acp_deid_strict_media_extensions,
       acpDeidStrictDenyTools: acpConfig.acp_deid_strict_deny_tools,
+      revertCheckpoints: acpConfig.acp_revert_checkpoints,
+      revertMaxForksPerProcess: acpConfig.acp_revert_max_forks_per_process,
+      revertPruneOnRecycle: acpConfig.acp_revert_prune_on_recycle,
       toolExposure: {
         enabled: exposeEnabled,
         allowlist: exposeAllowlist,

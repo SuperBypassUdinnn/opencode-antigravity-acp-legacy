@@ -1,6 +1,6 @@
 // Purpose: Live ACP engine smoke suite that drives the real agy binary through AcpTransport and asserts observable outcomes per check.
 // Data & Logic Flow: each check spawns agy acp, runs a turn or raw JSON-RPC session, parses SSE frames, and reports PASS/FAIL/NOT PERFORMED with evidence paths.
-// Key Components: checkPermissionAllowGrantsExecution, checkSessionReuse, checkMcpMirror, checkQuestionBridge, checkThinking, checkStreaming, checkUsageCacheFrame, checkClientFsNotUsed, checkDeid, checkDeidStrict, main
+// Key Components: checkPermissionAllowGrantsExecution, checkSessionReuse, checkRevertCheckpoint, checkMcpMirror, checkQuestionBridge, checkThinking, checkStreaming, checkUsageCacheFrame, checkClientFsNotUsed, checkDeid, checkDeidStrict, main
 
 /**
  * Live engine smoke suite for the ACP transport.
@@ -33,6 +33,7 @@ import { Writable } from "node:stream"
 import { AcpTransport, type AcpTransportConfig } from "../src/plugin/acp/transport"
 import { SpawnAcpProcess, type AcpProcess } from "../src/plugin/acp/connection"
 import { createOpencodeSessionIdentity } from "../src/plugin/acp/host/opencode-session-identity"
+import { createOpencodeSessionStore } from "../src/plugin/acp/host/opencode-session-store"
 import { createOpencodeMcpCatalog } from "../src/plugin/acp/host/opencode-mcp-catalog"
 import { createOpencodePermissionGateway } from "../src/plugin/acp/host/opencode-permission-gateway"
 import { mapElicitationSchema } from "../src/plugin/acp/elicitation"
@@ -259,6 +260,138 @@ async function checkSessionReuse(): Promise<CheckResult> {
   } catch (error) {
     return {
       name: "session-reuse",
+      status: "NOT PERFORMED",
+      detail: `agy session unavailable: ${String(error)}`,
+    }
+  } finally {
+    await transport.dispose()
+    rmSync(root, { recursive: true, force: true })
+  }
+}
+
+async function checkRevertCheckpoint(): Promise<CheckResult> {
+  if (!existsSync(AGY_PATH)) {
+    return { name: "revert-checkpoint", status: "NOT PERFORMED", detail: `agy not found at ${AGY_PATH}` }
+  }
+  const root = mkdtempSync(join(tmpdir(), "acp-engine-revert-"))
+  const work = join(root, "work")
+  mkdirSync(work, { recursive: true })
+  const kv = new Map<string, unknown>()
+  const store = createOpencodeSessionStore({
+    get: async (k) => kv.get(k),
+    set: async (k, v) => {
+      kv.set(k, JSON.parse(JSON.stringify(v)))
+    },
+    remove: async (k) => {
+      kv.delete(k)
+    },
+  })
+  let restoredCheckpoint = false
+  const transport = new AcpTransport({
+    config: {
+      ...engineConfig(root),
+      revertCheckpoints: 5,
+      revertMaxForksPerProcess: 24,
+      onDiagnostic: (level, message) => {
+        if (level === "warn") console.error(`[engine] warn: ${message}`)
+        if (level === "debug" && message === "ACP: restored revert checkpoint") {
+          restoredCheckpoint = true
+        }
+      },
+    },
+    cwd: work,
+    store,
+  })
+  const extractTextAndUsage = (body: string): { text: string; promptTokens: number } => {
+    let text = ""
+    let promptTokens = 0
+    for (const raw of parseSseFrames(body)) {
+      const frame = raw as {
+        candidates?: Array<{ content?: { parts?: Array<{ text?: string; thought?: boolean }> } }>
+        usageMetadata?: { promptTokenCount?: number }
+      }
+      for (const part of frame.candidates?.[0]?.content?.parts ?? []) {
+        if (part.thought !== true && typeof part.text === "string") text += part.text
+      }
+      if (typeof frame.usageMetadata?.promptTokenCount === "number") {
+        promptTokens = frame.usageMetadata.promptTokenCount
+      }
+    }
+    return { text: text.trim(), promptTokens }
+  }
+  const sendContents = async (contents: Array<{ role: "user" | "model"; parts: Array<{ text: string }> }>) => {
+    const response = await transport.fetch(
+      `https://antigravity-acp.invalid/v1beta/models/${MODEL_ID}:streamGenerateContent`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-opencode-session-id": "ses_revert_cp" },
+        body: JSON.stringify({ contents }),
+      },
+    )
+    return extractTextAndUsage(await response.text())
+  }
+  try {
+    const u1 = { role: "user" as const, parts: [{ text: "Remember ALPHA-111. Do not use any tools. Reply only: OK1" }] }
+    const t1 = await sendContents([u1])
+    const a1 = { role: "model" as const, parts: [{ text: t1.text || "OK1" }] }
+    const recordAfterT1 = await store.load("primary:ses_revert_cp")
+    if (!recordAfterT1) {
+      return { name: "revert-checkpoint", status: "FAIL", detail: "session record missing after turn 1" }
+    }
+
+    const u2 = { role: "user" as const, parts: [{ text: "Remember BRAVO-222. Do not use any tools. Reply only: OK2" }] }
+    await sendContents([u1, a1, u2])
+    const recordAfterT2 = await store.load("primary:ses_revert_cp")
+    if (!recordAfterT2 || (recordAfterT2.checkpoints?.length ?? 0) !== 1) {
+      return {
+        name: "revert-checkpoint",
+        status: "FAIL",
+        detail: `expected 1 persisted checkpoint after turn 2, got ${recordAfterT2?.checkpoints?.length ?? 0}`,
+      }
+    }
+    if (recordAfterT2.agySessionID !== recordAfterT1.agySessionID) {
+      return {
+        name: "revert-checkpoint",
+        status: "FAIL",
+        detail: `expected reverse-fork to keep active session ${recordAfterT1.agySessionID}, got ${recordAfterT2.agySessionID}`,
+      }
+    }
+
+    const u2Alt = {
+      role: "user" as const,
+      parts: [{ text: "Without using any tools, list every code word I gave you so far. Reply only the code words." }],
+    }
+    const t3 = await sendContents([u1, a1, u2Alt])
+    const recordAfterT3 = await store.load("primary:ses_revert_cp")
+    if (!restoredCheckpoint) {
+      return {
+        name: "revert-checkpoint",
+        status: "FAIL",
+        detail: "revert did not emit ACP: restored revert checkpoint diagnostic",
+      }
+    }
+    if (!t3.text.includes("ALPHA-111") || t3.text.includes("BRAVO-222")) {
+      return {
+        name: "revert-checkpoint",
+        status: "FAIL",
+        detail: `unexpected revert branch reply: ${JSON.stringify(t3.text)}`,
+      }
+    }
+    if (!(recordAfterT3?.pendingPruneSessionIDs ?? []).includes(recordAfterT2.agySessionID)) {
+      return {
+        name: "revert-checkpoint",
+        status: "FAIL",
+        detail: `abandoned active session ${recordAfterT2.agySessionID} not queued for prune`,
+      }
+    }
+    return {
+      name: "revert-checkpoint",
+      status: "PASS",
+      detail: `reverse-fork preserved active session, restored checkpoint (${t1.promptTokens} -> ${t3.promptTokens} tokens), and isolated reverted branch`,
+    }
+  } catch (error) {
+    return {
+      name: "revert-checkpoint",
       status: "NOT PERFORMED",
       detail: `agy session unavailable: ${String(error)}`,
     }
@@ -2003,6 +2136,7 @@ function readLatestAgyTrajectoryStep(geminiRoot: string, sessionId?: string): st
 const CHECKS: Record<string, () => Promise<CheckResult>> = {
   permission: checkPermissionAllowGrantsExecution,
   "session-reuse": checkSessionReuse,
+  "revert-checkpoint": checkRevertCheckpoint,
   mcp: checkMcpMirror,
   question: checkQuestionBridge,
   thinking: checkThinking,

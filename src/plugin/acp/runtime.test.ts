@@ -28,10 +28,12 @@ import type { AcpNotice } from "./dialect"
 import { AcpConnection, type SpawnAcpProcess } from "./connection"
 import { createFakeAgy, type FakeAgy } from "./testing/fake-agy"
 import { AcpRuntime } from "./runtime"
+import type { AcpTransportConfig } from "./transport"
 import { mcpSignature } from "./mcp-mirror"
 import { createAuxiliaryToolGuard, AUX_PERMISSIONS_DENY } from "./aux-guard"
 import type { ProfileInfo } from "../profiles/service"
 import { createDeidActivation } from "../deid/activation"
+import { createOpencodeSessionStore } from "./host/opencode-session-store"
 
 const key: AcpSessionKey = { kind: "primary", openCodeSessionID: "ses_1" }
 const modelId = "gemini-4-neon-high"
@@ -186,10 +188,16 @@ function buildRuntime(
       bridgeToken?: string
       isToolPermitted?: (toolName: string) => boolean
     }
+    config?: Partial<AcpTransportConfig>
   }> = {},
 ): AcpRuntime {
   return new AcpRuntime({
-    config: { ...engineConfig(), acp_thought_level: overrides.acpThoughtLevel, onDiagnostic: overrides.onDiagnostic },
+    config: {
+      ...engineConfig(),
+      ...overrides.config,
+      acp_thought_level: overrides.acpThoughtLevel,
+      onDiagnostic: overrides.onDiagnostic,
+    },
     cwd: "/tmp/agy-acp-runtime-test",
     spawnProcess: overrides.spawnProcess ?? (() => fake),
     store: overrides.store ?? memoryStore(),
@@ -3706,6 +3714,602 @@ describe("Dynamic per-turn MCP reload (R8)", () => {
       await runtime.dispose()
       newSessionSpy.mockRestore()
       rmSync(auxGeminiDir, { recursive: true, force: true })
+    }
+  })
+})
+
+describe("AcpRuntime Option A (abort & replay timeout) and Option B (fork checkpoints)", () => {
+  const key: AcpSessionKey = { kind: "primary", openCodeSessionID: "ses_opt_ab" }
+  const modelId = "gemini-4-neon-high"
+  const sink = { onUpdate: (_update: AcpUpdate): void => {} }
+
+  function memoryStore(): { store: SessionStore; data: Map<string, AcpSessionRecord> } {
+    const data = new Map<string, AcpSessionRecord>()
+    return {
+      data,
+      store: {
+        load: vi.fn().mockImplementation(async (id: string) => data.get(id)),
+        save: vi.fn().mockImplementation(async (rec: AcpSessionRecord) => {
+          data.set(rec.keyID, rec)
+        }),
+        remove: vi.fn().mockImplementation(async (id: string) => {
+          data.delete(id)
+        }),
+      },
+    }
+  }
+
+  it("snapshots primary delta turns via reverse-fork to keep active cache warm, restores checkpoints on revert, and queues abandoned ids", async () => {
+    const { store, data } = memoryStore()
+    const uuid0 = "10000000-0000-4000-8000-000000000000"
+    const uuid1 = "10000000-0000-4000-8000-000000000001"
+    const uuid2 = "10000000-0000-4000-8000-000000000002"
+    let forkIdx = 0
+    const forkIds = [uuid1, uuid2]
+    const newSpy = vi.spyOn(AcpConnection.prototype, "newSession").mockResolvedValue({
+      sessionId: uuid0,
+      models: { currentModelId: modelId, availableModels: [] },
+    })
+    const forkSpy = vi.spyOn(AcpConnection.prototype, "forkSession").mockImplementation(async () => ({
+      sessionId: forkIds[forkIdx++] ?? "10000000-0000-4000-8000-000000000099",
+      models: { currentModelId: modelId, availableModels: [] },
+    }))
+    const setModelSpy = vi.spyOn(AcpConnection.prototype, "setModel").mockResolvedValue()
+    const promptSpy = vi.spyOn(AcpConnection.prototype, "prompt").mockResolvedValue({ stopReason: "end_turn" })
+    const { fake } = spawnSpy("pong")
+    const runtime = buildRuntime(fake, { store, config: { revertCheckpoints: 5, revertMaxForksPerProcess: 24 } })
+    try {
+      const u1: GeminiContent = { role: "user", parts: [{ text: "u1" }] }
+      const u2: GeminiContent = { role: "user", parts: [{ text: "u2" }] }
+      const u2Alt: GeminiContent = { role: "user", parts: [{ text: "u2-alt" }] }
+
+      // Turn 1: fresh session (no fork yet).
+      const t1 = await (await runtime.startTurn({ key, modelId, contents: [u1] }, sink)).done
+      expect(t1.sessionId).toBe(uuid0)
+      expect(forkSpy).toHaveBeenCalledTimes(0)
+      expect(setModelSpy).toHaveBeenCalledTimes(1)
+
+      // Turn 2: primary delta -> snapshots uuid0 -> uuid1, keeps active turn on uuid0 (cache warm), skips setModel on snapshot.
+      const t2 = await (await runtime.startTurn({ key, modelId, contents: [u1, u2] }, sink)).done
+      expect(t2.sessionId).toBe(uuid0)
+      expect(forkSpy).toHaveBeenCalledTimes(1)
+      expect(forkSpy.mock.calls[0]?.[0]).toBe(uuid0)
+      expect(setModelSpy).toHaveBeenCalledTimes(1)
+      expect(data.get("primary:ses_opt_ab")?.checkpoints?.map((c) => c.agySessionID)).toEqual([uuid1])
+
+      // Turn 3: revert to [u1] with new follow-up u2Alt -> restores snapshot uuid1, forks uuid1 -> uuid2, queues uuid0.
+      const t3 = await (await runtime.startTurn({ key, modelId, contents: [u1, u2Alt] }, sink)).done
+      expect(t3.sessionId).toBe(uuid2)
+      expect(forkSpy).toHaveBeenCalledTimes(2)
+      expect(forkSpy.mock.calls[1]?.[0]).toBe(uuid1)
+      expect(newSpy).toHaveBeenCalledTimes(1)
+      expect(data.get("primary:ses_opt_ab")?.pendingPruneSessionIDs).toEqual([uuid0])
+      expect(data.get("primary:ses_opt_ab")?.checkpoints?.map((c) => c.agySessionID)).toEqual([uuid1])
+    } finally {
+      await runtime.dispose()
+      newSpy.mockRestore()
+      forkSpy.mockRestore()
+      setModelSpy.mockRestore()
+      promptSpy.mockRestore()
+    }
+  })
+
+  it("includes prior model replies in checkpoint fingerprints so real multi-turn reverts match", async () => {
+    const { store, data } = memoryStore()
+    const uuid0 = "11000000-0000-4000-8000-000000000000"
+    const uuid1 = "11000000-0000-4000-8000-000000000001"
+    const uuid2 = "11000000-0000-4000-8000-000000000002"
+    const uuid3 = "11000000-0000-4000-8000-000000000003"
+    const uuid4 = "11000000-0000-4000-8000-000000000004"
+    let forkIdx = 0
+    const forkIds = [uuid1, uuid2, uuid3, uuid4]
+    const newSpy = vi.spyOn(AcpConnection.prototype, "newSession").mockResolvedValue({
+      sessionId: uuid0,
+      models: { currentModelId: modelId, availableModels: [] },
+    })
+    const forkSpy = vi.spyOn(AcpConnection.prototype, "forkSession").mockImplementation(async () => ({
+      sessionId: forkIds[forkIdx++] ?? "11000000-0000-4000-8000-000000000099",
+      models: { currentModelId: modelId, availableModels: [] },
+    }))
+    const promptSpy = vi.spyOn(AcpConnection.prototype, "prompt").mockResolvedValue({ stopReason: "end_turn" })
+    const { fake } = spawnSpy("pong")
+    const runtime = buildRuntime(fake, { store, config: { revertCheckpoints: 5, revertMaxForksPerProcess: 24 } })
+    try {
+      const u1: GeminiContent = { role: "user", parts: [{ text: "u1" }] }
+      const a1: GeminiContent = { role: "model", parts: [{ text: "a1" }] }
+      const u2: GeminiContent = { role: "user", parts: [{ text: "u2" }] }
+      const a2: GeminiContent = { role: "model", parts: [{ text: "a2" }] }
+      const u3: GeminiContent = { role: "user", parts: [{ text: "u3" }] }
+      const u3Alt: GeminiContent = { role: "user", parts: [{ text: "u3-alt" }] }
+      const u2Alt: GeminiContent = { role: "user", parts: [{ text: "u2-alt" }] }
+
+      // Turn 1: [u1] -> uuid0 (agy replies a1 inside uuid0).
+      const t1 = await (await runtime.startTurn({ key, modelId, contents: [u1] }, sink)).done
+      expect(t1.sessionId).toBe(uuid0)
+
+      // Turn 2: [u1, a1, u2] -> snapshots uuid0 -> uuid1, stays on uuid0, checkpoint[0] covers [u1, a1].
+      const t2 = await (await runtime.startTurn({ key, modelId, contents: [u1, a1, u2] }, sink)).done
+      expect(t2.sessionId).toBe(uuid0)
+      expect(data.get("primary:ses_opt_ab")?.checkpoints?.[0]?.agySessionID).toBe(uuid1)
+      expect(data.get("primary:ses_opt_ab")?.checkpoints?.[0]?.fingerprints).toHaveLength(2)
+
+      // Turn 3: [u1, a1, u2, a2, u3] -> snapshots uuid0 -> uuid2, stays on uuid0, checkpoint[1] covers [u1, a1, u2, a2].
+      const t3 = await (await runtime.startTurn({ key, modelId, contents: [u1, a1, u2, a2, u3] }, sink)).done
+      expect(t3.sessionId).toBe(uuid0)
+      expect(data.get("primary:ses_opt_ab")?.checkpoints?.[1]?.agySessionID).toBe(uuid2)
+      expect(data.get("primary:ses_opt_ab")?.checkpoints?.[1]?.fingerprints).toHaveLength(4)
+
+      // Turn 4: revert u3 -> [u1, a1, u2, a2, u3Alt] hits checkpoint[1] (uuid2 -> uuid3), zero extra newSession.
+      const t4 = await (await runtime.startTurn({ key, modelId, contents: [u1, a1, u2, a2, u3Alt] }, sink)).done
+      expect(t4.sessionId).toBe(uuid3)
+      expect(forkSpy.mock.calls[2]?.[0]).toBe(uuid2)
+      expect(newSpy).toHaveBeenCalledTimes(1)
+
+      // Turn 5: revert u2 -> [u1, a1, u2Alt] hits checkpoint[0] (uuid1 -> uuid4), zero extra newSession.
+      const t5 = await (await runtime.startTurn({ key, modelId, contents: [u1, a1, u2Alt] }, sink)).done
+      expect(t5.sessionId).toBe(uuid4)
+      expect(forkSpy.mock.calls[3]?.[0]).toBe(uuid1)
+      expect(newSpy).toHaveBeenCalledTimes(1)
+      expect(data.get("primary:ses_opt_ab")?.pendingPruneSessionIDs).toEqual(
+        expect.arrayContaining([uuid0, uuid3, uuid2]),
+      )
+    } finally {
+      await runtime.dispose()
+      newSpy.mockRestore()
+      forkSpy.mockRestore()
+      promptSpy.mockRestore()
+    }
+  })
+
+  it("stops checkpoint fingerprint extension before any unseen user message in a delta turn", async () => {
+    const { store, data } = memoryStore()
+    const uuid0 = "12000000-0000-4000-8000-000000000000"
+    const uuid1 = "12000000-0000-4000-8000-000000000001"
+    const newSpy = vi.spyOn(AcpConnection.prototype, "newSession").mockResolvedValue({
+      sessionId: uuid0,
+      models: { currentModelId: modelId, availableModels: [] },
+    })
+    const forkSpy = vi.spyOn(AcpConnection.prototype, "forkSession").mockResolvedValue({
+      sessionId: uuid1,
+      models: { currentModelId: modelId, availableModels: [] },
+    })
+    const promptSpy = vi.spyOn(AcpConnection.prototype, "prompt").mockResolvedValue({ stopReason: "end_turn" })
+    const { fake } = spawnSpy("pong")
+    const runtime = buildRuntime(fake, { store, config: { revertCheckpoints: 5 } })
+    try {
+      const u1: GeminiContent = { role: "user", parts: [{ text: "u1" }] }
+      const a1: GeminiContent = { role: "model", parts: [{ text: "a1" }] }
+      const uExtra: GeminiContent = { role: "user", parts: [{ text: "u-extra" }] }
+      const u2: GeminiContent = { role: "user", parts: [{ text: "u2" }] }
+
+      await (await runtime.startTurn({ key, modelId, contents: [u1] }, sink)).done
+      await (await runtime.startTurn({ key, modelId, contents: [u1, a1, uExtra, u2] }, sink)).done
+      // Must include [u1, a1] only — never unseen uExtra.
+      expect(data.get("primary:ses_opt_ab")?.checkpoints?.[0]?.fingerprints).toHaveLength(2)
+    } finally {
+      await runtime.dispose()
+      newSpy.mockRestore()
+      forkSpy.mockRestore()
+      promptSpy.mockRestore()
+    }
+  })
+
+  it("registers agyToOpenCodeSession before runBoundedReplay sends the prefix prompt", async () => {
+    const { store } = memoryStore()
+    const uuid0 = "13000000-0000-4000-8000-000000000000"
+    const uuid1 = "13000000-0000-4000-8000-000000000001"
+    let call = 0
+    const newSpy = vi.spyOn(AcpConnection.prototype, "newSession").mockImplementation(async () => ({
+      sessionId: call++ === 0 ? uuid0 : uuid1,
+      models: { currentModelId: modelId, availableModels: [] },
+    }))
+    let resolvedDuringReplay: { openCodeSessionID: string; isAux: boolean } | undefined
+    const runtimeRef: { current?: AcpRuntime } = {}
+    const promptSpy = vi.spyOn(AcpConnection.prototype, "prompt").mockImplementation(async (sid) => {
+      if (sid === uuid1 && resolvedDuringReplay === undefined) {
+        resolvedDuringReplay = runtimeRef.current?.resolveSessionContext(sid)
+      }
+      return { stopReason: "end_turn" }
+    })
+    const { fake } = spawnSpy("pong")
+    const runtime = buildRuntime(fake, { store, config: { revertCheckpoints: 0 } })
+    runtimeRef.current = runtime
+    try {
+      const u1: GeminiContent = { role: "user", parts: [{ text: "u1" }] }
+      const u1Alt: GeminiContent = { role: "user", parts: [{ text: "u1-alt" }] }
+      const u2: GeminiContent = { role: "user", parts: [{ text: "u2" }] }
+
+      await (await runtime.startTurn({ key, modelId, contents: [u1] }, sink)).done
+      await (await runtime.startTurn({ key, modelId, contents: [u1Alt, u2] }, sink)).done
+      expect(resolvedDuringReplay).toEqual({ openCodeSessionID: key.openCodeSessionID, isAux: false })
+    } finally {
+      await runtime.dispose()
+      newSpy.mockRestore()
+      promptSpy.mockRestore()
+    }
+  })
+
+  it("fails open when proactive forkSession rejects and continues on active session", async () => {
+    const { store } = memoryStore()
+    const uuid0 = "20000000-0000-4000-8000-000000000000"
+    const newSpy = vi.spyOn(AcpConnection.prototype, "newSession").mockResolvedValue({
+      sessionId: uuid0,
+      models: { currentModelId: modelId, availableModels: [] },
+    })
+    const forkSpy = vi.spyOn(AcpConnection.prototype, "forkSession").mockRejectedValue(new Error("fork boom"))
+    const promptSpy = vi.spyOn(AcpConnection.prototype, "prompt").mockResolvedValue({ stopReason: "end_turn" })
+    const { fake } = spawnSpy("pong")
+    const runtime = buildRuntime(fake, { store, config: { revertCheckpoints: 5 } })
+    try {
+      const u1: GeminiContent = { role: "user", parts: [{ text: "u1" }] }
+      const u2: GeminiContent = { role: "user", parts: [{ text: "u2" }] }
+      await (await runtime.startTurn({ key, modelId, contents: [u1] }, sink)).done
+      const t2 = await (await runtime.startTurn({ key, modelId, contents: [u1, u2] }, sink)).done
+      expect(t2.sessionId).toBe(uuid0)
+      expect(forkSpy).toHaveBeenCalledTimes(1)
+    } finally {
+      await runtime.dispose()
+      newSpy.mockRestore()
+      forkSpy.mockRestore()
+      promptSpy.mockRestore()
+    }
+  })
+
+  it("falls back to replayFresh when restoring a pruned checkpoint returns -32002", async () => {
+    const { store, data } = memoryStore()
+    const u1: GeminiContent = { role: "user", parts: [{ text: "u1" }] }
+    const u2: GeminiContent = { role: "user", parts: [{ text: "u2" }] }
+    const u2Alt: GeminiContent = { role: "user", parts: [{ text: "u2-alt" }] }
+    const prunedId = "30000000-0000-4000-8000-000000000000"
+    const tipId = "30000000-0000-4000-8000-000000000001"
+    const freshId = "30000000-0000-4000-8000-000000000002"
+    data.set("primary:ses_opt_ab", {
+      v: 1,
+      keyID: "primary:ses_opt_ab",
+      openCodeSessionID: "ses_opt_ab",
+      agySessionID: tipId,
+      modelID: modelId,
+      fingerprints: [contentFingerprint(u1), contentFingerprint(u2)],
+      fingerprintVersion: 2,
+      checkpoints: [
+        { agySessionID: prunedId, fingerprints: [contentFingerprint(u1)], fingerprintVersion: 2 },
+      ],
+      mcpServers: [],
+      mcpSignature: "",
+      updatedAt: new Date().toISOString(),
+    })
+    const loadSpy = vi.spyOn(AcpConnection.prototype, "loadSession").mockRejectedValueOnce(
+      new Error("agy error -32002: Session not found"),
+    )
+    const newSpy = vi.spyOn(AcpConnection.prototype, "newSession").mockResolvedValue({
+      sessionId: freshId,
+      models: { currentModelId: modelId, availableModels: [] },
+    })
+    const promptSpy = vi.spyOn(AcpConnection.prototype, "prompt").mockResolvedValue({ stopReason: "end_turn" })
+    const { fake } = spawnSpy("pong")
+    const runtime = buildRuntime(fake, { store, config: { revertCheckpoints: 5 } })
+    try {
+      const outcome = await (await runtime.startTurn({ key, modelId, contents: [u1, u2Alt] }, sink)).done
+      expect(loadSpy).toHaveBeenCalledTimes(1)
+      expect(newSpy).toHaveBeenCalledTimes(1)
+      expect(outcome.sessionId).toBe(freshId)
+    } finally {
+      await runtime.dispose()
+      loadSpy.mockRestore()
+      newSpy.mockRestore()
+      promptSpy.mockRestore()
+    }
+  })
+
+  it("cancels active prompt on AbortSignal and skips queued turns aborted before dispatch", async () => {
+    const cancelSpy = vi.spyOn(AcpConnection.prototype, "cancelSession")
+    let resolveFirst!: (val: { stopReason: "end_turn" }) => void
+    const promptSpy = vi.spyOn(AcpConnection.prototype, "prompt").mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveFirst = resolve
+        }),
+    )
+    const { fake } = spawnSpy("pong")
+    const runtime = buildRuntime(fake)
+    try {
+      const c1 = new AbortController()
+      const h1 = await runtime.startTurn(
+        { key, modelId, contents: [{ role: "user", parts: [{ text: "first" }] }], signal: c1.signal },
+        sink,
+      )
+      const c2 = new AbortController()
+      const p2 = runtime.startTurn(
+        { key, modelId, contents: [{ role: "user", parts: [{ text: "second" }] }], signal: c2.signal },
+        sink,
+      )
+      c1.abort()
+      c2.abort()
+      expect(cancelSpy).toHaveBeenCalledTimes(1)
+      // Calling handle.cancel() again stays idempotent.
+      h1.cancel?.()
+      expect(cancelSpy).toHaveBeenCalledTimes(1)
+      resolveFirst({ stopReason: "end_turn" })
+      await h1.done
+      await expect(p2).rejects.toThrow("ACP request aborted")
+      expect(promptSpy).toHaveBeenCalledTimes(1)
+    } finally {
+      await runtime.dispose()
+      cancelSpy.mockRestore()
+      promptSpy.mockRestore()
+    }
+  })
+
+  it("recycles idle primary child at revertMaxForksPerProcess and prunes only expired UUIDs when opt-in is enabled", async () => {
+    const geminiDir = mkdtempSync(join(tmpdir(), "agy-prune-optin-"))
+    const convDir = join(geminiDir, "antigravity-cli", "conversations")
+    mkdirSync(convDir, { recursive: true })
+    const expiredId = "40000000-0000-4000-8000-000000000001"
+    const activeId = "40000000-0000-4000-8000-000000000002"
+    const forkId = "40000000-0000-4000-8000-000000000003"
+    const expiredDb = join(convDir, `${expiredId}.db`)
+    const expiredWal = `${expiredDb}-wal`
+    const activeDb = join(convDir, `${activeId}.db`)
+    writeFileSync(expiredDb, "expired")
+    writeFileSync(expiredWal, "wal")
+    writeFileSync(activeDb, "active")
+
+    const { store, data } = memoryStore()
+    const u1: GeminiContent = { role: "user", parts: [{ text: "u1" }] }
+    const u2: GeminiContent = { role: "user", parts: [{ text: "u2" }] }
+    data.set("primary:ses_opt_ab", {
+      v: 1,
+      keyID: "primary:ses_opt_ab",
+      openCodeSessionID: "ses_opt_ab",
+      agySessionID: activeId,
+      modelID: modelId,
+      fingerprints: [contentFingerprint(u1)],
+      fingerprintVersion: 2,
+      pendingPruneSessionIDs: [expiredId, "../escape-attempt"],
+      mcpServers: [],
+      mcpSignature: "",
+      updatedAt: new Date().toISOString(),
+    })
+
+    const loadSpy = vi.spyOn(AcpConnection.prototype, "loadSession").mockResolvedValue({
+      sessionId: activeId,
+      models: { currentModelId: modelId, availableModels: [] },
+    })
+    const forkSpy = vi.spyOn(AcpConnection.prototype, "forkSession").mockResolvedValue({
+      sessionId: forkId,
+      models: { currentModelId: modelId, availableModels: [] },
+    })
+    const promptSpy = vi.spyOn(AcpConnection.prototype, "prompt").mockResolvedValue({ stopReason: "end_turn" })
+    const { fake } = spawnSpy("pong")
+    const runtime = buildRuntime(fake, {
+      store,
+      config: {
+        mcpScope: "custom",
+        geminiDir,
+        revertCheckpoints: 5,
+        revertMaxForksPerProcess: 1,
+        revertPruneOnRecycle: true,
+      },
+    })
+    try {
+      await (await runtime.startTurn({ key, modelId, contents: [u1, u2] }, sink)).done
+      // Wait one microtask tick for recyclePrimaryConnection() to finish closing and pruning.
+      await new Promise((resolve) => setTimeout(resolve, 25))
+      expect(existsSync(expiredDb)).toBe(false)
+      expect(existsSync(expiredWal)).toBe(false)
+      expect(existsSync(activeDb)).toBe(true)
+    } finally {
+      await runtime.dispose()
+      loadSpy.mockRestore()
+      forkSpy.mockRestore()
+      promptSpy.mockRestore()
+      rmSync(geminiDir, { recursive: true, force: true })
+    }
+  })
+
+  it("leaves expired checkpoint db files untouched when revertPruneOnRecycle is false", async () => {
+    const geminiDir = mkdtempSync(join(tmpdir(), "agy-prune-off-"))
+    const convDir = join(geminiDir, "antigravity-cli", "conversations")
+    mkdirSync(convDir, { recursive: true })
+    const expiredId = "50000000-0000-4000-8000-000000000001"
+    const activeId = "50000000-0000-4000-8000-000000000002"
+    const forkId = "50000000-0000-4000-8000-000000000003"
+    const expiredDb = join(convDir, `${expiredId}.db`)
+    writeFileSync(expiredDb, "expired")
+
+    const { store, data } = memoryStore()
+    const u1: GeminiContent = { role: "user", parts: [{ text: "u1" }] }
+    const u2: GeminiContent = { role: "user", parts: [{ text: "u2" }] }
+    data.set("primary:ses_opt_ab", {
+      v: 1,
+      keyID: "primary:ses_opt_ab",
+      openCodeSessionID: "ses_opt_ab",
+      agySessionID: activeId,
+      modelID: modelId,
+      fingerprints: [contentFingerprint(u1)],
+      fingerprintVersion: 2,
+      pendingPruneSessionIDs: [expiredId],
+      mcpServers: [],
+      mcpSignature: "",
+      updatedAt: new Date().toISOString(),
+    })
+
+    const loadSpy = vi.spyOn(AcpConnection.prototype, "loadSession").mockResolvedValue({
+      sessionId: activeId,
+      models: { currentModelId: modelId, availableModels: [] },
+    })
+    const forkSpy = vi.spyOn(AcpConnection.prototype, "forkSession").mockResolvedValue({
+      sessionId: forkId,
+      models: { currentModelId: modelId, availableModels: [] },
+    })
+    const promptSpy = vi.spyOn(AcpConnection.prototype, "prompt").mockResolvedValue({ stopReason: "end_turn" })
+    const { fake } = spawnSpy("pong")
+    const runtime = buildRuntime(fake, {
+      store,
+      config: {
+        mcpScope: "custom",
+        geminiDir,
+        revertCheckpoints: 5,
+        revertMaxForksPerProcess: 1,
+        revertPruneOnRecycle: false,
+      },
+    })
+    try {
+      await (await runtime.startTurn({ key, modelId, contents: [u1, u2] }, sink)).done
+      await new Promise((resolve) => setTimeout(resolve, 25))
+      expect(existsSync(expiredDb)).toBe(true)
+    } finally {
+      await runtime.dispose()
+      loadSpy.mockRestore()
+      forkSpy.mockRestore()
+      promptSpy.mockRestore()
+      rmSync(geminiDir, { recursive: true, force: true })
+    }
+  })
+
+  it("restores checkpoints across createOpencodeSessionStore round-trips instead of dropping them on load", async () => {
+    const kv = new Map<string, unknown>()
+    const store = createOpencodeSessionStore({
+      get: async (k) => kv.get(k),
+      set: async (k, v) => {
+        kv.set(k, JSON.parse(JSON.stringify(v)))
+      },
+      remove: async (k) => {
+        kv.delete(k)
+      },
+    })
+    const uuid0 = "70000000-0000-4000-8000-000000000000"
+    const uuid1 = "70000000-0000-4000-8000-000000000001"
+    const uuid2 = "70000000-0000-4000-8000-000000000002"
+    let forkIdx = 0
+    const forkIds = [uuid1, uuid2]
+    const newSpy = vi.spyOn(AcpConnection.prototype, "newSession").mockResolvedValue({
+      sessionId: uuid0,
+      models: { currentModelId: modelId, availableModels: [] },
+    })
+    const forkSpy = vi.spyOn(AcpConnection.prototype, "forkSession").mockImplementation(async () => ({
+      sessionId: forkIds[forkIdx++] ?? "70000000-0000-4000-8000-000000000099",
+      models: { currentModelId: modelId, availableModels: [] },
+    }))
+    const promptSpy = vi.spyOn(AcpConnection.prototype, "prompt").mockResolvedValue({ stopReason: "end_turn" })
+    const { fake } = spawnSpy("pong")
+    const runtime = buildRuntime(fake, { store, config: { revertCheckpoints: 5 } })
+    try {
+      const u1: GeminiContent = { role: "user", parts: [{ text: "u1" }] }
+      const a1: GeminiContent = { role: "model", parts: [{ text: "a1" }] }
+      const u2: GeminiContent = { role: "user", parts: [{ text: "u2" }] }
+      const u2Alt: GeminiContent = { role: "user", parts: [{ text: "u2-alt" }] }
+
+      await (await runtime.startTurn({ key, modelId, contents: [u1] }, sink)).done
+      const t2 = await (await runtime.startTurn({ key, modelId, contents: [u1, a1, u2] }, sink)).done
+      expect(t2.sessionId).toBe(uuid0)
+      const persistedAfterT2 = await store.load("primary:ses_opt_ab")
+      expect(persistedAfterT2?.checkpoints?.map((c) => c.agySessionID)).toEqual([uuid1])
+
+      // Turn 3 reverts after store.load() decodes the persisted JSON record.
+      const t3 = await (await runtime.startTurn({ key, modelId, contents: [u1, a1, u2Alt] }, sink)).done
+      expect(t3.sessionId).toBe(uuid2)
+      expect(newSpy).toHaveBeenCalledTimes(1)
+      expect(forkSpy).toHaveBeenCalledTimes(2)
+      expect(forkSpy.mock.calls[1]?.[0]).toBe(uuid1)
+      const persistedAfterT3 = await store.load("primary:ses_opt_ab")
+      expect(persistedAfterT3?.pendingPruneSessionIDs).toEqual([uuid0])
+    } finally {
+      await runtime.dispose()
+      newSpy.mockRestore()
+      forkSpy.mockRestore()
+      promptSpy.mockRestore()
+    }
+  })
+
+  it("aborts and cancels a stalled replayFresh prefix prompt when signal aborts", async () => {
+    const { store, data } = memoryStore()
+    const u1: GeminiContent = { role: "user", parts: [{ text: "u1" }] }
+    const u2: GeminiContent = { role: "user", parts: [{ text: "u2" }] }
+    const u2Alt: GeminiContent = { role: "user", parts: [{ text: "u2-alt" }] }
+    data.set("primary:ses_opt_ab", {
+      v: 1,
+      keyID: "primary:ses_opt_ab",
+      openCodeSessionID: "ses_opt_ab",
+      agySessionID: "60000000-0000-4000-8000-000000000001",
+      modelID: modelId,
+      fingerprints: [contentFingerprint(u1), contentFingerprint(u2)],
+      fingerprintVersion: 2,
+      mcpServers: [],
+      mcpSignature: "",
+      updatedAt: new Date().toISOString(),
+    })
+    const newSpy = vi.spyOn(AcpConnection.prototype, "newSession").mockResolvedValue({
+      sessionId: "60000000-0000-4000-8000-000000000002",
+      models: { currentModelId: modelId, availableModels: [] },
+    })
+    const cancelSpy = vi.spyOn(AcpConnection.prototype, "cancelSession")
+    const promptSpy = vi.spyOn(AcpConnection.prototype, "prompt").mockImplementation(
+      () => new Promise(() => {}),
+    )
+    const { fake } = spawnSpy("pong")
+    const runtime = buildRuntime(fake, { store, config: { revertCheckpoints: 0 } })
+    try {
+      const controller = new AbortController()
+      const turnPromise = runtime.startTurn(
+        { key, modelId, contents: [u1, u2Alt], signal: controller.signal },
+        sink,
+      )
+      await new Promise((resolve) => setTimeout(resolve, 15))
+      controller.abort()
+      await expect(turnPromise).rejects.toThrow("ACP replay aborted")
+      expect(cancelSpy).toHaveBeenCalledTimes(1)
+    } finally {
+      await runtime.dispose()
+      newSpy.mockRestore()
+      cancelSpy.mockRestore()
+      promptSpy.mockRestore()
+    }
+  })
+
+  it("times out and cancels a stalled replayFresh prefix prompt at REPLAY_TIMEOUT_MS", async () => {
+    vi.useFakeTimers()
+    const { store, data } = memoryStore()
+    const u1: GeminiContent = { role: "user", parts: [{ text: "u1" }] }
+    const u2: GeminiContent = { role: "user", parts: [{ text: "u2" }] }
+    const u2Alt: GeminiContent = { role: "user", parts: [{ text: "u2-alt" }] }
+    data.set("primary:ses_opt_ab", {
+      v: 1,
+      keyID: "primary:ses_opt_ab",
+      openCodeSessionID: "ses_opt_ab",
+      agySessionID: "61000000-0000-4000-8000-000000000001",
+      modelID: modelId,
+      fingerprints: [contentFingerprint(u1), contentFingerprint(u2)],
+      fingerprintVersion: 2,
+      mcpServers: [],
+      mcpSignature: "",
+      updatedAt: new Date().toISOString(),
+    })
+    const newSpy = vi.spyOn(AcpConnection.prototype, "newSession").mockResolvedValue({
+      sessionId: "61000000-0000-4000-8000-000000000002",
+      models: { currentModelId: modelId, availableModels: [] },
+    })
+    const cancelSpy = vi.spyOn(AcpConnection.prototype, "cancelSession")
+    const promptSpy = vi.spyOn(AcpConnection.prototype, "prompt").mockImplementation(
+      () => new Promise(() => {}),
+    )
+    const { fake } = spawnSpy("pong")
+    const runtime = buildRuntime(fake, { store, config: { revertCheckpoints: 0 } })
+    try {
+      const turnPromise = runtime.startTurn(
+        { key, modelId, contents: [u1, u2Alt] },
+        sink,
+      )
+      const assertion = expect(turnPromise).rejects.toThrow("ACP replay timed out after 60000ms")
+      await vi.advanceTimersByTimeAsync(60_000)
+      await assertion
+      expect(cancelSpy).toHaveBeenCalledTimes(1)
+    } finally {
+      await runtime.dispose()
+      newSpy.mockRestore()
+      cancelSpy.mockRestore()
+      promptSpy.mockRestore()
+      vi.useRealTimers()
     }
   })
 })

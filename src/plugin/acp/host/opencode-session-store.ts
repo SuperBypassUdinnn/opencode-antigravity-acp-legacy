@@ -2,7 +2,7 @@
 // Data & Logic Flow: save, load, and readRecord key by keyID under the namespace prefix; load falls back to the legacy unkeyed path, re-saves keyed, removes the legacy path; invalid versions are ignored.
 // Key Components: createOpencodeSessionStore, OpencodeStorage, AcpSessionRecord, decodeRecord, legacy migration, ACP_SESSION_STORAGE_PREFIX.
 
-import type { AcpSessionRecord, SessionStore } from "../ports"
+import type { AcpCheckpoint, AcpSessionRecord, SessionStore } from "../ports"
 
 /**
  * Storage key prefix for persisted ACP session records, scoped by namespace so
@@ -16,6 +16,30 @@ export interface OpencodeStorage {
   remove(key: string): Promise<void>
 }
 
+function decodeCheckpoints(raw: unknown): AcpCheckpoint[] | undefined {
+  if (!Array.isArray(raw)) return undefined
+  const checkpoints: AcpCheckpoint[] = []
+  for (const item of raw) {
+    if (!item || typeof item !== "object") continue
+    const cp = item as Partial<AcpCheckpoint>
+    if (typeof cp.agySessionID !== "string" || !Array.isArray(cp.fingerprints)) continue
+    checkpoints.push({
+      agySessionID: cp.agySessionID,
+      fingerprints: cp.fingerprints.filter((entry): entry is string => typeof entry === "string"),
+      ...(cp.fingerprintVersion === 1 || cp.fingerprintVersion === 2
+        ? { fingerprintVersion: cp.fingerprintVersion }
+        : {}),
+    })
+  }
+  return checkpoints.length > 0 ? checkpoints : undefined
+}
+
+function decodePendingPruneSessionIDs(raw: unknown): string[] | undefined {
+  if (!Array.isArray(raw)) return undefined
+  const ids = raw.filter((id): id is string => typeof id === "string" && id.length > 0)
+  return ids.length > 0 ? ids : undefined
+}
+
 /** Decode a stored record, re-keying it to `keyID` and recording `openCodeSessionID`. */
 function decodeRecord(
   raw: unknown,
@@ -25,6 +49,8 @@ function decodeRecord(
   const record = raw as Partial<AcpSessionRecord>
   if (record.v !== 1) return undefined
   if (typeof record.agySessionID !== "string") return undefined
+  const checkpoints = decodeCheckpoints(record.checkpoints)
+  const pendingPruneSessionIDs = decodePendingPruneSessionIDs(record.pendingPruneSessionIDs)
   return {
     v: 1,
     keyID: record.keyID ?? keyID,
@@ -35,6 +61,8 @@ function decodeRecord(
     ...(record.fingerprintVersion === 1 || record.fingerprintVersion === 2
       ? { fingerprintVersion: record.fingerprintVersion }
       : {}),
+    ...(checkpoints !== undefined ? { checkpoints } : {}),
+    ...(pendingPruneSessionIDs !== undefined ? { pendingPruneSessionIDs } : {}),
     mcpServers: Array.isArray(record.mcpServers) ? record.mcpServers : [],
     mcpSignature: record.mcpSignature ?? "",
     updatedAt: record.updatedAt ?? new Date(0).toISOString(),

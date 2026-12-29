@@ -1971,3 +1971,39 @@ describe("AcpTransport auxRequests skip", () => {
     }
   })
 })
+
+describe("AcpTransport abort propagation (Option A)", () => {
+  it("forwards stream cancellation to runtime handle.cancel exactly once", async () => {
+    const cancelSpy = vi.fn()
+    const fakeRuntime = {
+      startTurn: vi.fn().mockResolvedValue({
+        done: new Promise(() => {}),
+        cancel: cancelSpy,
+      }),
+      recordVerifiedWindow: vi.fn().mockResolvedValue(undefined),
+      dispose: vi.fn().mockResolvedValue(undefined),
+    }
+    const transport = new AcpTransport({
+      config: { ...spawnOpts(), idleMs: 5000, permissionFallback: "deny" },
+      cwd: "/tmp/agy-acp-transport-abort-test",
+      runtime: fakeRuntime as unknown as import("./runtime").AcpRuntime,
+    })
+    const controller = new AbortController()
+    const res = await transport.fetch(
+      "https://antigravity-acp.invalid/v1beta/models/gemini-4-neon-high:streamGenerateContent?alt=sse",
+      {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-opencode-session-id": "ses_abort",
+        },
+        body: JSON.stringify({ contents: contents("hello") }),
+        signal: controller.signal,
+      },
+    )
+    expect(fakeRuntime.startTurn.mock.calls[0]?.[0]?.signal).toBe(controller.signal)
+    await res.body?.cancel()
+    expect(cancelSpy).toHaveBeenCalledTimes(1)
+    await transport.dispose()
+  })
+})

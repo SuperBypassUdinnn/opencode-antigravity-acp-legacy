@@ -170,6 +170,10 @@ export class SseSynthesizer {
   // usage_update was attributed to this turn; wired by the transport to the
   // runtime's per-model storage (spec 7.1.1).
   private onVerifiedWindow?: (modelId: string, window: VerifiedWindow) => void
+  // Invoked once when the SSE stream consumer cancels so the runtime can emit
+  // `session/cancel` and release the session queue promptly.
+  private onCancel?: () => void
+  private cancelNotified = false
 
   constructor(opts: {
     modelId: string
@@ -201,6 +205,10 @@ export class SseSynthesizer {
      * content frames before the FIFO barrier opens. Defaults to 250 ms.
      */
     toolStartBarrierTimeoutMs?: number
+    /**
+     * Invoked once when the consumer cancels the SSE stream.
+     */
+    onCancel?: () => void
   }) {
     this.modelId = opts.modelId
     this.promptEstimateTokens = opts.promptEstimateTokens
@@ -209,6 +217,7 @@ export class SseSynthesizer {
     this.onToolObservation = opts.onToolObservation
     this.onVerifiedWindow = opts.onVerifiedWindow
     this.toolStartBarrierTimeoutMs = opts.toolStartBarrierTimeoutMs ?? DEFAULT_TOOL_START_BARRIER_TIMEOUT_MS
+    this.onCancel = opts.onCancel
   }
 
   start(): void {
@@ -647,6 +656,10 @@ export class SseSynthesizer {
         self.deferredQueue = []
         self.resolveFlushWaiters()
         self.controller = null
+        if (!self.cancelNotified) {
+          self.cancelNotified = true
+          self.onCancel?.()
+        }
       },
     })
   }

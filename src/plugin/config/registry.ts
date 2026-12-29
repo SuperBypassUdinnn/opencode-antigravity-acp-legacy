@@ -71,6 +71,9 @@ const acpThoughtLevelSchema = z.enum(["low", "medium", "high", "xhigh"]).optiona
 const acpToolNarrationSchema = z.enum(["summary", "full", "off"]).default("summary");
 const acpDeidIntegrationSchema = z.boolean().default(true);
 const acpSubagentShadowSessionsSchema = z.boolean().default(true);
+const acpRevertCheckpointsSchema = z.number().int().min(0).max(20).default(5);
+const acpRevertMaxForksPerProcessSchema = z.number().int().min(5).max(100).default(24);
+const acpRevertPruneOnRecycleSchema = z.boolean().default(false);
 const acpDeidModeSchema = z.enum(["partial", "strict"]).default("partial");
 const acpDeidStrictMediaExtensionsSchema = z.array(z.string()).default([...DEFAULT_STRICT_MEDIA_EXTENSIONS]);
 const acpDeidStrictDenyToolsSchema = z.array(z.string()).default([]);
@@ -108,6 +111,9 @@ export const AntigravityConfigSchema = z.object({
   acp_tool_expose: acpToolExposeSchema,
   acp_tool_expose_allowlist: acpToolExposeAllowlistSchema,
   acp_subagent_shadow_sessions: acpSubagentShadowSessionsSchema,
+  acp_revert_checkpoints: acpRevertCheckpointsSchema,
+  acp_revert_max_forks_per_process: acpRevertMaxForksPerProcessSchema,
+  acp_revert_prune_on_recycle: acpRevertPruneOnRecycleSchema,
   debug: debugSchema,
 });
 
@@ -412,6 +418,39 @@ export const SETTINGS: readonly SettingDefinition[] = [
     since: "1.6.4",
     scope: "both",
     description: "Mirror agy invoke_subagent tool calls into read-only shadow OpenCode child sessions (metadata source subagent) and correlate the child conversation id and final report through the provisioned subagent-reporter hook bundle. Set false to disable shadow sessions and reporter provisioning.",
+  },
+  {
+    key: "acp_revert_checkpoints",
+    schema: acpRevertCheckpointsSchema,
+    defaultValue: 5,
+    channel: "acp-config",
+    applies: "turn",
+    status: "verified",
+    since: "1.6.4",
+    scope: "both",
+    description: "Maximum frozen user-turn agy session checkpoints retained per primary session via proactive session/fork so reverts keep full context occupancy without replayFresh. Set 0 to disable proactive checkpointing and rely on replayFresh only.",
+  },
+  {
+    key: "acp_revert_max_forks_per_process",
+    schema: acpRevertMaxForksPerProcessSchema,
+    defaultValue: 24,
+    channel: "acp-config",
+    applies: "turn",
+    status: "verified",
+    since: "1.6.4",
+    scope: "both",
+    description: "Recycle the idle primary agy acp child once this many proactive session/fork calls have been issued on that process, bounding agy 1.6.4 SQLite FD and RSS retention across forks.",
+  },
+  {
+    key: "acp_revert_prune_on_recycle",
+    schema: acpRevertPruneOnRecycleSchema,
+    defaultValue: false,
+    channel: "acp-config",
+    applies: "turn",
+    status: "verified",
+    since: "1.6.4",
+    scope: "both",
+    description: "Opt-in cleanup: after closing or recycling the idle primary agy child, unlink conversation .db/-wal/-shm files for expired or abandoned revert checkpoints. Fail-open; disabled by default to stay strictly inside ACP RPC boundaries.",
   },
   {
     key: "debug",

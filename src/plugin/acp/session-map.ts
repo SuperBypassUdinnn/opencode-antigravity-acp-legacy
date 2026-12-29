@@ -308,22 +308,54 @@ export function geminiPartsToAcpBlocks(parts: GeminiPart[]): AcpContentBlock[] {
   return blocks
 }
 
+export interface AcpSessionCheckpoint {
+  agySessionID: string
+  fingerprints: string[]
+  fingerprintVersion?: FingerprintVersion
+}
+
 export interface MappedSession {
   agySessionId: string
   fingerprints: string[]
   modelId: string
   /** Fingerprint formula the stored arrays were computed with (1 = legacy text/image only, 2 = includes tool parts). */
   fingerprintVersion?: FingerprintVersion
+  /** Frozen prior user-turn agy session checkpoints ordered oldest to newest. */
+  checkpoints?: AcpSessionCheckpoint[]
+  /** Evicted/abandoned checkpoint session ids awaiting opt-in prune on recycle. */
+  pendingPruneSessionIDs?: string[]
 }
 
-function fingerprintForVersion(version: FingerprintVersion | undefined): (c: GeminiContent) => string {
+export function fingerprintForVersion(version: FingerprintVersion | undefined): (c: GeminiContent) => string {
   return version === 1 ? legacyContentFingerprint : contentFingerprint
 }
 
 export type TurnPlan =
   | { kind: "delta"; promptBlocks: AcpContentBlock[]; sentCount: number }
+  | {
+      kind: "restoreCheckpoint"
+      agySessionId: string
+      checkpointIndex: number
+      promptBlocks: AcpContentBlock[]
+      sentCount: number
+      fingerprintVersion?: FingerprintVersion
+    }
   | { kind: "replayFresh"; promptBlocks: AcpContentBlock[]; prefixBlocks: AcpContentBlock[] }
   | { kind: "freshCompaction"; promptBlocks: AcpContentBlock[] }
+
+function checkpointsMatchPrefix(
+  checkpoint: AcpSessionCheckpoint,
+  prefixContents: GeminiContent[],
+  defaultVersion: FingerprintVersion | undefined,
+): boolean {
+  if (checkpoint.fingerprints.length !== prefixContents.length) return false
+  const fp = fingerprintForVersion(checkpoint.fingerprintVersion ?? defaultVersion)
+  for (let i = 0; i < prefixContents.length; i++) {
+    const item = prefixContents[i]
+    if (item === undefined || fp(item) !== checkpoint.fingerprints[i]) return false
+  }
+  return true
+}
 
 export class AcpSessionMap {
   private readonly sessions = new Map<string, MappedSession>()
@@ -359,37 +391,110 @@ export class AcpSessionMap {
       }
     }
 
-    // Any divergence, revert, regenerate, or truncation (lcp < stored.length
-    // or contents.length <= lcp) -> replayFresh with a fresh session/new and
-    // bounded surviving prefix. Never use session/fork here: ACP session/fork
-    // has no truncation index and leaks reverted turns from the old tip.
+    // Check frozen user-turn checkpoints newest-to-oldest for an exact prefix
+    // match so reverts keep full agy context occupancy instead of falling back
+    // to bounded 16 KB replayFresh.
     const last = contents[contents.length - 1]
+    const prefixContents = contents.slice(0, -1)
+    const checkpoints = mapped.checkpoints ?? []
+    for (let i = checkpoints.length - 1; i >= 0; i--) {
+      const cp = checkpoints[i]
+      if (cp === undefined) continue
+      if (checkpointsMatchPrefix(cp, prefixContents, mapped.fingerprintVersion)) {
+        return {
+          kind: "restoreCheckpoint",
+          agySessionId: cp.agySessionID,
+          checkpointIndex: i,
+          promptBlocks: last ? geminiPartsToAcpBlocks(last.parts) : [],
+          sentCount: cp.fingerprints.length,
+          ...(cp.fingerprintVersion !== undefined
+            ? { fingerprintVersion: cp.fingerprintVersion }
+            : {}),
+        }
+      }
+    }
+
+    // Any divergence, revert, regenerate, or truncation without a matching
+    // checkpoint -> replayFresh with a fresh session/new and bounded surviving
+    // prefix. Never use session/fork here: ACP session/fork has no truncation
+    // index and leaks reverted turns from the old tip.
     return {
       kind: "replayFresh",
-      prefixBlocks: boundedPrefixBlocks(geminiPartsToAcpBlocks(partsOf(contents.slice(0, -1)))),
+      prefixBlocks: boundedPrefixBlocks(geminiPartsToAcpBlocks(partsOf(prefixContents))),
       promptBlocks: last ? geminiPartsToAcpBlocks(last.parts) : [],
     }
   }
 
-  commitDelta(key: string, mapped: MappedSession, newTail: GeminiContent[]): void {
+  commitDelta(
+    key: string,
+    mapped: MappedSession,
+    newTail: GeminiContent[],
+    nextState?: {
+      agySessionId?: string
+      checkpoints?: AcpSessionCheckpoint[]
+      pendingPruneSessionIDs?: string[]
+    },
+  ): void {
     // Advance stored fingerprints by the newly-sent tail using the session's
     // existing fingerprint formula so the next delta re-sends only truly-new
     // messages (spec 5.4). Without this, already-sent messages would be
     // re-appended into the live agy session on every turn.
     const fp = fingerprintForVersion(mapped.fingerprintVersion)
+    const checkpoints = nextState?.checkpoints ?? mapped.checkpoints
+    const pendingPrune = nextState?.pendingPruneSessionIDs ?? mapped.pendingPruneSessionIDs
     this.sessions.set(key, {
       ...mapped,
+      ...(nextState?.agySessionId !== undefined ? { agySessionId: nextState.agySessionId } : {}),
       fingerprints: [...mapped.fingerprints, ...newTail.map(fp)],
+      ...(checkpoints !== undefined ? { checkpoints: checkpoints.map((cp) => ({ ...cp, fingerprints: [...cp.fingerprints] })) } : {}),
+      ...(pendingPrune !== undefined ? { pendingPruneSessionIDs: [...pendingPrune] } : {}),
     })
   }
 
-  commitFresh(key: string, agySessionId: string, modelId: string, contents: GeminiContent[]): void {
+  commitFresh(
+    key: string,
+    agySessionId: string,
+    modelId: string,
+    contents: GeminiContent[],
+    nextState?: {
+      checkpoints?: AcpSessionCheckpoint[]
+      pendingPruneSessionIDs?: string[]
+    },
+  ): void {
     this.sessions.set(key, {
       agySessionId,
       fingerprints: contents.map(contentFingerprint),
       modelId,
       fingerprintVersion: 2,
+      ...(nextState?.checkpoints !== undefined
+        ? { checkpoints: nextState.checkpoints.map((cp) => ({ ...cp, fingerprints: [...cp.fingerprints] })) }
+        : {}),
+      ...(nextState?.pendingPruneSessionIDs !== undefined
+        ? { pendingPruneSessionIDs: [...nextState.pendingPruneSessionIDs] }
+        : {}),
     })
+  }
+
+  /** Returns every session id currently active or retained as a checkpoint across all keys. */
+  activeAndRetainedSessionIds(): Set<string> {
+    const ids = new Set<string>()
+    for (const mapped of this.sessions.values()) {
+      ids.add(mapped.agySessionId)
+      for (const cp of mapped.checkpoints ?? []) {
+        ids.add(cp.agySessionID)
+      }
+    }
+    return ids
+  }
+
+  /** Remove pruned session ids from all in-memory pendingPruneSessionIDs lists. */
+  removePendingPruneIds(pruned: ReadonlySet<string>): void {
+    if (pruned.size === 0) return
+    for (const [key, mapped] of this.sessions.entries()) {
+      if (!mapped.pendingPruneSessionIDs || mapped.pendingPruneSessionIDs.length === 0) continue
+      const remaining = mapped.pendingPruneSessionIDs.filter((id) => !pruned.has(id))
+      this.sessions.set(key, { ...mapped, pendingPruneSessionIDs: remaining })
+    }
   }
 
   invalidateAll(): void {
@@ -409,12 +514,20 @@ export class AcpSessionMap {
     modelId: string,
     fingerprints: string[],
     fingerprintVersion: FingerprintVersion = 1,
+    checkpoints?: AcpSessionCheckpoint[],
+    pendingPruneSessionIDs?: string[],
   ): void {
     this.sessions.set(key, {
       agySessionId,
       fingerprints: [...fingerprints],
       modelId,
       fingerprintVersion,
+      ...(checkpoints !== undefined
+        ? { checkpoints: checkpoints.map((cp) => ({ ...cp, fingerprints: [...cp.fingerprints] })) }
+        : {}),
+      ...(pendingPruneSessionIDs !== undefined
+        ? { pendingPruneSessionIDs: [...pendingPruneSessionIDs] }
+        : {}),
     })
   }
 

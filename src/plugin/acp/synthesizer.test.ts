@@ -1148,4 +1148,20 @@ describe("SseSynthesizer native tool-start SSE barrier (P-20261228-06)", () => {
     expect(observed[0]?.rawOutput).toBe("No background tasks are currently running.")
     expect(observed[1]?.rawOutput).toEqual({ text: "Search summary" })
   })
+
+  it("invokes onCancel exactly once when stream consumer cancels", async () => {
+    let cancelCount = 0
+    const s = new SseSynthesizer({
+      modelId: "gemini-4-neon-high",
+      promptEstimateTokens: 0,
+      onCancel: () => {
+        cancelCount += 1
+      },
+    })
+    s.start()
+    const stream = s.stream()
+    await stream.cancel()
+    await stream.cancel().catch(() => undefined)
+    expect(cancelCount).toBe(1)
+  })
 })
