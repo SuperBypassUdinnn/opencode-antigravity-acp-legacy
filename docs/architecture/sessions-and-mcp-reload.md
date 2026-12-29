@@ -28,7 +28,33 @@ On a failed `session/load`, the runtime removes the record under its namespaced 
 
 ## Auxiliary session isolation and connection setup cap
 
-`title`, `compaction`, and `generate` requests run in isolated agy ACP sessions per function, persist separate ACP sessions, execute no tools, and fail locally without provider or profile fallback when `acp_aux_requests` is `skip`. The `AuxiliaryToolGuard` enforces tool-free auxiliary turns (S7 mechanism).
+`title` and `generate` requests remain strictly isolated in tool-free auxiliary agy ACP sessions per function, persist separate ACP sessions, execute no tools (enforced by `AuxiliaryToolGuard` under S7), and fail locally without provider or profile fallback when `acp_aux_requests` is `skip`.
+
+`compaction` requests run in-place on the warm loaded primary `agy` session by default (`acp_compaction_strategy = "in-place"`), reusing the primary session's Gemini prompt cache and internal tool-output context. Setting `acp_compaction_strategy = "aux"` restores isolated auxiliary compaction on `aux:<openCodeSessionID>:compaction`. `acp_aux_requests = "skip"` remains a hard kill-switch that rejects all compaction requests locally, including in-place attempts.
+
+Eligibility for in-place compaction is checked strictly inside the primary session queue (`primary:<openCodeSessionID>`):
+
+- The primary mapping exists (or loads from the store without mutation), the primary `AcpConnection` is alive, and the mapped `agy` session is loaded on that connection.
+- `input.modelId` matches the mapped `modelID`.
+- Either this is the initial compaction prompt (no uncommitted `PendingInPlaceCompaction`, `contents.length >= 2`, last item `role === "user"`, and `contents[0]` matches `mapped.fingerprints[0]` under `fingerprintForVersion(mapped.fingerprintVersion)`), or it is an OpenCode `NUDGE` retry matching an active `PendingInPlaceCompaction` on the same `agySessionID` and `modelID` with last item `role === "user"`.
+
+Any ineligible request bypasses the primary session and routes directly to isolated `aux:<openCodeSessionID>:compaction`.
+
+Before sending the initial eligible in-place compaction prompt (not on a `NUDGE` retry), `AcpRuntime` captures a pre-compaction reverse-fork snapshot (`preSnapshotID` via `conn.forkSession`, incrementing the per-process fork counter) and keeps executing on the active primary `agy` session so the prompt cache stays warm. The compaction prompt sends only the final user message and never advances the persisted primary `fingerprints`.
+
+- On failure, timeout, soft compaction error, notice, or `tool_call` tripwire, `AcpRuntime` rolls back the primary session to `preSnapshotID` (queuing the polluted tip for opt-in pruning; invalidating the primary mapping if rollback load fails) and falls back to isolated `aux:<openCodeSessionID>:compaction` for non-abort, non-benching-notice errors. Caller aborts and benching notices (`tos_disabled`, `verification_required`, `license_required`) propagate without retrying on `aux`.
+- On a `forkSession` failure, the primary session is untouched and the request falls back immediately to `aux:<openCodeSessionID>:compaction`.
+- When the next normal primary turn arrives with a new `<conversation-checkpoint>` (`freshCompaction`), `preSnapshotID` is queued for opt-in pruning alongside the abandoned primary tip and older checkpoints. When the next normal primary turn arrives without a new checkpoint (for example, a discarded background `precompute`), the primary session rolls back to `preSnapshotID`.
+
+In-place compaction enforces a three-layer tool-free guardrail:
+
+1. **No-tool instruction suffix:** appends `IN_PLACE_NO_TOOLS_NOTE` (`"Respond directly from the conversation above. Do not call any tools."`) to the prompt blocks sent to `agy`.
+2. **Permission and elicitation deny-all:** tracks the active session in `activeCompactionAgySessionIds`, bypasses `opencode-tools` auto-allow in `session/request_permission` to reply `cancelled`, and replies to `elicitation/create` with an error without sending `session/cancel`.
+3. **`tool_call` tripwire:** cancels (`session/cancel`), rolls back to `preSnapshotID`, and falls back to isolated `aux:<openCodeSessionID>:compaction` if `agy` emits `sessionUpdate === "tool_call"`.
+
+> Probe note (`agy` 1.6.4, 2026-12-29): safe built-in commands such as `echo` can execute locally without emitting `session/request_permission` (`permCount: 0`, `toolCallCount: 1`). Permission denial alone is insufficient, so the three-layer guardrail combines instruction suffix, deny-all permission/elicitation handling, and the `tool_call` tripwire.
+
+At the transport layer (`src/plugin/acp/transport.ts`), `requestKind === "compaction"` forces `displayMode: "narration"` with `toolNarration: "off"` and omits both `onToolObservation` (tool cards, edit attribution, shadow subagents) and `onVerifiedWindow`, while keeping `deid` masking/restore and SSE token usage reporting active.
 
 `AcpConnection.spawn` bounds the initialize handshake with an abortable `SETUP_TIMEOUT_MS` (60 seconds). The same cap covers session establishment: `session/new`, `session/load`, and `session/fork` are sent through `requestCapped`, which applies the 60-second timeout and kills the agy child on timeout so a stalled setup cannot leave an orphaned process.
 

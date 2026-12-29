@@ -1,6 +1,6 @@
 // Purpose: Live ACP engine smoke suite that drives the real agy binary through AcpTransport and asserts observable outcomes per check.
 // Data & Logic Flow: each check spawns agy acp, runs a turn or raw JSON-RPC session, parses SSE frames, and reports PASS/FAIL/NOT PERFORMED with evidence paths.
-// Key Components: checkPermissionAllowGrantsExecution, checkSessionReuse, checkRevertCheckpoint, checkMcpMirror, checkQuestionBridge, checkThinking, checkStreaming, checkUsageCacheFrame, checkClientFsNotUsed, checkDeid, checkDeidStrict, main
+// Key Components: checkPermissionAllowGrantsExecution, checkSessionReuse, checkRevertCheckpoint, checkInPlaceCompaction, checkMcpMirror, checkQuestionBridge, checkThinking, checkStreaming, checkUsageCacheFrame, checkClientFsNotUsed, checkDeid, checkDeidStrict, main
 
 /**
  * Live engine smoke suite for the ACP transport.
@@ -37,7 +37,7 @@ import { createOpencodeSessionStore } from "../src/plugin/acp/host/opencode-sess
 import { createOpencodeMcpCatalog } from "../src/plugin/acp/host/opencode-mcp-catalog"
 import { createOpencodePermissionGateway } from "../src/plugin/acp/host/opencode-permission-gateway"
 import { mapElicitationSchema } from "../src/plugin/acp/elicitation"
-import type { AcpSessionKey, AcpSessionRecord, AcpUpdate, AcpPermissionRequest, FormGateway, PermissionGateway, SessionStore } from "../src/plugin/acp/ports"
+import type { AcpSessionKey, AcpSessionRecord, AcpUpdate, AcpPermissionRequest, FormGateway, PermissionGateway, SessionStore, ToolPartGateway } from "../src/plugin/acp/ports"
 import { AcpRuntime } from "../src/plugin/acp/runtime"
 import { ACP_FALLBACK_WINDOW, acpBaseModelWindow } from "../src/plugin/acp/model-windows"
 import { resolveAggregatorEntryPath } from "../src/plugin/expose/bridge"
@@ -392,6 +392,241 @@ async function checkRevertCheckpoint(): Promise<CheckResult> {
   } catch (error) {
     return {
       name: "revert-checkpoint",
+      status: "NOT PERFORMED",
+      detail: `agy session unavailable: ${String(error)}`,
+    }
+  } finally {
+    await transport.dispose()
+    rmSync(root, { recursive: true, force: true })
+  }
+}
+
+async function checkInPlaceCompaction(): Promise<CheckResult> {
+  if (!existsSync(AGY_PATH)) {
+    return { name: "in-place-compaction", status: "NOT PERFORMED", detail: `agy not found at ${AGY_PATH}` }
+  }
+  const root = mkdtempSync(join(tmpdir(), "acp-engine-inplace-compact-"))
+  const work = join(root, "work")
+  mkdirSync(work, { recursive: true })
+  const kv = new Map<string, unknown>()
+  const store = createOpencodeSessionStore({
+    get: async (k) => kv.get(k),
+    set: async (k, v) => {
+      kv.set(k, JSON.parse(JSON.stringify(v)))
+    },
+    remove: async (k) => {
+      kv.delete(k)
+    },
+  })
+  let toolPartCalls = 0
+  const toolParts: ToolPartGateway = {
+    reflect: async () => {
+      toolPartCalls += 1
+      return true
+    },
+  }
+  const diagnostics: Array<{ level: string; message: string; fields?: Record<string, unknown> }> = []
+  const transport = new AcpTransport({
+    config: {
+      ...engineConfig(root),
+      compactionStrategy: "in-place",
+      revertCheckpoints: 5,
+      revertMaxForksPerProcess: 24,
+      toolParts,
+      onDiagnostic: (level, message, fields) => {
+        if (level === "warn") console.error(`[engine] warn: ${message}`)
+        diagnostics.push({ level, message, ...(fields ? { fields } : {}) })
+      },
+    },
+    cwd: work,
+    store,
+  })
+  const extractTextAndUsage = (
+    body: string,
+  ): { text: string; promptTokens: number; cachedTokens: number; rawBody: string } => {
+    let text = ""
+    let promptTokens = 0
+    let cachedTokens = 0
+    for (const raw of parseSseFrames(body)) {
+      const frame = raw as {
+        candidates?: Array<{ content?: { parts?: Array<{ text?: string; thought?: boolean }> } }>
+        usageMetadata?: { promptTokenCount?: number; cachedContentTokenCount?: number }
+      }
+      for (const part of frame.candidates?.[0]?.content?.parts ?? []) {
+        if (part.thought !== true && typeof part.text === "string") text += part.text
+      }
+      if (typeof frame.usageMetadata?.promptTokenCount === "number") {
+        promptTokens = frame.usageMetadata.promptTokenCount
+      }
+      if (typeof frame.usageMetadata?.cachedContentTokenCount === "number") {
+        cachedTokens = frame.usageMetadata.cachedContentTokenCount
+      }
+    }
+    return { text: text.trim(), promptTokens, cachedTokens, rawBody: body }
+  }
+  const sendContents = async (
+    contents: Array<{ role: "user" | "model"; parts: Array<{ text: string }> }>,
+    extraHeaders: Record<string, string> = {},
+  ) => {
+    const response = await transport.fetch(
+      `https://antigravity-acp.invalid/v1beta/models/${MODEL_ID}:streamGenerateContent`,
+      {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-opencode-session-id": "ses_inplace_compact",
+          ...extraHeaders,
+        },
+        body: JSON.stringify({ contents }),
+      },
+    )
+    const rawBody = await response.text()
+    if (!response.ok) {
+      throw new Error(`transport returned HTTP ${response.status}: ${rawBody.slice(0, 300)}`)
+    }
+    return extractTextAndUsage(rawBody)
+  }
+  try {
+    const seedLines = Array.from({ length: 240 }, (_, idx) => {
+      const num = String(idx + 1).padStart(4, "0")
+      return `FACT-${num}: Service node svc-${num} in cluster region-${(idx % 6) + 1} processes telemetry batch stream-${num} using schema v${(idx % 3) + 1}, maintains checkpoint offset ${10000 + idx * 17}, enforces retry budget ${(idx % 5) + 2} with exponential backoff starting at ${50 * ((idx % 4) + 1)}ms, and logs digest hash-${num}-alpha-beta-gamma-delta-epsilon-zeta-eta-theta for audit traceability.`
+    })
+    const u1 = {
+      role: "user" as const,
+      parts: [
+        {
+          text: [
+            "Store this operational reference marker: COMPACT-MARKER-7741.",
+            "Do not use any tools. Read the facts below and reply only: SEED_OK",
+            ...seedLines,
+          ].join("\n"),
+        },
+      ],
+    }
+    const t1 = await sendContents([u1])
+    const a1 = { role: "model" as const, parts: [{ text: t1.text || "SEED_OK" }] }
+    const recordAfterT1 = await store.load("primary:ses_inplace_compact")
+    if (!recordAfterT1) {
+      return { name: "in-place-compaction", status: "FAIL", detail: "primary session record missing after turn 1" }
+    }
+
+    const u2 = {
+      role: "user" as const,
+      parts: [{ text: "Confirm you still retain the marker. Do not use any tools. Reply only: WARM_OK" }],
+    }
+    const t2 = await sendContents([u1, a1, u2])
+    const a2 = { role: "model" as const, parts: [{ text: t2.text || "WARM_OK" }] }
+    const recordAfterT2 = await store.load("primary:ses_inplace_compact")
+    if (!recordAfterT2) {
+      return { name: "in-place-compaction", status: "FAIL", detail: "primary session record missing after turn 2" }
+    }
+
+    const compactPrompt = {
+      role: "user" as const,
+      parts: [
+        {
+          text: [
+            "Summarize the conversation above into a structured checkpoint using these exact markdown headings:",
+            "## Objective",
+            "## Key Facts",
+            "## Current State",
+            "Preserve exact identifiers and markers verbatim.",
+          ].join("\n"),
+        },
+      ],
+    }
+    const compactResult = await sendContents([u1, a1, u2, a2, compactPrompt], {
+      "x-opencode-acp-kind": "compaction",
+    })
+    const recordAfterT3 = await store.load("primary:ses_inplace_compact")
+    const sessionSummary = `t1Session=${recordAfterT1.agySessionID}, t2Session=${recordAfterT2.agySessionID}`
+
+    if (compactResult.cachedTokens <= 0) {
+      return {
+        name: "in-place-compaction",
+        status: "FAIL",
+        detail: `expected cachedContentTokenCount > 0 on warm in-place compaction, got ${compactResult.cachedTokens} (promptTokens=${compactResult.promptTokens}, ${sessionSummary})`,
+      }
+    }
+    if (toolPartCalls !== 0) {
+      return {
+        name: "in-place-compaction",
+        status: "FAIL",
+        detail: `expected toolPartCalls === 0 during compaction, got ${toolPartCalls} (${sessionSummary})`,
+      }
+    }
+    if (/\[tool\]/i.test(compactResult.rawBody)) {
+      return {
+        name: "in-place-compaction",
+        status: "FAIL",
+        detail: `unexpected [tool] narration found in compaction SSE stream (${sessionSummary})`,
+      }
+    }
+    if (!compactResult.text.includes("COMPACT-MARKER-7741") || !compactResult.text.includes("## Objective")) {
+      return {
+        name: "in-place-compaction",
+        status: "FAIL",
+        detail: `compaction summary missing marker or '## Objective' heading (${sessionSummary}); text=${JSON.stringify(compactResult.text.slice(0, 300))}`,
+      }
+    }
+    if (!recordAfterT3 || recordAfterT3.fingerprints.length !== recordAfterT2.fingerprints.length) {
+      return {
+        name: "in-place-compaction",
+        status: "FAIL",
+        detail: `primary fingerprints advanced on compaction (${recordAfterT2.fingerprints.length} -> ${recordAfterT3?.fingerprints.length ?? "missing"}, ${sessionSummary})`,
+      }
+    }
+
+    const checkpointTurn = {
+      role: "user" as const,
+      parts: [
+        {
+          text: "<conversation-checkpoint>\n## Objective\nContinue after summarizing COMPACT-MARKER-7741.\n</conversation-checkpoint>\nDo not use any tools. Reply only: POST_COMPACT_OK",
+        },
+      ],
+    }
+    await sendContents([checkpointTurn])
+    const recordAfterT4 = await store.load("primary:ses_inplace_compact")
+    if (!recordAfterT4) {
+      return {
+        name: "in-place-compaction",
+        status: "FAIL",
+        detail: `primary session record missing after post-compaction checkpoint (${sessionSummary})`,
+      }
+    }
+    if (recordAfterT4.agySessionID === recordAfterT2.agySessionID) {
+      return {
+        name: "in-place-compaction",
+        status: "FAIL",
+        detail: `expected freshCompaction to establish a new agy session ID, stayed ${recordAfterT4.agySessionID}`,
+      }
+    }
+    const pendingPrune = recordAfterT4.pendingPruneSessionIDs ?? []
+    if (!pendingPrune.includes(recordAfterT2.agySessionID)) {
+      return {
+        name: "in-place-compaction",
+        status: "FAIL",
+        detail: `expected pendingPruneSessionIDs to include old primary tip ${recordAfterT2.agySessionID}, got ${JSON.stringify(pendingPrune)} (postSession=${recordAfterT4.agySessionID})`,
+      }
+    }
+    const fallbackDiag = diagnostics.find((d) =>
+      /falling back to aux|rollback failed|in-place compaction failed/i.test(d.message),
+    )
+    if (fallbackDiag) {
+      return {
+        name: "in-place-compaction",
+        status: "FAIL",
+        detail: `in-place compaction triggered fallback/rollback diagnostic: ${fallbackDiag.message} (${sessionSummary}, postSession=${recordAfterT4.agySessionID})`,
+      }
+    }
+    return {
+      name: "in-place-compaction",
+      status: "PASS",
+      detail: `warm in-place compaction hit cache (t1=${t1.promptTokens}, t2=${t2.promptTokens}, compactPrompt=${compactResult.promptTokens}, compactCached=${compactResult.cachedTokens}), toolPartCalls=0, no [tool] narration, marker+heading recalled, fingerprints unchanged (${recordAfterT2.fingerprints.length}), freshCompaction moved ${recordAfterT2.agySessionID} -> ${recordAfterT4.agySessionID}, pendingPrune=[${pendingPrune.join(", ")}]`,
+    }
+  } catch (error) {
+    return {
+      name: "in-place-compaction",
       status: "NOT PERFORMED",
       detail: `agy session unavailable: ${String(error)}`,
     }
@@ -2137,6 +2372,7 @@ const CHECKS: Record<string, () => Promise<CheckResult>> = {
   permission: checkPermissionAllowGrantsExecution,
   "session-reuse": checkSessionReuse,
   "revert-checkpoint": checkRevertCheckpoint,
+  "in-place-compaction": checkInPlaceCompaction,
   mcp: checkMcpMirror,
   question: checkQuestionBridge,
   thinking: checkThinking,
