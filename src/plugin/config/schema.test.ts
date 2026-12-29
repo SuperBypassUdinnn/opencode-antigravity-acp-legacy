@@ -35,6 +35,7 @@ describe("v2 schema defaults", () => {
     expect(DEFAULT_CONFIG.acp_thought_level).toBeUndefined();
     expect(DEFAULT_CONFIG.acp_tool_narration).toBe("summary");
     expect(DEFAULT_CONFIG.acp_aux_requests).toBe("agy");
+    expect(DEFAULT_CONFIG.acp_compaction_strategy).toBe("in-place");
     expect(DEFAULT_CONFIG).not.toHaveProperty("acp_auto_compact_override");
     expect(DEFAULT_CONFIG.profiles).toEqual({});
     expect(DEFAULT_CONFIG.default_profile).toBe("default");
@@ -131,6 +132,26 @@ describe("acp_tool_narration config", () => {
 
   it("rejects an unknown acp_tool_narration value", () => {
     expect(() => AntigravityConfigSchema.parse({ acp_tool_narration: "verbose" })).toThrow();
+  });
+});
+
+describe("acp_compaction_strategy config", () => {
+  it("defaults acp_compaction_strategy to in-place", () => {
+    const parsed = AntigravityConfigSchema.parse({});
+    expect(parsed.acp_compaction_strategy).toBe("in-place");
+    expect(DEFAULT_CONFIG).toHaveProperty("acp_compaction_strategy", "in-place");
+  });
+
+  it("accepts in-place and aux", () => {
+    for (const strategy of ["in-place", "aux"]) {
+      expect(
+        AntigravityConfigSchema.parse({ acp_compaction_strategy: strategy }).acp_compaction_strategy,
+      ).toBe(strategy);
+    }
+  });
+
+  it("rejects an unknown acp_compaction_strategy value", () => {
+    expect(() => AntigravityConfigSchema.parse({ acp_compaction_strategy: "primary" })).toThrow();
   });
 });
 

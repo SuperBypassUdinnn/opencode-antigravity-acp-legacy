@@ -139,8 +139,8 @@ TOS, verification, and license notices bench the profile immediately. The bench 
 ### 8. Tool display: native or narration
 `selectToolDisplay` returns native mode (narration off) when the host exposes the tool-part capability; otherwise narration mode (`summary`/`full`/`off`) per `acp_tool_narration`. The mapping table affects display only and never forwards OpenCode tool definitions into agy.
 
-### 9. Auxiliary session isolation
-`title`, `compaction`, and `generate` run in isolated agy ACP sessions per function, persist separate ACP sessions, execute no tools, and fail locally when `acp_aux_requests` is `skip`.
+### 9. Auxiliary session isolation and in-place compaction
+`title` and `generate` run in isolated agy ACP sessions per function, persist separate ACP sessions, execute no tools, and fail locally when `acp_aux_requests` is `skip`. `compaction` defaults to warm in-place execution on the loaded primary session (`acp_compaction_strategy: "in-place"`) behind a pre-compaction reverse-fork snapshot (`preSnapshotID`), transport side-effect suppression, and a three-layer tool-free guardrail (`IN_PLACE_NO_TOOLS_NOTE`, deny-all permission/elicitation handling, `tool_call` tripwire), falling back to isolated `aux:<id>:compaction` when ineligible or on non-abort/non-benching-notice failure. Setting `acp_compaction_strategy: "aux"` always isolates compaction, and `acp_aux_requests: "skip"` remains a hard kill-switch.
 
 ### 10. Config v2 provenance
 `loadConfigState` parses each key against its registry schema, merges defaults then user then project, skips user-only keys from project config, and reports diagnostics without auto-rewriting. Explicit writes go through `writeUserConfig` (atomic rename, mode `0600`, `0700` backup dir).

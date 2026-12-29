@@ -251,6 +251,10 @@ export interface AcpTransportConfig {
   // Whether auxiliary (title/compaction/generate) requests proceed through agy
   // ("agy") or are rejected locally before spawning ("skip").
   auxRequests?: "agy" | "skip"
+  // Where eligible compaction requests run when auxRequests is "agy":
+  // "in-place" reuses the warm loaded primary session with tool-free gating
+  // and automatic aux fallback; "aux" always uses the isolated auxiliary child.
+  compactionStrategy?: "in-place" | "aux"
   // Per-profile spawn environment (HOME set to the profile home, credential
   // variables stripped). Used as-is for the agy child; real HOME is never merged
   // back in. AGY_CLI_DISABLE_AUTO_UPDATE is always added by the connection.
@@ -454,6 +458,7 @@ export class AcpTransport {
     // text question instead of waiting on an unanswered form.
     const headless = headers.get("x-opencode-client") === null || this.config.formsAvailable === false
 
+    const isCompaction = requestKind === "compaction"
     const toolParts = this.config.toolParts
     const editAttribution = this.config.editAttribution
     const subagentSessions = this.config.subagentSessions
@@ -462,8 +467,8 @@ export class AcpTransport {
     const synthesizer = new SseSynthesizer({
       modelId,
       promptEstimateTokens,
-      displayMode: synthesizerDisplayMode(toolParts),
-      toolNarration: this.config.toolNarration ?? "summary",
+      displayMode: isCompaction ? "narration" : synthesizerDisplayMode(toolParts),
+      toolNarration: isCompaction ? "off" : (this.config.toolNarration ?? "summary"),
       onCancel: () => {
         cancelTurn?.()
       },
@@ -472,7 +477,9 @@ export class AcpTransport {
       // nothing to attribute either, so the bridge stays silent (P-20261227-01
       // scoping). With a session, the bridge records path-only observations
       // alongside the reflection and never influences its narration result.
-      ...(sessionID && (toolParts || editAttribution || subagentSessions)
+      // Compaction turns suppress tool observation so no tool cards, edit
+      // attribution, or shadow subagents are recorded.
+      ...(!isCompaction && sessionID && (toolParts || editAttribution || subagentSessions)
         ? {
             onToolObservation: async (observation: AcpToolCallObservation) => {
               if (editAttribution) editAttribution.record(observation, { openCodeSessionID: sessionID })
@@ -483,10 +490,15 @@ export class AcpTransport {
           }
         : {}),
       // Persist the verified per-model window (usage_update occupancy) under a
-      // per-model storage key once the turn settles (spec 7.1.1).
-      onVerifiedWindow: (modelId, window) => {
-        void this.runtime.recordVerifiedWindow(modelId, window)
-      },
+      // per-model storage key once the turn settles (spec 7.1.1). Compaction
+      // turns omit this callback so they cannot pollute the verified window.
+      ...(!isCompaction
+        ? {
+            onVerifiedWindow: (modelId, window) => {
+              void this.runtime.recordVerifiedWindow(modelId, window)
+            },
+          }
+        : {}),
     })
     synthesizer.start()
 
