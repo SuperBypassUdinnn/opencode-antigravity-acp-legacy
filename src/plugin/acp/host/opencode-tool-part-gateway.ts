@@ -91,6 +91,50 @@ function readStringField(
  * Image and resource chunks are not representable in the gateway's text-only
  * output for now and are skipped.
  */
+const MAX_RAW_OUTPUT_CHARS = 8192
+
+function truncateOutput(text: string): string {
+  return text.length > MAX_RAW_OUTPUT_CHARS
+    ? `${text.slice(0, MAX_RAW_OUTPUT_CHARS - 1)}…`
+    : text
+}
+
+/**
+ * Extract readable fallback output text when `content` chunks are absent,
+ * supporting string payloads, `{ text | output | content }` objects, and
+ * bounded JSON serialization for other structured values.
+ */
+function formatRawOutput(value: unknown): string | undefined {
+  if (value === undefined || value === null) return undefined
+  if (typeof value === "string") {
+    return value.trim().length > 0 ? truncateOutput(value) : undefined
+  }
+  if (typeof value === "object" && !Array.isArray(value)) {
+    const record = value as Record<string, unknown>
+    if (typeof record.text === "string" && record.text.trim().length > 0) {
+      return truncateOutput(record.text)
+    }
+    if (typeof record.output === "string" && record.output.trim().length > 0) {
+      return truncateOutput(record.output)
+    }
+    if (Array.isArray(record.content)) {
+      const texts = extractTextContent(record.content as AcpToolCallObservation["content"])
+      if (texts.length > 0) return truncateOutput(texts.join("\n"))
+    }
+  }
+  if (Array.isArray(value)) {
+    const texts = extractTextContent(value as AcpToolCallObservation["content"])
+    if (texts.length > 0) return truncateOutput(texts.join("\n"))
+  }
+  try {
+    const serialized = JSON.stringify(value)
+    if (serialized === undefined || serialized === "{}" || serialized === "[]") return undefined
+    return truncateOutput(serialized)
+  } catch {
+    return undefined
+  }
+}
+
 function outputText(observation: AcpToolCallObservation): string | undefined {
   const texts = extractTextContent(observation.content)
   if (texts.length === 0) return undefined
@@ -200,7 +244,10 @@ export function createOpencodeToolPartGateway(options: {
     const input = spec.todo ? normalizedTodos : redactedInput
     try {
       if (FAILURE_STATUSES.has(status)) {
-        const message = outputText(observation) ?? `Tool call ${observation.title ?? displayName} ${status}`
+        const message =
+          outputText(observation) ??
+          formatRawOutput(observation.rawOutput) ??
+          `Tool call ${observation.title ?? displayName} ${status}`
         return await toolPart.fail({ sessionID, id, message })
       }
       if (status === COMPLETED_STATUS) {
@@ -226,7 +273,8 @@ export function createOpencodeToolPartGateway(options: {
             : undefined
         const fallbackOutput =
           settledQuestion?.output ??
-          (normalizedTodos !== undefined ? formatTodoOutput(normalizedTodos.todos) : undefined)
+          (normalizedTodos !== undefined ? formatTodoOutput(normalizedTodos.todos) : undefined) ??
+          formatRawOutput(observation.rawOutput)
         return await toolPart.complete({
           sessionID,
           id,

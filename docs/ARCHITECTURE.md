@@ -285,10 +285,13 @@ of the generic fallback. For `call_mcp_tool`, `redactInput` preserves `server`,
 `tool`, and `arguments` while bounding oversized serialized `arguments` to
 2048 characters with an ellipsis and replacing unserializable values with a
 placeholder, so non-bridged MCP calls (such as `codegraph` or `memory`) keep
-meaningful display input without risking unbounded payloads. Tool output joins
-both flat `{ type: "text", text }` chunks and agy's nested
-`{ type: "content", content: { type: "text", text } }` blocks; unmapped tools
-keep their own name with all input redacted.
+meaningful display input without risking unbounded payloads. Tool output joins both flat `{ type: "text", text }` chunks and agy's nested
+`{ type: "content", content: { type: "text", text } }` blocks; when `content`
+is absent, `SseSynthesizer` forwards `rawOutput` (falling back to `output`) on
+`AcpToolCallObservation` and the tool-part gateway extracts text/content or
+bounded JSON (capped at 8192 characters) so tools such as `manage_task` and
+`search_web` do not render `(no output)`. Unmapped tools keep their own name
+with all input redacted.
 
 When `createOpencodeToolPartGateway` is given `bridgedTools: { enabled: true,
 tracker? }`, `call_mcp_tool` observations targeting `opencode-tools`

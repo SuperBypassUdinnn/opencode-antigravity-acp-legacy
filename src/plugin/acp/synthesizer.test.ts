@@ -1113,4 +1113,39 @@ describe("SseSynthesizer native tool-start SSE barrier (P-20261228-06)", () => {
     await new Promise((resolve) => setTimeout(resolve, 0))
     expect(s2.chunks()).toHaveLength(0)
   })
+
+  it("forwards rawOutput and falls back to output on tool_call_update observations", async () => {
+    const observed: Array<Record<string, unknown>> = []
+    const s = new SseSynthesizer({
+      modelId: "gemini-4-neon-high",
+      promptEstimateTokens: 0,
+      displayMode: "native",
+      onToolObservation: async (obs) => {
+        observed.push(obs as unknown as Record<string, unknown>)
+        return true
+      },
+    })
+    s.start()
+    s.onUpdate(
+      toolCallFull({
+        sessionUpdate: "tool_call_update",
+        toolCallId: "call_raw",
+        name: "manage_task",
+        status: "completed",
+        rawOutput: "No background tasks are currently running.",
+      }),
+    )
+    s.onUpdate(
+      toolCallFull({
+        sessionUpdate: "tool_call_update",
+        toolCallId: "call_out",
+        name: "search_web",
+        status: "completed",
+        output: { text: "Search summary" },
+      }),
+    )
+    await s.flush()
+    expect(observed[0]?.rawOutput).toBe("No background tasks are currently running.")
+    expect(observed[1]?.rawOutput).toEqual({ text: "Search summary" })
+  })
 })

@@ -823,4 +823,75 @@ describe("createOpencodeToolPartGateway", () => {
       },
     ])
   })
+
+  it("falls back to rawOutput when completed content chunks are absent and prefers content when present", async () => {
+    const api = recordingAPI()
+    const { result: stringRes } = reflect(
+      {
+        toolCallId: "call_task_list",
+        name: "manage_task",
+        status: "completed",
+        rawInput: { Action: "list" },
+        rawOutput: "No background tasks are currently running.",
+      },
+      api,
+    )
+    expect(await stringRes).toBe(true)
+
+    const { result: objRes } = reflect(
+      {
+        toolCallId: "call_web",
+        name: "search_web",
+        status: "completed",
+        rawInput: { query: "opencode" },
+        rawOutput: { text: "Result summary" },
+      },
+      api,
+    )
+    expect(await objRes).toBe(true)
+
+    const { result: jsonRes } = reflect(
+      {
+        toolCallId: "call_json",
+        name: "manage_task",
+        status: "completed",
+        rawOutput: { tasks: ["t1"] },
+      },
+      api,
+    )
+    expect(await jsonRes).toBe(true)
+
+    const { result: contentWins } = reflect(
+      {
+        toolCallId: "call_both",
+        name: "manage_task",
+        status: "completed",
+        content: [{ type: "text", text: "from content" }],
+        rawOutput: "from rawOutput",
+      },
+      api,
+    )
+    expect(await contentWins).toBe(true)
+
+    const { result: failRes } = reflect(
+      {
+        toolCallId: "call_fail_raw",
+        name: "manage_task",
+        status: "failed",
+        rawOutput: "task not found",
+      },
+      api,
+    )
+    expect(await failRes).toBe(true)
+
+    const completes = api.calls.filter((c) => c.method === "complete")
+    expect(completes.map((c) => (c.input as { output?: string }).output)).toEqual([
+      "No background tasks are currently running.",
+      "Result summary",
+      '{"tasks":["t1"]}',
+      "from content",
+    ])
+    const fails = api.calls.filter((c) => c.method === "fail")
+    expect(fails.map((c) => (c.input as { message?: string }).message)).toEqual(["task not found"])
+  })
 })
