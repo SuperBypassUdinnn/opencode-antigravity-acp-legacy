@@ -7,6 +7,7 @@ import { AGY_OVERLAY_TEXT, buildAgyOverlay, type AgyOverlayOptions } from "./agy
 import {
   ACP_DROPPED_INSTRUCTION_KEYS,
   createPromptPolicy,
+  deduplicateWorkspaceRules,
   filterReasoningParts,
   fingerprintContents,
   trimSystemParts,
@@ -292,5 +293,57 @@ describe("buildAgyOverlay", () => {
       expect(overlay).toContain("/tmp/opencode/<name>.log")
       expect(estimateTokens(overlay)).toBeLessThan(1200)
     }
+  })
+})
+
+describe("deduplicateWorkspaceRules", () => {
+  const cwd = "/work/repo"
+  const globalPath = "/home/u/.config/opencode/AGENTS.md"
+  const repoAgentsPath = "/work/repo/AGENTS.md"
+  const parentAgentsPath = "/work/AGENTS.md"
+  const repoAgents = "# Repo AGENTS\n- rule A\n- rule B\n"
+  const files: Record<string, string> = {
+    [repoAgentsPath]: repoAgents,
+  }
+  const reader = (p: string): string | undefined => files[p]
+
+  it("strips only the matching workspace AGENTS.md block and preserves global, parent, and trailing sections", () => {
+    const prompt = [
+      "<available_skills>\n- s1\n</available_skills>",
+      `Instructions from: ${globalPath}\n# Global\n- keep global`,
+      `Instructions from: ${repoAgentsPath}\n${repoAgents}\n`,
+      `Instructions from: ${parentAgentsPath}\n# Parent\n- keep parent`,
+      "Today's date: Wed Dec 30 2026",
+    ].join("\n\n")
+
+    const deduped = deduplicateWorkspaceRules(prompt, [cwd], reader)
+    expect(deduped).not.toContain(`Instructions from: ${repoAgentsPath}`)
+    expect(deduped).not.toContain("# Repo AGENTS")
+    expect(deduped).toContain(`Instructions from: ${globalPath}\n# Global\n- keep global`)
+    expect(deduped).toContain(`Instructions from: ${parentAgentsPath}\n# Parent\n- keep parent`)
+    expect(deduped).toContain("Today's date: Wed Dec 30 2026")
+  })
+
+  it("strips a matching block at the start or end cleanly", () => {
+    const atStart = `Instructions from: ${repoAgentsPath}\n${repoAgents}\n\nNext section`
+    expect(deduplicateWorkspaceRules(atStart, [cwd], reader)).toBe("Next section")
+
+    const atEnd = `Header\n\nInstructions from: ${repoAgentsPath}\n${repoAgents}`
+    expect(deduplicateWorkspaceRules(atEnd, [cwd], reader)).toBe("Header")
+  })
+
+  it("fails closed when the disk file is unreadable, differs, or is only a prefix of a longer block", () => {
+    const modifiedPrompt = `Header\n\nInstructions from: ${repoAgentsPath}\n# Repo AGENTS\n- rule A\n- rule MODIFIED\n\nFooter`
+    const extraLinePrompt = `Header\n\nInstructions from: ${repoAgentsPath}\n${repoAgents.trimEnd()}\n- rule C added before disk shrink\n\nFooter`
+    const sameLineSuffixPrompt = `Header\n\nInstructions from: ${repoAgentsPath}\n${repoAgents.trimEnd()} extra\n\nFooter`
+    expect(deduplicateWorkspaceRules(modifiedPrompt, [cwd], reader)).toBe(modifiedPrompt)
+    expect(deduplicateWorkspaceRules(extraLinePrompt, [cwd], reader)).toBe(extraLinePrompt)
+    expect(deduplicateWorkspaceRules(sameLineSuffixPrompt, [cwd], reader)).toBe(sameLineSuffixPrompt)
+    expect(deduplicateWorkspaceRules(modifiedPrompt, [cwd], () => undefined)).toBe(modifiedPrompt)
+  })
+
+  it("leaves prompts untouched when no Instructions from header or workspace dir is present", () => {
+    expect(deduplicateWorkspaceRules("plain system prompt", [cwd], reader)).toBe("plain system prompt")
+    expect(deduplicateWorkspaceRules(`Instructions from: ${repoAgentsPath}\n${repoAgents}`, [], reader)).toContain(repoAgentsPath)
   })
 })

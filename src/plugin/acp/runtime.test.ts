@@ -5191,3 +5191,51 @@ describe("AcpRuntime warm in-place compaction", () => {
   })
 })
 
+describe("AcpRuntime workspace AGENTS.md deduplication", () => {
+  it("strips the matching sessionCwd AGENTS.md block before deid runs", async () => {
+    const { mkdtempSync, writeFileSync, rmSync } = await import("node:fs")
+    const { tmpdir } = await import("node:os")
+    const { join } = await import("node:path")
+    const dir = mkdtempSync(join(tmpdir(), "acp-dedupe-rules-"))
+    const agentsContent = "# Repo Rules\n- unique-rule-7741\n"
+    writeFileSync(join(dir, "AGENTS.md"), agentsContent, "utf8")
+    const receivedSystemPrompts: Array<string | undefined> = []
+    const deid = vi.fn((sp: string | undefined, items: GeminiContent[]) => {
+      receivedSystemPrompts.push(sp)
+      return { systemPrompt: sp, contents: items }
+    })
+    const { spawnProcess } = spawnRecorder()
+    const runtime = buildRuntime(createFakeAgy("pong"), {
+      spawnProcess,
+      deid,
+      config: { revertCheckpoints: 0 },
+    })
+    try {
+      const systemPrompt = [
+        "Instructions from: /home/u/.config/opencode/AGENTS.md\n# Global\n- keep-me",
+        `Instructions from: ${join(dir, "AGENTS.md")}\n${agentsContent}`,
+        "Today's date: Wed Dec 30 2026",
+      ].join("\n\n")
+      await (
+        await runtime.startTurn(
+          {
+            key: { kind: "primary", openCodeSessionID: "ses_dedupe_agents" },
+            modelId,
+            cwd: dir,
+            systemPrompt,
+            contents: [{ role: "user", parts: [{ text: "hello" }] }],
+          },
+          { onUpdate: () => {} },
+        )
+      ).done
+      expect(deid).toHaveBeenCalledTimes(1)
+      expect(receivedSystemPrompts[0]).not.toContain("unique-rule-7741")
+      expect(receivedSystemPrompts[0]).toContain("# Global\n- keep-me")
+      expect(receivedSystemPrompts[0]).toContain("Today's date: Wed Dec 30 2026")
+    } finally {
+      await runtime.dispose()
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+})
+
