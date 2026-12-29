@@ -27,7 +27,7 @@ Every generated variant is well under 1,200 tokens so per-turn prompt overhead s
 
 ## Dynamic hybrid modes
 
-`buildAgyOverlay(options)` accepts `{ bridgeActive?, subagentBridged?, exposedToolSummary? }`:
+`buildAgyOverlay(options)` is evaluated dynamically in the `context` hook of `src/v2.ts` using live `sessionToolAPI.definitions()` filtered through `filterExposedTools` (failing closed to `AGY_OVERLAY_TEXT` when the bridge is inactive, on stock hosts, or on definition read errors). It accepts `{ bridgeActive?, subagentBridged?, exposedToolSummary? }`:
 
 - **Mode A (`subagentBridged: true`)**: directs agy to delegate subagent work (SDD implementation, code review, research) by default through `call_mcp_tool` with `ServerName="opencode-tools"`, `ToolName="subagent"`, and `Arguments { agent, description, prompt, sessionID? }`. The call returns immediately with status `running` and `sessionID`; completion arrives as `<background-result kind="subagent">` on a subsequent turn, and agy must never sleep, poll, or duplicate the child's work. `invoke_subagent` is permitted only when explicitly requested by the user. The overlay lists the deduplicated non-empty entries of `exposedToolSummary` on an `Exposed opencode-tools: ...` line, capped at 8 entries and 80 characters per entry with a `(+N more)` suffix so oversized summaries stay within the token budget.
 - **Mode B (default; `subagentBridged: false` or omitted, including when the bridge is active but `subagent` is not exposed)**: forbids SDD controller orchestration, writer or implementer subagents, mode switching, and direct control of the OpenCode conversation flow, while permitting `invoke_subagent` narrowly for bounded read-only work (`research` and parallel two-axis `code-review` with Standards + Spec). It never mentions `opencode-tools` or the bridged tool.
@@ -42,7 +42,7 @@ The `antigravity-acp` model runs inside `agy`, not inside OpenCode. OpenCode-sid
 | OpenCode MCP servers | `call_mcp_tool` with `ServerName` and `ToolName` arguments |
 | Asking the user | `ask_question`, answered through an OpenCode form or numbered text |
 
-Only `question` is bridged to OpenCode; no other OpenCode tools are exposed to agy. On hosts exposing `ctx.session.toolPart`, completed edit-family calls carry `metadata.files[]` built from agy's ACP diff blocks as whole-file unified diffs so the TUI edit card renders inline; calls without usable diff blocks omit `metadata`. The model chosen in OpenCode is applied to the agy session via `session/set_model`; agy canonicalizes the echoed id (for example `gemini-4-hydrogen-high` is echoed as `gemini-4-hydrogen`).
+In Mode B (default), only `question` is bridged to OpenCode; no other OpenCode tools are exposed to agy. When `acp_tool_expose` is enabled with a non-empty allowlist on a host exposing `ctx.session.tool.{execute,definitions}`, allowlisted OpenCode tools and local capabilities are bridged through the loopback `opencode-tools` MCP proxy under the single-gate permission contract (Mode A). On hosts exposing `ctx.session.toolPart`, completed edit-family calls carry `metadata.files[]` built from agy's ACP diff blocks as whole-file unified diffs so the TUI edit card renders inline; calls without usable diff blocks omit `metadata`. The model chosen in OpenCode is applied to the agy session via `session/set_model`; agy canonicalizes the echoed id (for example `gemini-4-hydrogen-high` is echoed as `gemini-4-hydrogen`).
 
 ## Question behaviour
 

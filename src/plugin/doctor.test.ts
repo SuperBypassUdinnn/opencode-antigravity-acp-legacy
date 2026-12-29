@@ -349,6 +349,7 @@ describe("collectDoctorReport expose", () => {
       allowlist: [],
       bridgeInjected: false,
       capabilities: [],
+      hostToolExecuteSupported: false,
     })
   })
 
@@ -366,6 +367,7 @@ describe("collectDoctorReport expose", () => {
       allowlist: [],
       bridgeInjected: false,
       capabilities: [],
+      hostToolExecuteSupported: false,
     })
   })
 
@@ -383,7 +385,54 @@ describe("collectDoctorReport expose", () => {
       allowlist: ["gamepad-list"],
       bridgeInjected: true,
       capabilities: ["gamepad-list"],
+      hostToolExecuteSupported: false,
     })
+  })
+
+  it("reports hostToolExecuteSupported true, active presets, and bridgeInjected true on capable hosts", async () => {
+    const home = makeRoot()
+    const directory = makeRoot()
+    const configDir = join(home, ".config", "opencode")
+    mkdirSync(configDir, { recursive: true })
+    writeJson(join(configDir, "antigravity.json"), {
+      acp_tool_expose: true,
+      acp_tool_expose_allowlist: ["preset:v1"],
+    })
+    const host = {
+      tool: {
+        execute: vi.fn(async () => ({ status: "completed", callID: "c1", content: [] })),
+        definitions: vi.fn(async () => []),
+      },
+    }
+
+    const report = await collectDoctorReport(baseInput(home, directory, { host }))
+
+    expect(report.expose).toEqual({
+      enabled: true,
+      allowlist: ["preset:v1"],
+      bridgeInjected: true,
+      capabilities: [],
+      hostToolExecuteSupported: true,
+      presets: ["preset:v1"],
+    })
+  })
+
+  it("reports a diagnostic notice when acp_tool_expose uses OpenCode tools on a stock host lacking ctx.session.tool", async () => {
+    const home = makeRoot()
+    const directory = makeRoot()
+    const configDir = join(home, ".config", "opencode")
+    mkdirSync(configDir, { recursive: true })
+    writeJson(join(configDir, "antigravity.json"), {
+      acp_tool_expose: true,
+      acp_tool_expose_allowlist: ["preset:v1"],
+    })
+
+    const report = await collectDoctorReport(baseInput(home, directory))
+
+    expect(report.expose.hostToolExecuteSupported).toBe(false)
+    expect(report.expose.bridgeInjected).toBe(false)
+    expect(report.expose.presets).toEqual(["preset:v1"])
+    expect(report.expose.diagnostic).toContain("ctx.session.tool")
   })
 })
 

@@ -34,6 +34,7 @@ provider-neutral compatibility.
 | Context hook | `context` applies the ACP prompt policy |
 | HTTP transport hook | `ctx.session.hook("http.request")` short-circuits `@opencode/ai/providers/google` requests through `activeFetch()` |
 | Tool-part detection | `ctx.session.toolPart` detected structurally at runtime |
+| Tool-execution bridge | `ctx.session.tool.{execute,definitions}` detected structurally at runtime (`detectSessionToolAPI`); absent on stock hosts (fails closed to local capabilities only and Mode B overlay) |
 | Native OAuth / `ctx.integration` | Not registered (removed in the agy-only release) |
 | `ctx.tool.transform` | Not called (no OpenCode tool definitions forwarded to agy) |
 
@@ -94,11 +95,19 @@ and the configured narration value so operators can see which is active.
   evidence exists (see the remote row below).
 - Tool exposure is opt-in and default off: `acp_tool_expose` with a non-empty
   `acp_tool_expose_allowlist` injects a single `opencode-tools` bridge MCP
-  server into agy sessions; every bridged call is permission-gated through
-  `session/request_permission`, auxiliary sessions never see bridged tools
-  (`mcp(*)` in the aux deny list), and an unavailable daemon fails closed as an
-  MCP error rather than hanging a turn. Generic in-session OpenCode tool
-  execution stays parked on #47541.
+  server into primary agy sessions. On hosts exposing
+  `ctx.session.tool.{execute,definitions}` (the personal fork), the plugin
+  starts a loopback `LocalToolBridgeServer` (`127.0.0.1:0`, bearer token) and
+  auto-allows the ACP hop for primary allowlisted non-denylisted
+  `opencode-tools` calls so OpenCode's `permission.assert(...)` is the sole
+  permission gate; duplicate `call_mcp_tool` cards are suppressed via
+  `BridgedCallTracker` (pre-bridge failures remain visible). On stock OpenCode
+  hosts lacking `ctx.session.tool`, generic OpenCode tool bridging fails closed
+  (no HTTP bridge server, Mode B overlay, Doctor notice), leaving only explicit
+  local capabilities (such as `gamepad-list`) eligible. Auxiliary sessions
+  always receive `[]` MCP servers (`mcp(*)` in the aux deny list) and the
+  bridge rejects `isAux: true` calls with 403. An unavailable daemon or bridge
+  peer fails closed as an MCP error rather than hanging a turn.
 - The npm package name `opencode-antigravity-acp` is taken by an unrelated
   plugin; any future publish uses a scoped name decided at Task 16, and the two
   plugins must not be installed together.

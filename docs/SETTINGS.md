@@ -41,6 +41,19 @@ confirmation before saving in the settings editor.
 | `acp_subagent_shadow_sessions` | `true` | acp-config | turn | verified | 1.6.4 | both | - | Mirror agy invoke_subagent tool calls into read-only shadow OpenCode child sessions (metadata source subagent) and correlate the child conversation id and final report through the provisioned subagent-reporter hook bundle. Set false to disable shadow sessions and reporter provisioning. |
 | `debug` | `false` | dashboard | dashboard | verified | 1.6.0 | both | - | Enable debug logging to plugin-owned state. No secrets are logged. |
 
+## Tool exposure bridge requirements
+
+Generic OpenCode tool bridging (`acp_tool_expose: true` with OpenCode tool ids,
+`<namespace>:*` wildcards, or presets such as `preset:coding`, `preset:gui`, or
+`preset:v1`) requires a host exposing `ctx.session.tool.{execute,definitions}`.
+On hosts lacking that surface, the plugin starts no loopback HTTP bridge, fails
+closed to local capabilities only (such as explicit `gamepad-list`), and
+reports the status in Doctor (`expose.hostToolExecuteSupported`, `presets`, and
+`expose.diagnostic`). When the loopback bridge is active on a primary session,
+the ACP hop for allowlisted non-denylisted `opencode-tools` calls is auto-allowed
+so OpenCode's `permission.assert(...)` inside `ctx.session.tool.execute` acts
+as the single interactive permission gate.
+
 ## Obsolete keys
 Every native key removed in v2 is obsolete: account rotation and selection,
 quota thresholds, signature cache, retries, thinking and recovery, payload

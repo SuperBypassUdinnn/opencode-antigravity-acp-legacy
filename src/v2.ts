@@ -25,8 +25,16 @@ import { acpModelLimits } from "./plugin/acp/model-limits"
 import { acpRepresentativeWireId, acpVariantSettings, groupAcpModelFamilies } from "./plugin/acp/model-families"
 import { probeAgentPresence } from "./plugin/acp/agent-presence"
 import type { CredentialSource, ToolPartGateway } from "./plugin/acp/ports"
-import { AGY_OVERLAY_TEXT } from "./plugin/acp/agy-overlay"
+import { AGY_OVERLAY_TEXT, buildAgyOverlay } from "./plugin/acp/agy-overlay"
 import { createPromptPolicy } from "./plugin/acp/prompt-policy"
+import { filterExposedTools, isHardDenylisted, isToolAllowlisted } from "./plugin/expose/allowlist"
+import { CAPABILITIES } from "./plugin/expose/capabilities/gamepad-list"
+import {
+  createBridgedCallTracker,
+  detectSessionToolAPI,
+  startLocalToolBridgeServer,
+  type LocalToolBridgeServerHandle,
+} from "./plugin/expose/host-server"
 import { configureFileSink, createLogger } from "./plugin/logger"
 import { loadConfigState } from "./plugin/config/index"
 import { writeUserConfig } from "./plugin/config/writer"
@@ -199,12 +207,93 @@ export const AntigravityV2Plugin = Plugin.define({
       },
       onDiagnostic,
     })
+    const registrations: Registration[] = []
+    let disposed = false
+
+    const sessionToolAPI = detectSessionToolAPI(ctx.session)
+    const bridgedCalls = createBridgedCallTracker()
+    const exposeEnabled = acpConfig.acp_tool_expose === true
+    const exposeAllowlist = acpConfig.acp_tool_expose_allowlist ?? []
+    let manager: ProfileRuntimeManager | undefined
+    const listAgentsForBridge = async () => {
+      const listFn = (ctx.agent as { list?: () => Promise<unknown> } | undefined)?.list
+      if (typeof listFn !== "function") return []
+      const raw = await listFn.call(ctx.agent)
+      const data = Array.isArray(raw)
+        ? raw
+        : raw !== null && typeof raw === "object" && "data" in raw && Array.isArray((raw as { data?: unknown }).data)
+          ? (raw as { data: unknown[] }).data
+          : []
+      return data
+        .filter((item): item is Record<string, unknown> => item !== null && typeof item === "object" && !Array.isArray(item))
+        .filter((item) => typeof item.id === "string" && item.id.length > 0)
+        .map((item) => ({
+          id: item.id as string,
+          ...(typeof item.mode === "string" ? { mode: item.mode } : {}),
+          ...(typeof item.hidden === "boolean" ? { hidden: item.hidden } : {}),
+          ...(typeof item.description === "string" ? { description: item.description } : {}),
+        }))
+    }
+    let bridgeServer: LocalToolBridgeServerHandle | undefined
+    if (exposeEnabled && exposeAllowlist.length > 0 && sessionToolAPI !== undefined) {
+      try {
+        bridgeServer = await startLocalToolBridgeServer({
+          sessionTool: sessionToolAPI,
+          allowlist: exposeAllowlist,
+          resolveSessionContext: (conversationId) => manager?.resolveSessionContext(conversationId),
+          listAgents: listAgentsForBridge,
+          bridgedCalls,
+          onDiagnostic,
+        })
+      } catch (error) {
+        onDiagnostic("warn", "ACP: failed to start LocalToolBridgeServer; continuing without OpenCode tool bridge", {
+          error: error instanceof Error ? error.name : String(error),
+        })
+      }
+    }
+    let exposedToolIds = new Set<string>()
+    const refreshExposedTools = async (): Promise<string[] | undefined> => {
+      if (bridgeServer === undefined || sessionToolAPI === undefined) return undefined
+      try {
+        const defs = await sessionToolAPI.definitions()
+        const exposed = filterExposedTools(defs, exposeAllowlist)
+        const ids = exposed.map((tool) => tool.id)
+        const seen = new Set(ids)
+        for (const factory of Object.values(CAPABILITIES)) {
+          const adapter = factory()
+          if (seen.has(adapter.toolName)) continue
+          if (!isToolAllowlisted({ id: adapter.id, name: adapter.toolName }, exposeAllowlist)) continue
+          ids.push(adapter.toolName)
+          seen.add(adapter.toolName)
+        }
+        exposedToolIds = seen
+        return ids
+      } catch (error) {
+        onDiagnostic("warn", "ACP: failed to refresh exposed tool definitions; keeping Mode B overlay", {
+          error: error instanceof Error ? error.name : String(error),
+        })
+        return undefined
+      }
+    }
+    if (bridgeServer !== undefined) {
+      await refreshExposedTools()
+    }
+    const isToolPermitted = (toolName: string): boolean => {
+      if (isHardDenylisted({ id: toolName, name: toolName })) return false
+      if (exposedToolIds.has(toolName)) return true
+      return isToolAllowlisted({ id: toolName, name: toolName }, exposeAllowlist)
+    }
+
     const toolPartGateway = toolPartAPI
       ? createOpencodeToolPartGateway({
           toolPart: toolPartAPI,
           onDiagnostic,
           workspaceRoot: ctx.location.directory,
           questionState: acpFormGateway,
+          bridgedTools: {
+            enabled: bridgeServer !== undefined,
+            tracker: bridgedCalls,
+          },
         })
       : undefined
     // Content-free ACP edit attribution (P-20261227-01): agy executes file
@@ -267,13 +356,33 @@ export const AntigravityV2Plugin = Plugin.define({
       fallback: acpConfig.acp_permission_fallback,
       onDiagnostic,
     })
+    let latestMcpEntries: readonly [string, unknown][] = []
+    const mcpTransformSurface = ctx.mcp.transform as unknown
+    if (typeof mcpTransformSurface === "function") {
+      const reg = await (
+        mcpTransformSurface as (
+          cb: (editor: { list(): readonly [string, unknown][] }) => void,
+        ) => Promise<Registration | undefined>
+      ).call(ctx.mcp, (editor) => {
+        latestMcpEntries = editor.list()
+      })
+      if (reg && typeof reg.dispose === "function") {
+        registrations.push(reg)
+      }
+    }
     const acpMcpTransform = {
       list(): readonly [string, unknown][] {
-        let entries: readonly [string, unknown][] = []
-        ctx.mcp.transform((editor) => {
-          entries = editor.list()
-        })
-        return entries
+        if (typeof mcpTransformSurface === "function") {
+          return latestMcpEntries
+        }
+        if (
+          mcpTransformSurface !== null &&
+          typeof mcpTransformSurface === "object" &&
+          typeof (mcpTransformSurface as { list?: unknown }).list === "function"
+        ) {
+          return (mcpTransformSurface as { list(): readonly [string, unknown][] }).list()
+        }
+        return []
       },
     }
     const acpMcp = createOpencodeMcpCatalog({
@@ -283,7 +392,6 @@ export const AntigravityV2Plugin = Plugin.define({
       exclude: acpConfig.acp_mcp_exclude,
       onDiagnostic,
     })
-    const acpPromptPolicy = createPromptPolicy({ overlay: AGY_OVERLAY_TEXT })
 
     const acpTransportConfig = {
       agyPath: acpConfig.agy_path,
@@ -304,8 +412,15 @@ export const AntigravityV2Plugin = Plugin.define({
       acpDeidStrictMediaExtensions: acpConfig.acp_deid_strict_media_extensions,
       acpDeidStrictDenyTools: acpConfig.acp_deid_strict_deny_tools,
       toolExposure: {
-        enabled: acpConfig.acp_tool_expose,
-        allowlist: acpConfig.acp_tool_expose_allowlist,
+        enabled: exposeEnabled,
+        allowlist: exposeAllowlist,
+        ...(bridgeServer !== undefined
+          ? {
+              bridgeUrl: bridgeServer.url,
+              bridgeToken: bridgeServer.token,
+              isToolPermitted,
+            }
+          : {}),
       },
       ...(toolParts ? { toolParts } : {}),
       editAttribution,
@@ -326,7 +441,7 @@ export const AntigravityV2Plugin = Plugin.define({
       formsAvailable,
       onDiagnostic,
     }
-    const manager = new ProfileRuntimeManager({
+    manager = new ProfileRuntimeManager({
       sessionBindings,
       storage: ctx.storage,
       transportConfig: acpTransportConfig,
@@ -345,7 +460,8 @@ export const AntigravityV2Plugin = Plugin.define({
     })
     // The manager resolves session -> profile -> persistent gemini root, so it
     // backs the shadow bridge's events lookups from here on.
-    resolveSubagentEvents = (sessionID) => manager.subagentEventsPath(sessionID)
+    const activeManager = manager
+    resolveSubagentEvents = (sessionID) => activeManager.subagentEventsPath(sessionID)
     const profileService = new ProfileService({
       paths,
       realHome: process.env.HOME ?? homedir(),
@@ -353,19 +469,19 @@ export const AntigravityV2Plugin = Plugin.define({
       writeUserConfig,
       sessionBindings,
       activity: {
-        hasLiveRuntime: (profileID: string) => manager.hasLiveRuntime(profileID),
-        hasLiveTurn: (profileID: string) => manager.hasLiveTurn(profileID),
+        hasLiveRuntime: (profileID: string) => activeManager.hasLiveRuntime(profileID),
+        hasLiveTurn: (profileID: string) => activeManager.hasLiveTurn(profileID),
       },
       onDiagnostic: (message: string) => log.debug(message),
     })
     const healthService = new ProfileHealthService({
       store: healthStore,
-      manager,
+      manager: activeManager,
       sessionBindings,
       storage: ctx.storage,
     })
     const router = new ProfileRequestRouter({
-      manager,
+      manager: activeManager,
       profileService,
       sessionBindings,
       healthService,
@@ -421,7 +537,13 @@ export const AntigravityV2Plugin = Plugin.define({
         legacyArtifacts: [],
         compaction: { configured: "opencode-managed", bounds: { percentMin: 50, percentMax: 95, tokenFloor: 131072 } },
         toolParts: { mode: "narration", narration: acpConfig.acp_tool_narration },
-        expose: { enabled: false, allowlist: [], bridgeInjected: false, capabilities: [] },
+        expose: {
+          enabled: false,
+          allowlist: [],
+          bridgeInjected: false,
+          capabilities: [],
+          hostToolExecuteSupported: sessionToolAPI !== undefined,
+        },
         staleSessionMappings: [],
         renameWarnings: [],
         incidents: [],
@@ -481,9 +603,6 @@ export const AntigravityV2Plugin = Plugin.define({
         }
       },
     })
-
-    const registrations: Registration[] = []
-    let disposed = false
 
     // Register the antigravity-acp provider with static ACP catalog models.
     registrations.push(await ctx.provider.transform((editor) => {
@@ -569,13 +688,24 @@ export const AntigravityV2Plugin = Plugin.define({
       ),
     )
 
-    // ACP context hook: apply the prompt policy to the system prompt.
+    // ACP context hook: apply the prompt policy and dynamic hybrid overlay.
     registrations.push(
       await ctx.session.hook(
         "context",
         async (event) => {
           try {
-            applyPromptPolicy(event.system, acpPromptPolicy)
+            let overlay = AGY_OVERLAY_TEXT
+            if (bridgeServer !== undefined && sessionToolAPI !== undefined) {
+              const exposed = await refreshExposedTools()
+              if (exposed !== undefined) {
+                overlay = buildAgyOverlay({
+                  bridgeActive: true,
+                  subagentBridged: exposed.includes("subagent"),
+                  exposedToolSummary: exposed,
+                })
+              }
+            }
+            applyPromptPolicy(event.system, createPromptPolicy({ overlay }))
           } catch (error) {
             onDiagnostic("warn", "ACP prompt policy failed; using the untrimmed prompt", {
               error: String(error),
@@ -621,6 +751,10 @@ export const AntigravityV2Plugin = Plugin.define({
       // drop it.
       clearActiveRouter(routerGeneration)
       lifetime.abort(new Error("Antigravity plugin disposed"))
+      await bridgeServer?.close()
+      for (const reg of registrations) {
+        await reg.dispose?.().catch(() => undefined)
+      }
       await router.dispose?.()
       await dashboardRpc.dispose()
     }
@@ -632,7 +766,7 @@ export const AntigravityV2Plugin = Plugin.define({
         if (event.type !== "session.deleted" && event.type !== "session.archived") continue
         const sessionID = event.data?.sessionID
         if (typeof sessionID !== "string") continue
-        await manager.clearSession(sessionID)
+        await activeManager.clearSession(sessionID)
         await acpFormGateway.cancelAll(sessionID).catch((error) => {
           onDiagnostic("warn", "ACP: failed to cancel pending forms", {
             openCodeSessionID: sessionID,
