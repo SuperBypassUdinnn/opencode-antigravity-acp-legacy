@@ -623,6 +623,7 @@ describe("AntigravityV2Plugin ACP-only setup", () => {
       expect(exposure?.isToolPermitted?.("subagent")).toBe(true)
       expect(exposure?.isToolPermitted?.("worktree_status")).toBe(true)
       expect(exposure?.isToolPermitted?.("shell")).toBe(false)
+      expect(exposure?.isToolPermitted?.("lsp")).toBe(false)
 
       const listRes = await fetch(`${exposure!.bridgeUrl}/tools/list`, {
         headers: { Authorization: `Bearer ${exposure!.bridgeToken}` },

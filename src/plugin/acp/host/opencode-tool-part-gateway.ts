@@ -29,6 +29,7 @@
 //     (runtime feature detection), outputText/displayName helpers.
 //
 //
+import { CAPABILITIES } from "../../expose/capabilities/gamepad-list"
 import type { BridgedCallTracker } from "../../expose/host-server"
 import type { AcpToolCallObservation, ToolPartGateway } from "../ports"
 import type { QuestionStateProvider } from "./opencode-form-gateway"
@@ -131,6 +132,7 @@ function formatRawOutput(value: unknown): string | undefined {
     if (serialized === undefined || serialized === "{}" || serialized === "[]") return undefined
     return truncateOutput(serialized)
   } catch {
+    // Non-serializable fallback values (circular references, BigInt) have no text representation.
     return undefined
   }
 }
@@ -202,25 +204,31 @@ export function createOpencodeToolPartGateway(options: {
     // failure was never handed to the host bridge. A call is bridged either
     // because this frame carries name + rawInput, or because it is a sparse
     // update for a previously tracked toolCallId.
+    const rawInnerToolName = readStringField(observation.rawInput, "ToolName", "tool")
+    const isLocalCapability = rawInnerToolName.length > 0 && Object.hasOwn(CAPABILITIES, rawInnerToolName)
     const frameIsBridged =
       bridgedTools?.enabled === true &&
       observation.name === "call_mcp_tool" &&
-      readStringField(observation.rawInput, "ServerName", "server") === BRIDGED_MCP_SERVER_NAME
+      readStringField(observation.rawInput, "ServerName", "server") === BRIDGED_MCP_SERVER_NAME &&
+      !isLocalCapability
     const sparseBridged = !frameIsBridged && bridgedTools?.enabled === true && bridgedCallNames.has(id)
     const isBridgedCall = frameIsBridged || sparseBridged
     let innerToolName = ""
     if (frameIsBridged) {
-      innerToolName = readStringField(observation.rawInput, "ToolName", "tool")
+      innerToolName = rawInnerToolName
       if (innerToolName.length > 0) trackBridgedCall(id, innerToolName)
     } else if (sparseBridged) {
       innerToolName = bridgedCallNames.get(id) ?? ""
     }
     if (isBridgedCall) {
       if (!FAILURE_STATUSES.has(status)) {
-        // Non-failure statuses suppress the duplicate card. A completed call is
-        // terminal, so clear its entry; in-progress/pending/unknown keep it
-        // until a terminal frame arrives.
-        if (status === COMPLETED_STATUS) bridgedCallNames.delete(id)
+        // Non-failure statuses suppress the duplicate card. On terminal
+        // completion, consume the tracker entry so a later pre-bridge failure
+        // for the same tool name cannot match a stale entry, then clear the id.
+        if (status === COMPLETED_STATUS) {
+          if (innerToolName.length > 0) bridgedTools.tracker?.consumeHandled(sessionID, innerToolName)
+          bridgedCallNames.delete(id)
+        }
         return true
       }
       // Terminal failure: suppress only when the host bridge confirmed the

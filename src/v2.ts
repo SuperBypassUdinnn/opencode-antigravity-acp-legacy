@@ -28,6 +28,7 @@ import type { CredentialSource, ToolPartGateway } from "./plugin/acp/ports"
 import { AGY_OVERLAY_TEXT, buildAgyOverlay } from "./plugin/acp/agy-overlay"
 import { createPromptPolicy } from "./plugin/acp/prompt-policy"
 import { filterExposedTools, isHardDenylisted, isToolAllowlisted } from "./plugin/expose/allowlist"
+import { isRecord } from "./plugin/expose/guards"
 import { CAPABILITIES } from "./plugin/expose/capabilities/gamepad-list"
 import {
   createBridgedCallTracker,
@@ -89,6 +90,26 @@ function transportClientFetch(): Fetch {
  * provider with ACP model hooks, context hook, SDK hook, tool-part detection,
  * and disposal. No native Google inference path, no ctx.integration, no
  * ctx.tool.transform, no google model transforms, and no google SDK hook. */
+async function listBridgeAgents(agentSurface: unknown) {
+  const listFn = (agentSurface as { list?: () => Promise<unknown> } | undefined)?.list
+  if (typeof listFn !== "function") return []
+  const raw = await listFn.call(agentSurface)
+  const data = Array.isArray(raw)
+    ? raw
+    : isRecord(raw) && Array.isArray(raw.data)
+      ? raw.data
+      : []
+  return data
+    .filter(isRecord)
+    .filter((item) => typeof item.id === "string" && item.id.length > 0)
+    .map((item) => ({
+      id: item.id as string,
+      ...(typeof item.mode === "string" ? { mode: item.mode } : {}),
+      ...(typeof item.hidden === "boolean" ? { hidden: item.hidden } : {}),
+      ...(typeof item.description === "string" ? { description: item.description } : {}),
+    }))
+}
+
 export const AntigravityV2Plugin = Plugin.define({
   id: "opencode-antigravity-acp",
   async setup(ctx) {
@@ -215,25 +236,6 @@ export const AntigravityV2Plugin = Plugin.define({
     const exposeEnabled = acpConfig.acp_tool_expose === true
     const exposeAllowlist = acpConfig.acp_tool_expose_allowlist ?? []
     let manager: ProfileRuntimeManager | undefined
-    const listAgentsForBridge = async () => {
-      const listFn = (ctx.agent as { list?: () => Promise<unknown> } | undefined)?.list
-      if (typeof listFn !== "function") return []
-      const raw = await listFn.call(ctx.agent)
-      const data = Array.isArray(raw)
-        ? raw
-        : raw !== null && typeof raw === "object" && "data" in raw && Array.isArray((raw as { data?: unknown }).data)
-          ? (raw as { data: unknown[] }).data
-          : []
-      return data
-        .filter((item): item is Record<string, unknown> => item !== null && typeof item === "object" && !Array.isArray(item))
-        .filter((item) => typeof item.id === "string" && item.id.length > 0)
-        .map((item) => ({
-          id: item.id as string,
-          ...(typeof item.mode === "string" ? { mode: item.mode } : {}),
-          ...(typeof item.hidden === "boolean" ? { hidden: item.hidden } : {}),
-          ...(typeof item.description === "string" ? { description: item.description } : {}),
-        }))
-    }
     let bridgeServer: LocalToolBridgeServerHandle | undefined
     if (exposeEnabled && exposeAllowlist.length > 0 && sessionToolAPI !== undefined) {
       try {
@@ -241,7 +243,7 @@ export const AntigravityV2Plugin = Plugin.define({
           sessionTool: sessionToolAPI,
           allowlist: exposeAllowlist,
           resolveSessionContext: (conversationId) => manager?.resolveSessionContext(conversationId),
-          listAgents: listAgentsForBridge,
+          listAgents: () => listBridgeAgents(ctx.agent),
           bridgedCalls,
           onDiagnostic,
         })
@@ -280,8 +282,7 @@ export const AntigravityV2Plugin = Plugin.define({
     }
     const isToolPermitted = (toolName: string): boolean => {
       if (isHardDenylisted({ id: toolName, name: toolName })) return false
-      if (exposedToolIds.has(toolName)) return true
-      return isToolAllowlisted({ id: toolName, name: toolName }, exposeAllowlist)
+      return exposedToolIds.has(toolName)
     }
 
     const toolPartGateway = toolPartAPI
@@ -753,7 +754,11 @@ export const AntigravityV2Plugin = Plugin.define({
       lifetime.abort(new Error("Antigravity plugin disposed"))
       await bridgeServer?.close()
       for (const reg of registrations) {
-        await reg.dispose?.().catch(() => undefined)
+        await reg.dispose?.().catch((error: unknown) => {
+          onDiagnostic("debug", "ACP: failed to dispose plugin registration", {
+            error: error instanceof Error ? error.message : String(error),
+          })
+        })
       }
       await router.dispose?.()
       await dashboardRpc.dispose()

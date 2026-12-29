@@ -16,6 +16,7 @@ import { pathToFileURL } from "node:url"
 import type { CapabilityAdapter } from "./capabilities/types"
 import { CapabilityError } from "./capabilities/types"
 import { CAPABILITIES } from "./capabilities/gamepad-list"
+import { isRecord, nonEmptyString } from "./guards"
 
 const ENV_ALLOWLIST = "ACP_TOOL_EXPOSE_ALLOWLIST"
 const ENV_BRIDGE_URL = "ACP_TOOL_BRIDGE_URL"
@@ -28,21 +29,12 @@ const INITIALIZE_RESULT = {
   serverInfo: { name: SERVER_NAME, version: "0.1.0" },
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === "object" && !Array.isArray(value)
-}
-
 function errorName(err: unknown): string {
   return err instanceof Error ? err.name : typeof err
 }
 
-function nonEmpty(value: string | undefined): string | undefined {
-  const trimmed = value?.trim()
-  return trimmed && trimmed.length > 0 ? trimmed : undefined
-}
-
 function normalizeBridgeUrl(value: string | undefined): string | undefined {
-  const trimmed = nonEmpty(value)
+  const trimmed = nonEmptyString(value)
   if (trimmed === undefined) return undefined
   const stripped = trimmed.replace(/\/+$/, "")
   return stripped.length > 0 ? stripped : undefined
@@ -79,7 +71,7 @@ export function createAggregator(opts: {
 }): { handle: (line: string) => Promise<string | null>; toolNames: () => string[] } {
   const raw = opts.allowlist
   const bridgeUrl = normalizeBridgeUrl(opts.bridgeUrl)
-  const bridgeToken = nonEmpty(opts.bridgeToken)
+  const bridgeToken = nonEmptyString(opts.bridgeToken)
   const proxyMode = bridgeUrl !== undefined && bridgeToken !== undefined
   const hasPartialBridge = !proxyMode && (bridgeUrl !== undefined || bridgeToken !== undefined)
   const fetchFn = opts.fetchImpl ?? fetch
@@ -243,7 +235,7 @@ export function createAggregator(opts: {
 export async function runAggregator(): Promise<void> {
   const rawAllowlist = parseEnvAllowlist(process.env[ENV_ALLOWLIST])
   const bridgeUrl = normalizeBridgeUrl(process.env[ENV_BRIDGE_URL])
-  const bridgeToken = nonEmpty(process.env[ENV_BRIDGE_TOKEN])
+  const bridgeToken = nonEmptyString(process.env[ENV_BRIDGE_TOKEN])
   const proxyActive = bridgeUrl !== undefined && bridgeToken !== undefined
   const server = createAggregator({
     allowlist: proxyActive ? rawAllowlist : normalizeAllowlist(rawAllowlist),

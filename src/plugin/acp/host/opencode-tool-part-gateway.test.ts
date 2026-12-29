@@ -894,4 +894,85 @@ describe("createOpencodeToolPartGateway", () => {
     const fails = api.calls.filter((c) => c.method === "fail")
     expect(fails.map((c) => (c.input as { message?: string }).message)).toEqual(["task not found"])
   })
+
+  it("consumes tracker entries on completed bridged calls so later pre-bridge failures surface", async () => {
+    const api = recordingAPI()
+    const tracker = createBridgedCallTracker()
+    const gateway = createOpencodeToolPartGateway({
+      toolPart: api.api,
+      onDiagnostic: () => undefined,
+      bridgedTools: { enabled: true, tracker },
+    })
+
+    tracker.markActive("ses_1", "subagent")
+    await gateway.reflect(
+      {
+        toolCallId: "call_ok_1",
+        name: "call_mcp_tool",
+        status: "in_progress",
+        rawInput: { ServerName: "opencode-tools", ToolName: "subagent" },
+      },
+      { openCodeSessionID: "ses_1" },
+    )
+    await gateway.reflect(
+      { toolCallId: "call_ok_1", status: "completed" },
+      { openCodeSessionID: "ses_1" },
+    )
+    expect(api.calls).toEqual([])
+
+    const preBridgeFail = await gateway.reflect(
+      {
+        toolCallId: "call_fail_2",
+        name: "call_mcp_tool",
+        status: "failed",
+        rawInput: { ServerName: "opencode-tools", ToolName: "subagent" },
+        content: [{ type: "text", text: "bridge unreachable" }],
+      },
+      { openCodeSessionID: "ses_1" },
+    )
+    expect(preBridgeFail).toBe(true)
+    expect(api.calls).toEqual([
+      {
+        method: "fail",
+        input: { sessionID: "ses_1", id: "call_fail_2", message: "bridge unreachable" },
+      },
+    ])
+  })
+
+  it("renders local capabilities (gamepad-list) even when the HTTP tool bridge is enabled", async () => {
+    const api = recordingAPI()
+    const tracker = createBridgedCallTracker()
+    const gateway = createOpencodeToolPartGateway({
+      toolPart: api.api,
+      onDiagnostic: () => undefined,
+      bridgedTools: { enabled: true, tracker },
+    })
+
+    const res = await gateway.reflect(
+      {
+        toolCallId: "call_cap_1",
+        name: "call_mcp_tool",
+        status: "completed",
+        rawInput: { ServerName: "opencode-tools", ToolName: "gamepad-list", Arguments: {} },
+        content: [{ type: "text", text: "23 devices" }],
+      },
+      { openCodeSessionID: "ses_1" },
+    )
+    expect(res).toBe(true)
+    expect(api.calls).toEqual([
+      {
+        method: "start",
+        input: {
+          sessionID: "ses_1",
+          id: "call_cap_1",
+          name: "call_mcp_tool",
+          input: { server: "opencode-tools", tool: "gamepad-list", arguments: {} },
+        },
+      },
+      {
+        method: "complete",
+        input: { sessionID: "ses_1", id: "call_cap_1", output: "23 devices" },
+      },
+    ])
+  })
 })

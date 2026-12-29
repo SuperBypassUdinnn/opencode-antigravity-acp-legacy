@@ -289,17 +289,28 @@ meaningful display input without risking unbounded payloads. Tool output joins b
 `{ type: "content", content: { type: "text", text } }` blocks; when `content`
 is absent, `SseSynthesizer` forwards `rawOutput` (falling back to `output`) on
 `AcpToolCallObservation` and the tool-part gateway extracts text/content or
-bounded JSON (capped at 8192 characters) so tools such as `manage_task` and
-`search_web` do not render `(no output)`. Unmapped tools keep their own name
-with all input redacted.
+bounded JSON (capped at 8192 characters) so tools that send `rawOutput` or
+`output` without `content` still render readable output. Live wire capture on
+`agy` 1.6.4 (2026-12-29) confirmed an upstream limitation where completed
+`tool_call_update` frames for `manage_task` and `search_web` arrive once with
+only `["sessionUpdate","toolCallId","name","args","status","kind","title","rawInput"]`
+(`content`, `rawOutput`, and `output` all absent), and `edit_file` arrives with
+a `{ type: "diff", path, newText, oldText }` content block plus `rawOutput: {}`
+and no text block; those cards therefore legitimately render `(no output)` in
+the text slot (while `edit_file` diffs still render through `metadata.files[]`).
+Unmapped tools keep their own name with all input redacted.
 
 When `createOpencodeToolPartGateway` is given `bridgedTools: { enabled: true,
 tracker? }`, `call_mcp_tool` observations targeting `opencode-tools`
-(`ServerName` or canonical `server`) suppress duplicate cards because
-`ctx.session.tool.execute` publishes the native tool part: non-failure statuses
-(`in_progress`, `pending`, unknown, `completed`) return `true` with no
-`toolPart.start`/`complete` calls and no narration fallback, and terminal
-failures (`failed`, `error`, `cancelled`/`canceled`) return `true` only when
+(`ServerName` or canonical `server`) for host tools (excluding direct local
+capabilities such as `gamepad-list`, which never publish a native OpenCode
+tool part) suppress duplicate cards because `ctx.session.tool.execute`
+publishes the native tool part: non-failure statuses (`in_progress`, `pending`,
+unknown, `completed`) return `true` with no `toolPart.start`/`complete` calls
+and no narration fallback, terminal `completed` consumes the corresponding
+`tracker` entry so later pre-bridge failures for the same tool name cannot
+match a stale record, and terminal failures (`failed`, `error`,
+`cancelled`/`canceled`) return `true` only when
 `tracker.consumeHandled(sessionID, toolName)` confirms the host bridge already
 received the call (pre-bridge failures with a missing tracker, empty inner tool
 name, or unmatched tracker entry still call `toolPart.fail`). Because agy may
@@ -308,9 +319,9 @@ split a call across a full `tool_call` frame (name + rawInput) and sparse
 bridged `toolCallId` -> inner tool name in a bounded per-gateway map (FIFO
 evicted at 256 entries) so sparse updates match the same call; terminal statuses
 clear the entry. When `bridgedTools` is absent or disabled, `opencode-tools`
-calls render normally; non-bridged MCP calls and `read_file` observations for
-`<gemini-dir>/antigravity-cli/mcp/opencode-tools/*.json` always render
-normally.
+calls render normally; local capabilities, non-bridged MCP calls, and
+`read_file` observations for `<gemini-dir>/antigravity-cli/mcp/opencode-tools/*.json`
+always render normally.
 
 For completed edit-family tool calls (`diff: true` in `AGY_TO_NATIVE`), the
 tool-part gateway calls `buildDiffMetadata` to construct `metadata.files[]`

@@ -85,6 +85,7 @@ import {
   isHardDenylisted,
   isToolAllowlisted,
 } from "../expose/allowlist"
+import { nonEmptyString } from "../expose/guards"
 
 /**
  * Maximum time the runtime waits for a permission decision before answering
@@ -2139,12 +2140,6 @@ function normalizeToolTarget(source: {
         ? source.args
         : undefined
   return { kind, name, locations: source.locations, rawInput, diffs: source.diffs }
-}
-
-function nonEmptyString(value: unknown): string | undefined {
-  if (typeof value !== "string") return undefined
-  const trimmed = value.trim()
-  return trimmed.length > 0 ? trimmed : undefined
 }
 
 function nonEmptyToolCallId(value: unknown): string | undefined {

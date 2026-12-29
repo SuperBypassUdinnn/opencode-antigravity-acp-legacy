@@ -17,6 +17,7 @@
  *   (broad codebase research and parallel two-axis code-review).
  */
 export interface AgyOverlayOptions {
+  /** Retained per Spec 5 signature; only `subagentBridged` switches Mode A vs Mode B. */
   readonly bridgeActive?: boolean
   readonly subagentBridged?: boolean
   readonly exposedToolSummary?: readonly string[]

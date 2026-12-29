@@ -8,7 +8,8 @@ import type { IncomingMessage, ServerResponse } from "node:http"
 
 import { filterExposedTools, isHardDenylisted, isToolAllowlisted } from "./allowlist"
 import { CAPABILITIES } from "./capabilities/gamepad-list"
-import { CapabilityError } from "./capabilities/types"
+import { CapabilityError, type CapabilityAdapter } from "./capabilities/types"
+import { isRecord, nonEmptyString } from "./guards"
 
 const CONVERSATION_ID_META_KEY = "antigravity.google/conversation_id"
 const MAX_BODY_BYTES = 2 * 1024 * 1024
@@ -83,10 +84,6 @@ interface McpToolEntry {
   name: string
   description: string
   inputSchema: Readonly<Record<string, unknown>>
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === "object" && !Array.isArray(value)
 }
 
 function errorType(err: unknown): string {
@@ -267,72 +264,85 @@ async function handleToolsList(
   writeJson(res, 200, { tools })
 }
 
-async function handleToolsCall(
+type AuthorizedCall = {
+  ok: true
+  name: string
+  args: unknown
+  context: SessionContext
+}
+
+async function authorizeBridgeCall(
   req: IncomingMessage,
   res: ServerResponse,
   opts: LocalToolBridgeServerOptions,
-): Promise<void> {
+): Promise<AuthorizedCall | undefined> {
   const parsedBody = await readJsonBody(req)
   if (!parsedBody.ok) {
     writeJson(res, parsedBody.status, { error: parsedBody.error }, parsedBody.status === 413)
-    return
+    return undefined
   }
   if (!isRecord(parsedBody.value)) {
     writeJson(res, 400, { error: "invalid_json" })
-    return
+    return undefined
   }
   const name = typeof parsedBody.value.name === "string" ? parsedBody.value.name : ""
   if (name.length === 0) {
     writeJson(res, 400, { error: "invalid_tool_name" })
-    return
+    return undefined
   }
-  const args = parsedBody.value.arguments ?? {}
   const meta = isRecord(parsedBody.value.meta) ? parsedBody.value.meta : undefined
-  const rawConversationId = meta?.[CONVERSATION_ID_META_KEY]
-  const conversationId =
-    typeof rawConversationId === "string" && rawConversationId.length > 0
-      ? rawConversationId
-      : undefined
+  const conversationId = nonEmptyString(meta?.[CONVERSATION_ID_META_KEY])
   if (conversationId === undefined) {
     opts.onDiagnostic?.("warn", "expose: tool call rejected", { reason: "missing_conversation_id", tool: name })
     writeJson(res, 403, { error: "forbidden", reason: "missing_conversation_id" })
-    return
+    return undefined
   }
   const context = opts.resolveSessionContext(conversationId)
   if (context === undefined) {
     opts.onDiagnostic?.("warn", "expose: tool call rejected", { reason: "unknown_session", tool: name })
     writeJson(res, 403, { error: "forbidden", reason: "unknown_session" })
-    return
+    return undefined
   }
   if (context.isAux) {
     opts.onDiagnostic?.("warn", "expose: tool call rejected", { reason: "auxiliary_session", tool: name })
     writeJson(res, 403, { error: "forbidden", reason: "auxiliary_session" })
+    return undefined
+  }
+  return { ok: true, name, args: parsedBody.value.arguments ?? {}, context }
+}
+
+async function handleLocalCapabilityCall(
+  res: ServerResponse,
+  adapter: CapabilityAdapter,
+  args: unknown,
+  opts: LocalToolBridgeServerOptions,
+): Promise<void> {
+  const allowed =
+    !isHardDenylisted({ id: adapter.id, name: adapter.toolName }) &&
+    isToolAllowlisted({ id: adapter.id, name: adapter.toolName }, opts.allowlist)
+  if (!allowed) {
+    opts.onDiagnostic?.("warn", "expose: tool call rejected", { reason: "tool_not_allowed", tool: adapter.toolName })
+    writeJson(res, 403, { error: "forbidden", reason: "tool_not_allowed" })
     return
   }
-
-  const capabilityFactory = Object.hasOwn(CAPABILITIES, name) ? CAPABILITIES[name] : undefined
-  if (capabilityFactory !== undefined) {
-    const adapter = capabilityFactory()
-    const allowed =
-      !isHardDenylisted({ id: adapter.id, name: adapter.toolName }) &&
-      isToolAllowlisted({ id: adapter.id, name: adapter.toolName }, opts.allowlist)
-    if (!allowed) {
-      opts.onDiagnostic?.("warn", "expose: tool call rejected", { reason: "tool_not_allowed", tool: name })
-      writeJson(res, 403, { error: "forbidden", reason: "tool_not_allowed" })
-      return
-    }
-    try {
-      const output = await adapter.execute(isRecord(args) ? args : {})
-      writeJson(res, 200, { content: [{ type: "text", text: output.text }], isError: false })
-    } catch (err) {
-      const phase = err instanceof CapabilityError ? err.phase : "call"
-      const text = err instanceof CapabilityError ? err.message : `${adapter.id} failed in phase ${phase}`
-      opts.onDiagnostic?.("warn", "expose: capability execution failed", { tool: name, phase })
-      writeJson(res, 200, { content: [{ type: "text", text }], isError: true })
-    }
-    return
+  try {
+    const output = await adapter.execute(isRecord(args) ? args : {})
+    writeJson(res, 200, { content: [{ type: "text", text: output.text }], isError: false })
+  } catch (err) {
+    const phase = err instanceof CapabilityError ? err.phase : "call"
+    const text = err instanceof CapabilityError ? err.message : `${adapter.id} failed in phase ${phase}`
+    opts.onDiagnostic?.("warn", "expose: capability execution failed", { tool: adapter.toolName, phase })
+    writeJson(res, 200, { content: [{ type: "text", text }], isError: true })
   }
+}
 
+async function handleSessionToolCall(
+  res: ServerResponse,
+  name: string,
+  args: unknown,
+  openCodeSessionID: string,
+  opts: LocalToolBridgeServerOptions,
+): Promise<void> {
   let definitions: ReadonlyArray<SessionToolDefinition>
   try {
     definitions = await opts.sessionTool.definitions()
@@ -351,10 +361,10 @@ async function handleToolsCall(
     return
   }
 
-  opts.bridgedCalls?.markActive(context.openCodeSessionID, name)
+  opts.bridgedCalls?.markActive(openCodeSessionID, name)
   try {
     const result = await opts.sessionTool.execute({
-      sessionID: context.openCodeSessionID,
+      sessionID: openCodeSessionID,
       tool: name,
       input: args,
     })
@@ -373,6 +383,21 @@ async function handleToolsCall(
     })
     writeJson(res, 200, { content: [{ type: "text", text: "tool execution failed" }], isError: true })
   }
+}
+
+async function handleToolsCall(
+  req: IncomingMessage,
+  res: ServerResponse,
+  opts: LocalToolBridgeServerOptions,
+): Promise<void> {
+  const call = await authorizeBridgeCall(req, res, opts)
+  if (call === undefined) return
+  const capabilityFactory = Object.hasOwn(CAPABILITIES, call.name) ? CAPABILITIES[call.name] : undefined
+  if (capabilityFactory !== undefined) {
+    await handleLocalCapabilityCall(res, capabilityFactory(), call.args, opts)
+    return
+  }
+  await handleSessionToolCall(res, call.name, call.args, call.context.openCodeSessionID, opts)
 }
 
 export async function startLocalToolBridgeServer(

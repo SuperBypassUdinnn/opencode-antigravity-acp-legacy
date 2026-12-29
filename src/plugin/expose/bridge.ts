@@ -23,14 +23,10 @@ import type { AcpMcpServer } from "../acp/ports"
 
 import { normalizeAllowlist } from "./aggregator"
 import { HARD_DENYLIST, expandAllowlistTokens } from "./allowlist"
+import { nonEmptyString } from "./guards"
 
 const BRIDGE_NAME = "opencode-tools"
 const AGGREGATOR_REL = join("dist", "src", "plugin", "expose", "aggregator.js")
-
-function nonEmpty(value: string | undefined): string | undefined {
-  const trimmed = value?.trim()
-  return trimmed && trimmed.length > 0 ? trimmed : undefined
-}
 
 export function resolveAggregatorEntryPath(fromUrl: string = import.meta.url): string {
   let dir = dirname(fileURLToPath(fromUrl))
@@ -53,8 +49,8 @@ export function buildBridgeEntry(opts: {
   bridgeUrl?: string
   bridgeToken?: string
 }): AcpMcpServer | null {
-  const bridgeUrl = nonEmpty(opts.bridgeUrl)
-  const bridgeToken = nonEmpty(opts.bridgeToken)
+  const bridgeUrl = nonEmptyString(opts.bridgeUrl)
+  const bridgeToken = nonEmptyString(opts.bridgeToken)
   if (bridgeUrl !== undefined && bridgeToken !== undefined) {
     const effective = expandAllowlistTokens(opts.allowlist).filter((token) => !HARD_DENYLIST.has(token))
     if (effective.length === 0) return null
