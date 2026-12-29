@@ -281,4 +281,16 @@ describe("buildAgyOverlay", () => {
     expect(overlay).not.toContain("opencode-tools")
     expect(overlay).not.toContain("worktree:*")
   })
+
+  it("guides agy to slice logs with read_file and summarize verbose run_command output", () => {
+    for (const overlay of [
+      AGY_OVERLAY_TEXT,
+      buildAgyOverlay({ bridgeActive: true, subagentBridged: true, exposedToolSummary: ["subagent"] }),
+    ]) {
+      expect(overlay).toContain("StartLine/EndLine")
+      expect(overlay).toContain("test-gate")
+      expect(overlay).toContain("/tmp/opencode/<name>.log")
+      expect(estimateTokens(overlay)).toBeLessThan(1200)
+    }
+  })
 })

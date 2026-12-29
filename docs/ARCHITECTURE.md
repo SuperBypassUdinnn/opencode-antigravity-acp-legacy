@@ -271,9 +271,15 @@ barrier timers and drains queued frames immediately.
 
 The mapping table emits the canonical TUI display names (`shell`, `read`,
 `write`, `edit`, `grep`, `glob`, `webfetch`, `websearch`, `subagent`,
-`todowrite`, `call_mcp_tool`) and maps agy's PascalCase `rawInput` keys
-(`CommandLine`, `Path`, `Content`, `Pattern`, `Query`, `Url`, `Role`,
-`TypeName`, `Model`, `Action`, `ServerName`, `ToolName`, `Arguments`) onto the
+`todowrite`, `call_mcp_tool`, including agy aliases `view_file`,
+`write_to_file`, `replace_file_content`, `search_web`, and `read_url_content`),
+keeps agy-specific tools under their own names with only safe allowlisted
+fields (`manage_subagents`, `manage_task`, `schedule`, `define_subagent`,
+`send_message`, `list_resources`, `read_resource`, `run_workflow`, `swarm`;
+omitting raw `Input`, `Prompt`, `SystemPrompt`, `Message`, `Script`, `Args`,
+and `brief`), and maps agy's PascalCase `rawInput` keys (`CommandLine`, `Path`,
+`Content`, `Pattern`, `Query`, `Url`, `Role`, `TypeName`, `Model`, `Action`,
+`TaskId`, `ConversationIds`, `ServerName`, `ToolName`, `Arguments`) onto the
 canonical input keys each renderer reads, so specialized cards render instead
 of the generic fallback. For `call_mcp_tool`, `redactInput` preserves `server`,
 `tool`, and `arguments` while bounding oversized serialized `arguments` to
