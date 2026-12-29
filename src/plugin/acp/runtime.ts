@@ -291,9 +291,6 @@ export class AcpRuntime {
   // One wait bound timer per in-flight permission wait: concurrent permission
   // requests time out independently and none of them survives dispose().
   private readonly permissionTimers = new Set<ReturnType<typeof setTimeout>>()
-  // The MCP list resolved once per agy session (per connection). Reset when
-  // the child respawns so the new session re-resolves from the current catalog.
-  private mcpServersCache: AcpMcpServer[] | null = null
   private flags = {
     tosDisabled: false,
     verificationRequired: false,
@@ -308,6 +305,9 @@ export class AcpRuntime {
   // respawn or sibling session never suppresses session/load for another
   // persisted session.
   private readonly loadedSessions = new WeakMap<AcpConnection, Set<string>>()
+  // Last applied MCP server signature per connection and agy session id, used
+  // to detect drift on already-loaded primary sessions and trigger reload.
+  private readonly appliedMcpSignature = new WeakMap<AcpConnection, Map<string, string>>()
   private readonly systemPromptAppendCache = new Map<
     AcpConnection,
     { supported: boolean; shape: "session-new-param" | "prompt-param" | "unsupported" } | null
@@ -925,9 +925,12 @@ export class AcpRuntime {
     // stays the host location and every fallback (missing or empty cwd) keeps
     // today's behavior.
     const sessionCwd = input.cwd !== undefined && input.cwd.length > 0 ? input.cwd : this.cwd
-    // Resolve the MCP list once per agy session; every session establishment
-    // path in this turn reuses the same resolved list.
-    const mcpServers = await this.resolvedMcpServers()
+    // Resolve live MCP servers per primary turn so toggles and config edits
+    // take effect without restarting agy. Auxiliary turns always receive []
+    // and never call mcp.list() or inject opencode-tools.
+    const primary = isPrimaryKey(input.key)
+    const mcpServers = primary ? await this.resolveLiveMcpServers() : []
+    const liveMcpSig = mcpSignature(mcpServers)
     attempt.mcpCount = mcpServers.length
 
     let sessionId: string
@@ -988,13 +991,43 @@ export class AcpRuntime {
         await this.applyTurnConfig(conn, sessionId, input)
       } else {
         const mapped = this.sessionMap.get(key)
-        if (mapped && this.loadedSet(conn).has(mapped.agySessionId)) {
+        const alreadyLoaded = mapped !== undefined && this.loadedSet(conn).has(mapped.agySessionId)
+        const appliedSig = mapped ? this.appliedMcpSignature.get(conn)?.get(mapped.agySessionId) : undefined
+        const mcpDrifted = primary && alreadyLoaded && appliedSig !== liveMcpSig
+        if (mapped && alreadyLoaded && !mcpDrifted) {
           sessionId = mapped.agySessionId
           await this.applyTurnConfig(conn, sessionId, input)
         } else if (mapped) {
-          // Rebuild the MCP list from the recorded server names against the
-          // current catalog so a reload never re-sends stale definitions.
-          const loadServers = await this.rebuiltMcpServers(persisted)
+          // Probe verdict (agy 1.6.4, isolated --gemini-dir, unbilled):
+          // in-process session/load on the same AcpConnection initializes
+          // newly added MCP servers without restarting agy (alpha stayed warm,
+          // beta ran server/discover -> initialize -> tools/list and appeared
+          // under antigravity-cli/mcp/). On drift we reload via
+          // conn.loadSession with live mcpServers and fall back to replayFresh
+          // on non-notice errors. Unverified without a billed turn: model
+          // tools/call against beta and whether removing a server detaches it
+          // from the active tool list.
+          if (mcpDrifted) {
+            this.onDiagnostic(
+              "debug",
+              "ACP: MCP signature drifted on active session; reloading via session/load",
+              {
+                agySessionID: mapped.agySessionId,
+                openCodeSessionID: input.key.openCodeSessionID,
+                mcpCount: mcpServers.length,
+              },
+            )
+          } else if (persisted && persisted.mcpSignature !== liveMcpSig) {
+            this.onDiagnostic(
+              "warn",
+              "ACP: live MCP server list differs from the persisted signature; loading with live list",
+              {
+                agySessionID: mapped.agySessionId,
+                openCodeSessionID: input.key.openCodeSessionID,
+                mcpCount: mcpServers.length,
+              },
+            )
+          }
           try {
             const info = await conn.loadSession(
               mapped.agySessionId,
@@ -1013,10 +1046,11 @@ export class AcpRuntime {
                     : notice.message,
                 )
               },
-              loadServers,
+              mcpServers,
             )
             sessionId = info.sessionId
             this.markSessionLoaded(conn, sessionId)
+            this.recordAppliedMcpSignature(conn, sessionId, liveMcpSig)
             await conn.setModel(sessionId, input.modelId, info.models.availableModels)
             await this.applyTurnConfig(conn, sessionId, input)
             newDeltaModelId = info.models.currentModelId
@@ -1029,6 +1063,7 @@ export class AcpRuntime {
             if (classifyNoticeText(String(err)).kind !== "none") {
               throw this.enrichTurnFailure(err)
             }
+            this.unmarkSessionLoaded(conn, mapped.agySessionId)
             await this.store.remove(key).catch((removeError) => {
               this.onDiagnostic(
                 "warn",
@@ -1393,13 +1428,13 @@ export class AcpRuntime {
   }
 
   /**
-   * Resolve the MCP server list once per agy session (per connection). The
-   * result is cached until the child respawns. A catalog failure must not
-   * fail the turn: a warning is logged and an empty list is used, so the turn
-   * proceeds without MCP servers.
+   * Resolve the live MCP server list for a primary turn. Never cached across
+   * turns so server toggles and config edits take effect on the next turn.
+   * Auxiliary turns must never call this (they always receive `[]`). A catalog
+   * failure logs a warning and falls back to an empty catalog list so the turn
+   * proceeds without catalog servers.
    */
-  private async resolvedMcpServers(): Promise<AcpMcpServer[]> {
-    if (this.mcpServersCache !== null) return this.mcpServersCache
+  private async resolveLiveMcpServers(): Promise<AcpMcpServer[]> {
     const start = Date.now()
     let servers: AcpMcpServer[]
     try {
@@ -1413,8 +1448,7 @@ export class AcpRuntime {
       })
       servers = []
     }
-    this.mcpServersCache = this.maybeAppendBridge(servers)
-    return this.mcpServersCache
+    return this.maybeAppendBridge(servers)
   }
 
   /**
@@ -1505,30 +1539,6 @@ export class AcpRuntime {
       bridgeActive,
     })
     return [...servers, bridge]
-  }
-
-  /**
-   * Rebuild the MCP list for `session/load` from the recorded server names
-   * against the current catalog. Logs a warning for a recorded name that no
-   * longer exists and when the rebuilt signature differs from the recorded
-   * one. Environment values, headers and URLs are never logged.
-   */
-  private async rebuiltMcpServers(record: AcpSessionRecord | undefined): Promise<AcpMcpServer[]> {
-    const all = await this.resolvedMcpServers()
-    const names = record?.mcpServers ?? []
-    const servers = all.filter((server) => names.includes(server.name))
-    for (const name of names) {
-      if (!servers.some((server) => server.name === name)) {
-        this.onDiagnostic(
-          "warn",
-          `ACP: recorded MCP server "${name}" is no longer in the catalog; omitting it`,
-        )
-      }
-    }
-    if (record && mcpSignature(servers) !== record.mcpSignature) {
-      this.onDiagnostic("warn", "ACP: rebuilt MCP server list differs from the persisted signature")
-    }
-    return servers
   }
 
   /**
@@ -1733,7 +1743,6 @@ export class AcpRuntime {
         throw new Error("runtime disposed")
       }
       this.connection = connection
-      this.mcpServersCache = null
       this.activityCount = 0
       this.armIdleTimer()
       connection.process.exited().then(() => {
@@ -1930,6 +1939,20 @@ export class AcpRuntime {
   private unmarkSessionLoaded(conn: AcpConnection, sessionId: string): void {
     this.loadedSessions.get(conn)?.delete(sessionId)
     this.appliedConfig.get(conn)?.delete(sessionId)
+    this.appliedMcpSignature.get(conn)?.delete(sessionId)
+  }
+
+  private mcpSignatureMap(conn: AcpConnection): Map<string, string> {
+    let map = this.appliedMcpSignature.get(conn)
+    if (!map) {
+      map = new Map()
+      this.appliedMcpSignature.set(conn, map)
+    }
+    return map
+  }
+
+  private recordAppliedMcpSignature(conn: AcpConnection, sessionId: string, signature: string): void {
+    this.mcpSignatureMap(conn).set(sessionId, signature)
   }
 
   private unmarkSessionLoadedEverywhere(sessionId: string): void {
@@ -1950,6 +1973,7 @@ export class AcpRuntime {
     if (!conn) return
     this.loadedSessions.delete(conn)
     this.appliedConfig.delete(conn)
+    this.appliedMcpSignature.delete(conn)
   }
 
   /**
@@ -2032,6 +2056,7 @@ export class AcpRuntime {
     try {
       const info = await conn.newSession(cwd, meta, mcpServers)
       this.markSessionLoaded(conn, info.sessionId)
+      this.recordAppliedMcpSignature(conn, info.sessionId, mcpSignature(mcpServers))
       return info
     } catch (err) {
       if (meta !== undefined && !this.systemPromptDegraded) {
@@ -2041,6 +2066,7 @@ export class AcpRuntime {
         )
         const info = await conn.newSession(cwd, undefined, mcpServers)
         this.markSessionLoaded(conn, info.sessionId)
+        this.recordAppliedMcpSignature(conn, info.sessionId, mcpSignature(mcpServers))
         return info
       }
       throw err

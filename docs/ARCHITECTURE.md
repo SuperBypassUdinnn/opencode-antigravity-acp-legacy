@@ -23,9 +23,10 @@ Every model request flows through `ProfileRequestRouter`, which reads the
 `x-opencode-session-id` header, binds an unmapped session to the current default
 profile, and dispatches to that profile's lazy ACP stack (`AcpTransport` +
 `AcpRuntime`). When `acp_tool_expose` is on with a non-empty allowlist,
-`resolvedMcpServers` appends a single `opencode-tools` bridge MCP server (the
-allowlist baked into its environment) to the resolved list before caching, so
-agy sessions see the bridged capabilities. Each profile runs `agy acp` with its
+`resolveLiveMcpServers` appends a single `opencode-tools` bridge MCP server (the
+allowlist baked into its environment) to each primary turn's live resolved list
+(auxiliary turns always receive `[]`), so agy sessions see current bridged
+capabilities. Each profile runs `agy acp` with its
 own `$HOME`, so two profiles never share credential state, runtime children,
 conversation mapping, health state, or auxiliary sessions.
 
@@ -223,16 +224,20 @@ includes serialized tool parts): restored legacy records without
 fingerprints without spurious forks, while fresh sessions commit `2`.
 
 Session residency is tracked per `AcpConnection` via `WeakMap` sets
-(`loadedSessions`, plus per-connection `appliedConfig`), rather than a single
-runtime-wide respawn boolean. Primary and auxiliary connections never share or
-clear each other's load or config state. On a respawned connection (or whenever
-another session ran first), every persisted session missing from that
-connection's `loadedSessions` runs `session/load` before `session/prompt`; a
-failed `session/load` removes the record under its namespaced `keyID` (not the
-bare OpenCode session id) before replaying fresh, and a `-32002` /
-`Session not found` rejection from `session/prompt` evicts that session id from
-the active connection's `loadedSessions` so the next turn reloads it instead of
-repeating a bare prompt.
+(`loadedSessions`, plus per-connection `appliedConfig` and
+`appliedMcpSignature`), rather than a single runtime-wide respawn boolean.
+Primary and auxiliary connections never share or clear each other's load,
+config, or MCP signature state. On a respawned connection (or whenever another
+session ran first), every persisted session missing from that connection's
+`loadedSessions` runs `session/load` with the live MCP server list before
+`session/prompt`; when a primary session is already loaded and its live MCP
+signature drifts from `appliedMcpSignature`, the runtime reloads it via
+in-process `session/load` with the live list (falling back to `replayFresh` on
+non-notice errors). A failed `session/load` removes the record under its
+namespaced `keyID` (not the bare OpenCode session id) before replaying fresh,
+and a `-32002` / `Session not found` rejection from `session/prompt` evicts
+that session id from the active connection's `loadedSessions` so the next turn
+reloads it instead of repeating a bare prompt.
 
 ### 7. Single-use permission replies
 
@@ -489,6 +494,8 @@ Loopback host bridge (`src/plugin/expose/host-server.ts`): `detectSessionToolAPI
 Stdio thin proxy (`src/plugin/expose/aggregator.ts` and `src/plugin/expose/bridge.ts`): when both `bridgeUrl` and `bridgeToken` are non-empty, `buildBridgeEntry({ allowlist, bridgeUrl?, bridgeToken? })` expands allowlist tokens via `expandAllowlistTokens`, strips `HARD_DENYLIST` entries, returns `null` if nothing remains, and otherwise emits `opencode-tools` with `ACP_TOOL_EXPOSE_ALLOWLIST`, `ACP_TOOL_BRIDGE_URL`, and `ACP_TOOL_BRIDGE_TOKEN`. When either credential is absent or empty (stock host or partial config), `buildBridgeEntry` fails closed to local-only `normalizeAllowlist` (so presets and OpenCode tool tokens return `null`, while explicit `gamepad-list` still builds a standalone descriptor). In proxy mode (`ACP_TOOL_BRIDGE_URL` and `ACP_TOOL_BRIDGE_TOKEN` both non-empty in `runAggregator` or passed to `createAggregator`), `tools/list` sends `GET <bridgeUrl>/tools/list` with `Authorization: Bearer <token>` (normalizing trailing slashes and failing closed to `{ tools: [] }` on HTTP/network/parse errors) and `tools/call` forwards `{ name, arguments, meta: params._meta }` to `POST <bridgeUrl>/tools/call` (returning `{ content: [{ type: "text", text }], isError: true }` on HTTP/network/parse errors without crashing the stdio loop or logging tokens/URLs/payloads). `server/discover` continues returning JSON-RPC `-32601` and `initialize` reports `2025-11-25`.
 
 Single-gate ACP-hop auto-allow (`src/plugin/acp/runtime.ts` and `src/plugin/acp/transport.ts`): `toolExposure` on `AcpTransportConfig` and `AcpRuntimeOptions` accepts `{ enabled, allowlist, bridgeUrl?, bridgeToken?, isToolPermitted? }`. `maybeAppendBridge` forwards `bridgeUrl` and `bridgeToken` into `buildBridgeEntry` and logs only counts and `bridgeActive` (never tokens, URLs, or allowlist entries). In `handleServerRequest` (`session/request_permission`), the runtime immediately selects `allow_once` via `selectPermissionOption(request.options, "allow")` without calling `permission.request` or recording an entry in `pendingPermissions` only when all five conditions hold: (1) the session is primary (not in `auxAgySessionIds`; auxiliary connections cancel unconditionally), (2) `toolExposure.enabled === true` with non-empty trimmed `bridgeUrl` and `bridgeToken` and a non-null `buildBridgeEntry`, (3) `request.toolName === "call_mcp_tool"` with `args.ServerName === "opencode-tools"` and a non-empty unpadded string `args.ToolName`, (4) the inner `ToolName` is outside `HARD_DENYLIST` (defense-in-depth regardless of allowlist or hook) and passes `isToolPermitted(toolName)` when provided (throwing fails closed) or `isToolAllowlisted({ id, name }, allowlist)` by default, and (5) a selectable `allow_once` option is offered (otherwise failing closed to `permission.request`). All other MCP servers, built-in tools, inactive or partial bridge configs, and non-permitted/denylisted calls remain gated through `permission.request`, preserving target-binding mutation cancellation.
+
+Live MCP catalog and dynamic per-turn reload (`src/plugin/acp/host/opencode-mcp-catalog.ts` and `src/plugin/acp/runtime.ts`): `createOpencodeMcpCatalog` matches OpenCode v2 status entries (`{ name, status: { status } }`) by `name` (never bleeding a named entry onto an omitted server at the same index), honors `config.disabled === true` even when status is unavailable, and retains compatibility with legacy flat positional status shapes. `AcpRuntime` resolves live MCP servers per primary turn via `resolveLiveMcpServers` instead of caching per connection, passes `[]` on every auxiliary turn without calling `mcp.list()` or injecting `opencode-tools`, tracks `appliedMcpSignature` per `(AcpConnection, agySessionId)`, passes live servers on cold `session/load`, and reloads already-loaded primary sessions via in-process `session/load` on signature drift (falling back to `replayFresh` on non-notice errors; probed on `agy` 1.6.4 with an isolated `--gemini-dir`: server addition initializes in-place without restarting `agy`, while billed `tools/call` and server removal detachment remain unverified).
 
 ### 17. Shadow subagent sessions (option 3b)
 

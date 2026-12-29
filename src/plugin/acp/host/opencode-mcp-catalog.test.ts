@@ -93,6 +93,81 @@ describe("createOpencodeMcpCatalog", () => {
     const servers = await catalog.list()
     expect(servers.map((s) => s.name).sort()).toEqual(["disabled-server", "local", "remote"])
   })
+
+  it("matches OpenCode v2 status entries by name even when order differs", async () => {
+    const diagnostics: { level: string; message: string }[] = []
+    const catalog = createOpencodeMcpCatalog({
+      transform: { list: () => transformList },
+      list: async () => ({
+        data: [
+          { name: "disabled-server", status: { status: "disabled" } },
+          { name: "headers", status: { status: "connected" } },
+          { name: "remote", status: { status: "connected" } },
+          { name: "local", status: { status: "connected" } },
+        ],
+      }),
+      include: [],
+      exclude: [],
+      onDiagnostic: (level, message) => diagnostics.push({ level, message }),
+    })
+    const servers = await catalog.list()
+    expect(servers.map((s) => s.name)).toEqual(["local", "remote"])
+    expect(diagnostics).toContainEqual({
+      level: "warn",
+      message: 'ACP: skipping disabled MCP server "disabled-server"',
+    })
+  })
+
+  it("excludes a server whose config object sets disabled true even when status is unavailable", async () => {
+    const diagnostics: { level: string; message: string }[] = []
+    const catalog = createOpencodeMcpCatalog({
+      transform: {
+        list: () => [
+          ["local", localConfig()],
+          ["config-off", { type: "local", command: "node", disabled: true }],
+        ],
+      },
+      list: async () => ({ data: undefined }),
+      include: [],
+      exclude: [],
+      onDiagnostic: (level, message) => diagnostics.push({ level, message }),
+    })
+    const servers = await catalog.list()
+    expect(servers.map((s) => s.name)).toEqual(["local"])
+    expect(diagnostics).toContainEqual({
+      level: "warn",
+      message: 'ACP: skipping disabled MCP server "config-off"',
+    })
+  })
+
+  it("keeps legacy flat positional status shapes working", async () => {
+    const catalog = createOpencodeMcpCatalog({
+      transform: { list: () => [["local", localConfig()], ["remote", { type: "remote", url: "http://127.0.0.1:1/mcp" }]] },
+      list: async () => ({ data: [{ status: "disabled" }, { status: "enabled" }] }),
+      include: [],
+      exclude: [],
+    })
+    const servers = await catalog.list()
+    expect(servers.map((s) => s.name)).toEqual(["remote"])
+  })
+
+  it("does not bleed a named disabled entry onto an omitted server at the same index", async () => {
+    const catalog = createOpencodeMcpCatalog({
+      transform: {
+        list: () => [
+          ["local", localConfig()],
+          ["disabled-server", { type: "local", command: "node" }],
+        ],
+      },
+      list: async () => ({
+        data: [{ name: "disabled-server", status: { status: "disabled" } }],
+      }),
+      include: [],
+      exclude: [],
+    })
+    const servers = await catalog.list()
+    expect(servers.map((s) => s.name)).toEqual(["local"])
+  })
 })
 
 describe("OpencodeMcpConfig mapping", () => {

@@ -3448,3 +3448,265 @@ describe("Per-connection session residency and -32002 recovery", () => {
   })
 })
 
+describe("Dynamic per-turn MCP reload (R8)", () => {
+  const serverA: AcpMcpServer = { name: "alpha", command: "node", args: ["alpha.js"], env: [] }
+  const serverB: AcpMcpServer = { name: "beta", command: "node", args: ["beta.js"], env: [] }
+
+  it("evaluates mcp.list() live per primary turn and avoids reload when signature is unchanged", async () => {
+    const listSpy = vi.fn().mockResolvedValue([serverA])
+    const mcp: McpCatalog = { list: listSpy, signature: mcpSignature }
+    const loadSpy = vi.spyOn(AcpConnection.prototype, "loadSession")
+    const newSessionSpy = vi.spyOn(AcpConnection.prototype, "newSession")
+    const { fake } = spawnSpy("pong")
+    const runtime = buildRuntime(fake, { mcp })
+    const sink = { onUpdate: (_update: AcpUpdate): void => {} }
+    try {
+      await (await runtime.startTurn(
+        { key, modelId, contents: [{ role: "user", parts: [{ text: "u1" }] }] },
+        sink,
+      )).done
+      await (await runtime.startTurn(
+        {
+          key,
+          modelId,
+          contents: [
+            { role: "user", parts: [{ text: "u1" }] },
+            { role: "user", parts: [{ text: "u2" }] },
+          ],
+        },
+        sink,
+      )).done
+
+      expect(listSpy).toHaveBeenCalledTimes(2)
+      expect(newSessionSpy).toHaveBeenCalledTimes(1)
+      expect(loadSpy).not.toHaveBeenCalled()
+    } finally {
+      await runtime.dispose()
+      loadSpy.mockRestore()
+      newSessionSpy.mockRestore()
+    }
+  })
+
+  it("reloads an active delta session via session/load on signature drift and persists the updated list", async () => {
+    const stored = new Map<string, AcpSessionRecord>()
+    const saveSpy = vi.fn().mockImplementation(async (record: AcpSessionRecord) => {
+      stored.set(record.keyID, record)
+    })
+    const store: SessionStore = {
+      load: vi.fn().mockImplementation(async (keyID: string) => stored.get(keyID)),
+      save: saveSpy,
+      remove: vi.fn().mockResolvedValue(undefined),
+    }
+    let currentServers: AcpMcpServer[] = [serverA]
+    const mcp: McpCatalog = {
+      list: vi.fn().mockImplementation(async () => currentServers),
+      signature: mcpSignature,
+    }
+    const loadSpy = vi.spyOn(AcpConnection.prototype, "loadSession")
+    const newSessionSpy = vi.spyOn(AcpConnection.prototype, "newSession")
+    const { fake } = spawnSpy("pong")
+    const runtime = buildRuntime(fake, { mcp, store })
+    const sink = { onUpdate: (_update: AcpUpdate): void => {} }
+    try {
+      const first = await (await runtime.startTurn(
+        { key, modelId, contents: [{ role: "user", parts: [{ text: "u1" }] }] },
+        sink,
+      )).done
+      expect(stored.get("primary:ses_1")?.mcpServers).toEqual(["alpha"])
+
+      currentServers = [serverA, serverB]
+      const second = await (await runtime.startTurn(
+        {
+          key,
+          modelId,
+          contents: [
+            { role: "user", parts: [{ text: "u1" }] },
+            { role: "user", parts: [{ text: "u2" }] },
+          ],
+        },
+        sink,
+      )).done
+
+      expect(second.sessionId).toBe(first.sessionId)
+      expect(newSessionSpy).toHaveBeenCalledTimes(1)
+      expect(loadSpy).toHaveBeenCalledTimes(1)
+      expect(loadSpy).toHaveBeenCalledWith(
+        first.sessionId,
+        expect.any(String),
+        expect.any(Function),
+        [serverA, serverB],
+      )
+      expect(stored.get("primary:ses_1")?.mcpServers).toEqual(["alpha", "beta"])
+      expect(stored.get("primary:ses_1")?.mcpSignature).toBe(mcpSignature([serverA, serverB]))
+    } finally {
+      await runtime.dispose()
+      loadSpy.mockRestore()
+      newSessionSpy.mockRestore()
+    }
+  })
+
+  it("falls back to replayFresh when drift session/load fails with a non-notice error", async () => {
+    const stored = new Map<string, AcpSessionRecord>()
+    const removeSpy = vi.fn().mockImplementation(async (keyID: string) => {
+      stored.delete(keyID)
+    })
+    const store: SessionStore = {
+      load: vi.fn().mockImplementation(async (keyID: string) => stored.get(keyID)),
+      save: vi.fn().mockImplementation(async (record: AcpSessionRecord) => {
+        stored.set(record.keyID, record)
+      }),
+      remove: removeSpy,
+    }
+    let currentServers: AcpMcpServer[] = [serverA]
+    const mcp: McpCatalog = {
+      list: vi.fn().mockImplementation(async () => currentServers),
+      signature: mcpSignature,
+    }
+    const loadSpy = vi.spyOn(AcpConnection.prototype, "loadSession").mockRejectedValueOnce(new Error("reload failed"))
+    const newSessionSpy = vi.spyOn(AcpConnection.prototype, "newSession")
+    const { fake } = spawnSpy("pong", { sessionCount: 2, distinctSessionIds: true })
+    const runtime = buildRuntime(fake, { mcp, store })
+    const sink = { onUpdate: (_update: AcpUpdate): void => {} }
+    try {
+      const first = await (await runtime.startTurn(
+        { key, modelId, contents: [{ role: "user", parts: [{ text: "u1" }] }] },
+        sink,
+      )).done
+      currentServers = [serverA, serverB]
+      const second = await (await runtime.startTurn(
+        {
+          key,
+          modelId,
+          contents: [
+            { role: "user", parts: [{ text: "u1" }] },
+            { role: "user", parts: [{ text: "u2" }] },
+          ],
+        },
+        sink,
+      )).done
+
+      expect(loadSpy).toHaveBeenCalledTimes(1)
+      expect(removeSpy).toHaveBeenCalledWith("primary:ses_1")
+      expect(newSessionSpy).toHaveBeenCalledTimes(2)
+      expect(newSessionSpy.mock.calls[1]?.[2]).toEqual([serverA, serverB])
+      expect(second.sessionId).not.toBe(first.sessionId)
+      expect(stored.get("primary:ses_1")?.mcpServers).toEqual(["alpha", "beta"])
+      expect(stored.get("primary:ses_1")?.mcpSignature).toBe(mcpSignature([serverA, serverB]))
+    } finally {
+      await runtime.dispose()
+      loadSpy.mockRestore()
+      newSessionSpy.mockRestore()
+    }
+  })
+
+  it("passes live MCP servers on cold session/load instead of stripping against stale record.mcpServers", async () => {
+    const stored = new Map<string, AcpSessionRecord>()
+    const store: SessionStore = {
+      load: vi.fn().mockImplementation(async (keyID: string) => stored.get(keyID)),
+      save: vi.fn().mockImplementation(async (record: AcpSessionRecord) => {
+        stored.set(record.keyID, record)
+      }),
+      remove: vi.fn().mockResolvedValue(undefined),
+    }
+    let currentServers: AcpMcpServer[] = [serverA]
+    const mcp: McpCatalog = {
+      list: vi.fn().mockImplementation(async () => currentServers),
+      signature: mcpSignature,
+    }
+    const loadSpy = vi.spyOn(AcpConnection.prototype, "loadSession")
+    const { fake } = spawnSpy("pong")
+    const runtime = buildRuntime(fake, {
+      mcp,
+      store,
+      spawnProcess: () => createFakeAgy("pong", { sessionCount: 2 }),
+    })
+    const sink = { onUpdate: (_update: AcpUpdate): void => {} }
+    try {
+      const first = await (await runtime.startTurn(
+        { key, modelId, contents: [{ role: "user", parts: [{ text: "u1" }] }] },
+        sink,
+      )).done
+      expect(stored.get("primary:ses_1")?.mcpServers).toEqual(["alpha"])
+
+      // Simulate a restart / child respawn and a newly added server before cold load.
+      const conn = await runtime.ensureConnection()
+      conn.process.kill()
+      await conn.process.exited()
+      currentServers = [serverA, serverB]
+
+      const second = await (await runtime.startTurn(
+        {
+          key,
+          modelId,
+          contents: [
+            { role: "user", parts: [{ text: "u1" }] },
+            { role: "user", parts: [{ text: "u2" }] },
+          ],
+        },
+        sink,
+      )).done
+
+      expect(second.sessionId).toBe(first.sessionId)
+      expect(loadSpy).toHaveBeenCalledTimes(1)
+      expect(loadSpy).toHaveBeenCalledWith(
+        first.sessionId,
+        expect.any(String),
+        expect.any(Function),
+        [serverA, serverB],
+      )
+      expect(stored.get("primary:ses_1")?.mcpServers).toEqual(["alpha", "beta"])
+    } finally {
+      await runtime.dispose()
+      loadSpy.mockRestore()
+    }
+  })
+
+  it("passes empty MCP servers on auxiliary turns without calling mcp.list() or injecting opencode-tools", async () => {
+    const auxGeminiDir = mkdtempSync(join(tmpdir(), "agy-acp-aux-mcp-"))
+    const primaryFake = createFakeAgy("pong", { sessionCount: 2, distinctSessionIds: true })
+    const auxFake = createFakeAgy("pong", { sessionCount: 2, distinctSessionIds: true })
+    let spawnIndex = 0
+    const spawnProcess: SpawnAcpProcess = () => {
+      const fake = spawnIndex === 0 ? primaryFake : auxFake
+      spawnIndex++
+      return fake
+    }
+    const listSpy = vi.fn().mockResolvedValue([serverA])
+    const mcp: McpCatalog = { list: listSpy, signature: mcpSignature }
+    const newSessionSpy = vi.spyOn(AcpConnection.prototype, "newSession")
+    const runtime = buildRuntime(primaryFake, {
+      spawnProcess,
+      mcp,
+      auxGeminiDir,
+      auxiliaryTools: { prepare: async (): Promise<void> => undefined },
+      toolExposure: {
+        enabled: true,
+        allowlist: ["subagent", "gamepad-list"],
+        bridgeUrl: "http://127.0.0.1:43210",
+        bridgeToken: "secret-aux-check-token",
+      },
+    })
+    const profile: ProfileInfo = {
+      id: "alpha",
+      home: "/state/profiles/alpha/home",
+      builtin: false,
+      ownership: "plugin",
+      currentDefault: false,
+    }
+    const auxKey: AcpSessionKey = { kind: "aux", openCodeSessionID: "ses_1", requestKind: "title" }
+    try {
+      await (await runtime.startTurn(
+        { key: auxKey, modelId, contents, profile },
+        { onUpdate: () => undefined },
+      )).done
+      expect(listSpy).not.toHaveBeenCalled()
+      expect(newSessionSpy).toHaveBeenCalledTimes(1)
+      expect(newSessionSpy.mock.calls[0]?.[2]).toEqual([])
+    } finally {
+      await runtime.dispose()
+      newSessionSpy.mockRestore()
+      rmSync(auxGeminiDir, { recursive: true, force: true })
+    }
+  })
+})
+
