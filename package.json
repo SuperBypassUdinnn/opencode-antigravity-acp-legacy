@@ -53,6 +53,7 @@
         "prepare": "npm run build || echo 'antigravity-acp: build skipped (run npm run build manually)'",
         "build:schema": "npx tsx script/build-schema.ts",
         "typecheck": "tsc --noEmit",
+        "typecheck:scripts": "tsc -p tsconfig.scripts.json --noEmit",
         "test": "vitest run",
         "test:watch": "vitest",
         "test:ui": "vitest --ui",

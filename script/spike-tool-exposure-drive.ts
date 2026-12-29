@@ -85,7 +85,9 @@ async function main(): Promise<void> {
       }
     }
   })
-  const send = (obj: unknown): void => child.stdin.write(`${JSON.stringify(obj)}\n`)
+  const send = (obj: unknown): void => {
+    child.stdin.write(`${JSON.stringify(obj)}\n`)
+  }
   const request = (method: string, params: unknown): Promise<unknown> =>
     new Promise((resolve, reject) => {
       const id = nextId++

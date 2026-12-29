@@ -31,13 +31,14 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { Writable } from "node:stream"
 import { AcpTransport, type AcpTransportConfig } from "../src/plugin/acp/transport"
-import { SpawnAcpProcess, type AcpProcess } from "../src/plugin/acp/connection"
+import { type SpawnAcpProcess, type AcpProcess } from "../src/plugin/acp/connection"
 import { createOpencodeSessionIdentity } from "../src/plugin/acp/host/opencode-session-identity"
 import { createOpencodeSessionStore } from "../src/plugin/acp/host/opencode-session-store"
 import { createOpencodeMcpCatalog } from "../src/plugin/acp/host/opencode-mcp-catalog"
 import { createOpencodePermissionGateway } from "../src/plugin/acp/host/opencode-permission-gateway"
 import { mapElicitationSchema } from "../src/plugin/acp/elicitation"
-import type { AcpSessionKey, AcpSessionRecord, AcpUpdate, AcpPermissionRequest, FormGateway, PermissionGateway, SessionStore, ToolPartGateway } from "../src/plugin/acp/ports"
+import type { AcpUpdate } from "../src/plugin/acp/types"
+import type { AcpSessionKey, AcpSessionRecord, AcpPermissionRequest, FormGateway, PermissionGateway, SessionStore, ToolPartGateway } from "../src/plugin/acp/ports"
 import { AcpRuntime } from "../src/plugin/acp/runtime"
 import { ACP_FALLBACK_WINDOW, acpBaseModelWindow } from "../src/plugin/acp/model-windows"
 import { resolveAggregatorEntryPath } from "../src/plugin/expose/bridge"
@@ -865,12 +866,12 @@ async function checkThinking(): Promise<CheckResult> {
     config,
     cwd: work,
     permission: allowGateway(),
-    thoughtLevel: "medium",
   })
   try {
     const { body, logPath } = await runTurn(
       transport,
       ["Think step by step and show your reasoning: what is 2 plus 2? Report the reasoning you used, then state the answer."],
+      { "x-opencode-model-variant": "medium" },
     )
     const frames = parseSseFrames(body)
     let thoughtEmitted = false
@@ -1029,7 +1030,7 @@ async function checkStreaming(): Promise<CheckResult> {
         evidence: logPath,
       }
     }
-    if (firstChunkDelta >= STREAMING_FIRST_CHUNK_MS) {
+    if (firstChunkDelta === null || firstChunkDelta >= STREAMING_FIRST_CHUNK_MS) {
       return {
         name: "streaming",
         status: "FAIL",
@@ -1089,7 +1090,7 @@ function questionFormGateway(): FormGateway {
       if (field.type === "multiselect") {
         return { action: "accept", content: { [field.key]: field.options.map((option) => option.value) } }
       }
-      return { action: "accept", content: { [field.key]: field.options[0].value } }
+      return { action: "accept", content: { [field.key]: field.options[0]!.value } }
     },
     cancelAll: async () => undefined,
   }
@@ -1203,7 +1204,9 @@ async function checkClientFsNotUsed(): Promise<CheckResult> {
     for (const p of pending.values()) p.reject(error)
     pending.clear()
   }
-  const send = (obj: unknown): void => child.stdin.write(`${JSON.stringify(obj)}\n`)
+  const send = (obj: unknown): void => {
+    child.stdin.write(`${JSON.stringify(obj)}\n`)
+  }
   const request = (method: string, params: unknown): Promise<unknown> =>
     new Promise((resolve, reject) => {
       const id = nextId++
@@ -1455,12 +1458,12 @@ async function checkExpose(): Promise<CheckResult> {
     const collectTurn1: AcpUpdate[] = []
     const collectTurn2: AcpUpdate[] = []
     const handle1 = await runtime.startTurn(
-      { key, modelId: MODEL_ID, contents: [{ role: "user", parts: [{ type: "text", text: turn1Prompt }] }], headless: true },
+      { key, modelId: MODEL_ID, contents: [{ role: "user", parts: [{ text: turn1Prompt }] }], headless: true },
       { onUpdate: (update) => collectTurn1.push(update) },
     )
     await withTimeout(handle1.done, DEID_TURN_TIMEOUT_MS, "expose turn 1")
     const handle2 = await runtime.startTurn(
-      { key, modelId: MODEL_ID, contents: [{ role: "user", parts: [{ type: "text", text: turn2Prompt }] }], headless: true },
+      { key, modelId: MODEL_ID, contents: [{ role: "user", parts: [{ text: turn2Prompt }] }], headless: true },
       { onUpdate: (update) => collectTurn2.push(update) },
     )
     await withTimeout(handle2.done, DEID_TURN_TIMEOUT_MS, "expose turn 2")
@@ -1675,12 +1678,12 @@ async function checkDeid(): Promise<CheckResult> {
     const collectTurn1: AcpUpdate[] = []
     const collectTurn2: AcpUpdate[] = []
     const handle1 = await runtime.startTurn(
-      { key, modelId: MODEL_ID, contents: [{ role: "user", parts: [{ type: "text", text: turn1Prompt }] }], headless: true },
+      { key, modelId: MODEL_ID, contents: [{ role: "user", parts: [{ text: turn1Prompt }] }], headless: true },
       { onUpdate: (update) => collectTurn1.push(update) },
     )
     await withTimeout(handle1.done, DEID_TURN_TIMEOUT_MS, "deid turn 1")
     const handle2 = await runtime.startTurn(
-      { key, modelId: MODEL_ID, contents: [{ role: "user", parts: [{ type: "text", text: turn2Prompt }] }], headless: true },
+      { key, modelId: MODEL_ID, contents: [{ role: "user", parts: [{ text: turn2Prompt }] }], headless: true },
       { onUpdate: (update) => collectTurn2.push(update) },
     )
     await withTimeout(handle2.done, DEID_TURN_TIMEOUT_MS, "deid turn 2")
@@ -1925,7 +1928,7 @@ async function checkDeidStrict(): Promise<CheckResult> {
         {
           key,
           modelId: MODEL_ID,
-          contents: [{ role: "user", parts: [{ type: "text", text: prompt }] }],
+          contents: [{ role: "user", parts: [{ text: prompt }] }],
           headless: true,
         },
         {

@@ -398,13 +398,20 @@ def main() -> int:
         if not fast_mode:
             run_check([runner, "test"], cwd=workdir, name=f"npm test ({workdir})", timeout=900)
         # This repository standardizes on tsc --noEmit as the static gate (no
-        # linter configured); typecheck runs in both fast and full modes.
+        # JS/TS linter installed); typecheck runs in both fast and full modes.
         run_check(
             [runner, "run", "typecheck"],
             cwd=workdir,
             name=f"npm typecheck ({workdir})",
             timeout=300,
         )
+        if (workdir / "tsconfig.scripts.json").exists():
+            run_check(
+                [runner, "run", "typecheck:scripts"],
+                cwd=workdir,
+                name=f"npm typecheck:scripts ({workdir})",
+                timeout=300,
+            )
 
     # TypeScript/Node dead-code gate (knip: unused exports & declarations; scope the
     # gate via ignorePatterns in knip.json with rationale comments)
@@ -436,6 +443,20 @@ def main() -> int:
             knip_ran = True
     if ts_pkgs and not knip_ran:
         warn_dead_code_skip("knip")
+
+    # Static source hygiene gate
+    hygiene_check = Path("scripts/check_source_hygiene.py")
+    if hygiene_check.exists():
+        run_check(
+            [sys.executable, str(hygiene_check)],
+            name="source hygiene check",
+            timeout=60,
+        )
+    else:
+        print(
+            "[WARN] scripts/check_source_hygiene.py not found. "
+            "Skipping source hygiene gate."
+        )
 
     # Documentation consistency gate
     doc_check = Path("scripts/doc_drift_check.py")

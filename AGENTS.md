@@ -192,7 +192,9 @@ verification evidence in the task report before handing off.
 ### Verification Pipeline
 
 - Install hooks once per clone: `bash scripts/install_git_hooks.sh` (sets `git config core.hooksPath .githooks`).
-- Pre-commit hook: `python3 scripts/verify_pipeline.py --fast` — typecheck, knip dead-code warnings, documentation drift gate.
+- Pre-commit hook: `python3 scripts/verify_pipeline.py --fast` — typecheck (`src/` and `script/`), source hygiene check (`scripts/check_source_hygiene.py`), knip dead-code warnings, documentation drift gate.
+- Source hygiene gate: `python3 scripts/check_source_hygiene.py` — zero-dependency check blocking `as any`, `@ts-ignore`, `@ts-expect-error`, empty `catch {}`, and `console.log(` in `src/`.
+- Script typecheck: `npm run typecheck:scripts` (`tsconfig.scripts.json`) — checks `script/**/*.ts` in both fast and full pipeline modes.
 - Documentation drift gate: contracts in `docs/contracts/doc-contracts.json` (v2) map narrow contract-boundary code paths to governing docs (`severity: "block"` fails pre-commit; `severity: "warn"` is advisory; git timestamp lag runs only when `checkTimestamp: true`, so routine bugfixes/refactors do not force edits to `docs/ARCHITECTURE.md`). Deterministic checks run on every `--check`: `prohibitedStaleReferences`, relative internal Markdown links (`linkCheckDocs`), and `settings-registry` parity (`src/plugin/config/registry.ts` vs `docs/SETTINGS.md`). `excludePaths` (e.g. `*.test.ts`) removes test files from contract triggers.
 - Full verification: `python3 scripts/verify_pipeline.py` — adds `npm test` and turns knip findings blocking.
 - Runner selection: `npm` is used when on `PATH`, falling back to `bun`; each package's declared `test` script runs via `npm test` (vitest run). Every check is bounded by a timeout — 900 s for the test step, 300 s for type check and knip, 120 s for the documentation drift gate — and a timeout fails the check with the elapsed limit instead of hanging the pipeline. Timeout messages render the limit accurately (numeric limit in seconds, or "unbounded" when no limit is set).

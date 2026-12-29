@@ -129,7 +129,7 @@ function buildConfigTree(base: string, extraConfig: Record<string, unknown> = {}
   )
   writeFileSync(join(loaderPackage, "package.json"), JSON.stringify({ name: "antigravity-e2e-loader", type: "module", main: "index.js" }))
 
-  const antigravityConfig = {
+  const antigravityConfig: Record<string, unknown> = {
     agy_path: AGY_PATH,
     acp_min_version: "1.5.22",
     acp_mcp_scope: "managed",
@@ -206,7 +206,7 @@ async function readPassword(serverLog: string): Promise<string | null> {
   try {
     const text = readFileSync(serverLog, "utf8")
     const match = text.match(/server password (\S+)/)
-    return match ? match[1] : null
+    return match?.[1] ?? null
   } catch { return null }
 }
 
