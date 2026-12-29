@@ -1,8 +1,10 @@
-// Purpose: Build a PromptPolicy trimming OpenCode-only keys, filtering reasoning parts, fingerprinting filtered contents for agy.
-// Data & Logic Flow: trimSystemParts drops keyed instructions; filterReasoningParts drops thought parts; fingerprintContents hashes filtered content.
-// Key Components: ACP_DROPPED_INSTRUCTION_KEYS, trimSystemParts, filterReasoningParts, fingerprintContents, createPromptPolicy.
+// Purpose: Build a PromptPolicy trimming OpenCode-only keys, deduplicating cwd AGENTS.md, filtering reasoning parts, fingerprinting filtered contents for agy.
+// Data & Logic Flow: trimSystemParts drops keyed instructions; deduplicateWorkspaceRules drops cwd AGENTS.md blocks already auto-loaded by agy; filterReasoningParts drops thought parts; fingerprintContents hashes filtered content.
+// Key Components: ACP_DROPPED_INSTRUCTION_KEYS, trimSystemParts, deduplicateWorkspaceRules, filterReasoningParts, fingerprintContents, createPromptPolicy.
 
 import { createHash } from "node:crypto"
+import { readFileSync } from "node:fs"
+import { resolve } from "node:path"
 import type { AcpSystemPart, PromptPolicy } from "./ports"
 import { contentFingerprint, hasSerializablePart, type GeminiContent, type GeminiPart } from "./session-map"
 
@@ -33,6 +35,82 @@ export function trimSystemParts(parts: AcpSystemPart[], overlay?: string): AcpSy
     trimmed.push({ text: overlay })
   }
   return trimmed
+}
+
+const INSTRUCTIONS_HEADER_PREFIX = "Instructions from: "
+
+function readRuleFileFromDisk(filePath: string): string | undefined {
+  try {
+    return readFileSync(filePath, "utf8")
+  } catch {
+    // Missing or unreadable workspace AGENTS.md fails closed: keep OpenCode's copy.
+    return undefined
+  }
+}
+
+/**
+ * Strip an exact `Instructions from: <dir>/AGENTS.md` block from OpenCode's
+ * system prompt when the same file is auto-loaded by agy itself via `<RULE[...]>`.
+ * Requires a clean block boundary (`\n\n` or end-of-text) after `content.trimEnd()`
+ * so a shrunken disk file never strips a prefix off a longer modified block.
+ * Fails closed when the file is unreadable or its contents differ from disk, so
+ * updated or non-workspace instructions (such as global AGENTS.md) are kept.
+ */
+export function deduplicateWorkspaceRules(
+  systemPrompt: string,
+  workspaceDirs: readonly string[],
+  readRuleFile: (filePath: string) => string | undefined = readRuleFileFromDisk,
+): string {
+  if (!systemPrompt.includes(INSTRUCTIONS_HEADER_PREFIX) || workspaceDirs.length === 0) {
+    return systemPrompt
+  }
+  const seen = new Set<string>()
+  let result = systemPrompt
+  for (const dir of workspaceDirs) {
+    if (!dir) continue
+    const candidate = resolve(dir, "AGENTS.md")
+    if (seen.has(candidate)) continue
+    seen.add(candidate)
+
+    const header = `${INSTRUCTIONS_HEADER_PREFIX}${candidate}\n`
+    if (!result.includes(header)) continue
+    const diskContent = readRuleFile(candidate)
+    if (diskContent === undefined || diskContent.length === 0) continue
+
+    const trimmed = diskContent.trimEnd()
+    if (!trimmed) continue
+    const needle = `${header}${trimmed}`
+    let searchFrom = 0
+    while (searchFrom <= result.length - needle.length) {
+      const start = result.indexOf(needle, searchFrom)
+      if (start < 0) break
+
+      const afterTrimmed = start + needle.length
+      let end = afterTrimmed
+      // Consume trailing newlines belonging to the file/separator; only match
+      // when followed by EOF or a blank-line boundary (`\n\n`).
+      while (end < result.length && result[end] === "\n") {
+        end++
+      }
+      const isCleanBoundary =
+        afterTrimmed === result.length || end === result.length || end - afterTrimmed >= 2
+      if (!isCleanBoundary) {
+        searchFrom = start + 1
+        continue
+      }
+      const before = result.slice(0, start)
+      const after = result.slice(end)
+      if (before.length === 0) {
+        result = after
+      } else if (after.length === 0) {
+        result = before.trimEnd()
+      } else {
+        result = `${before.trimEnd()}\n\n${after}`
+      }
+      break
+    }
+  }
+  return result
 }
 
 function isNonTextContentPart(part: GeminiPart): boolean {

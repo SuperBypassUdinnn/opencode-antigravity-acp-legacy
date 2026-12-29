@@ -63,7 +63,7 @@ import type { AcpSessionCheckpoint, FingerprintVersion, GeminiContent, TurnPlan 
 import { estimatePromptTokens } from "./turn-usage"
 import { classifyNoticeText, type AcpNotice, type AcpNoticeKind } from "./dialect"
 import { selectPermissionOption } from "./permission-map"
-import { filterReasoningParts } from "./prompt-policy"
+import { deduplicateWorkspaceRules, filterReasoningParts } from "./prompt-policy"
 import { detectSoftFailure } from "../compaction/soft-errors"
 import { childRegistry, type ChildRegistry, type Slot } from "./child-registry"
 import type { AcpTransportConfig } from "./transport"
@@ -1114,12 +1114,26 @@ export class AcpRuntime {
     // before any fingerprint is computed (spec D7, 10).
     const contents = filterReasoningParts(input.contents)
 
+    // Per-session agy workdir (Phase 2c, spec 8.2): the OpenCode session's
+    // project directory becomes the session/new cwd; the child process cwd
+    // stays the host location and every fallback (missing or empty cwd) keeps
+    // today's behavior.
+    const sessionCwd = input.cwd !== undefined && input.cwd.length > 0 ? input.cwd : this.cwd
+
+    // agy auto-loads `<sessionCwd>/AGENTS.md` into `<RULE[...]>`; drop the
+    // byte-identical OpenCode `Instructions from:` copy before deid runs so it
+    // is not billed twice in the session context.
+    const systemPrompt =
+      input.systemPrompt === undefined
+        ? undefined
+        : deduplicateWorkspaceRules(input.systemPrompt, [sessionCwd])
+
     // Deid outbound injection: mask the system prompt and contents before any
     // plan or prompt is computed from them. An engine() throw propagates and
     // fails the turn before conn.prompt is dispatched (spec section 7).
     const deidTurn: { systemPrompt: string | undefined; contents: GeminiContent[] } = this.deid
-      ? this.deid(input.systemPrompt, contents)
-      : { systemPrompt: input.systemPrompt, contents }
+      ? this.deid(systemPrompt, contents)
+      : { systemPrompt, contents }
 
     // Restore the persisted record so the plan uses the stored fingerprints and
     // agy session id instead of the in-memory map alone. Applies to primary and
@@ -1152,11 +1166,6 @@ export class AcpRuntime {
     }
 
     let plan = this.sessionMap.planTurn(key, deidTurn.contents)
-    // Per-session agy workdir (Phase 2c, spec 8.2): the OpenCode session's
-    // project directory becomes the session/new cwd; the child process cwd
-    // stays the host location and every fallback (missing or empty cwd) keeps
-    // today's behavior.
-    const sessionCwd = input.cwd !== undefined && input.cwd.length > 0 ? input.cwd : this.cwd
     // Resolve live MCP servers per primary turn so toggles and config edits
     // take effect without restarting agy. Auxiliary turns always receive []
     // and never call mcp.list() or inject opencode-tools.
