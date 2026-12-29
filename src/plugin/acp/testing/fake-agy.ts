@@ -9,7 +9,7 @@ import type { AcpProcess } from "../connection"
 export type FakeAgyScenario =
   | "catalog" | "pong" | "tool-allow" | "tool-deny" | "fork"
   | "load-replay" | "tos-notice" | "tos-notice-mid-stream"
-  | "verification-notice" | "license-notice" | "quota-notice" | "auth-failure"
+  | "verification-notice" | "license-notice" | "license-mention" | "quota-notice" | "auth-failure"
   | "security-warning" | "crash-mid-turn" | "elicit-accept" | "elicit-headless" | "soft-compaction-error"
   | "permission-script"
 
@@ -443,6 +443,16 @@ export function createFakeAgy(
             },
           })
           endTurn(id as number | string, sessionId, { stopReason: "end_turn" })
+          break
+        }
+        if (scenario === "license-mention") {
+          notify(sessionId, "agent_message_chunk", {
+            content: {
+              type: "text",
+              text: '=== "license_required") && notice.appealUrl\n```ts\nconst notice = "license_required"\n```',
+            },
+          })
+          endTurn(id as number | string, sessionId, { stopReason: "end_turn", usage: defaultUsage })
           break
         }
         if (scenario === "pong") {
