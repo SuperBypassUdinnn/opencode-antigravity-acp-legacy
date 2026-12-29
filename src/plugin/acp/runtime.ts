@@ -54,9 +54,9 @@ import {
   geminiPartsToAcpBlocks,
   isCompactionCheckpoint,
 } from "./session-map"
-import type { AcpSessionCheckpoint, GeminiContent, TurnPlan } from "./session-map"
+import type { AcpSessionCheckpoint, FingerprintVersion, GeminiContent, TurnPlan } from "./session-map"
 import { estimatePromptTokens } from "./turn-usage"
-import { classifyNoticeText, type AcpNotice } from "./dialect"
+import { classifyNoticeText, type AcpNotice, type AcpNoticeKind } from "./dialect"
 import { selectPermissionOption } from "./permission-map"
 import { filterReasoningParts } from "./prompt-policy"
 import { detectSoftFailure } from "../compaction/soft-errors"
@@ -105,6 +105,16 @@ export const PERMISSION_WAIT_MS = 30_000
  * before being cancelled and rejected so a stalled replay cannot hang turns.
  */
 export const REPLAY_TIMEOUT_MS = 60_000
+
+/**
+ * Suffix appended to warm in-place compaction prompts to instruct agy not to
+ * invoke any tools (layer 1 of the three-layer tool-free guardrail).
+ */
+export const IN_PLACE_NO_TOOLS_NOTE = "Respond directly from the conversation above. Do not call any tools."
+
+function isBenchingNoticeKind(kind: AcpNoticeKind): boolean {
+  return kind === "tos_disabled" || kind === "verification_required" || kind === "license_required"
+}
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 
@@ -275,6 +285,25 @@ interface TurnDispatch {
   cleanupCancel: () => void
 }
 
+/** Snapshot state captured before an in-place compaction runs on a primary session. */
+interface PendingInPlaceCompaction {
+  agySessionID: string
+  modelID: string
+  preSnapshotID: string
+  preFingerprints: string[]
+  preFingerprintVersion?: FingerprintVersion
+  preCheckpoints?: AcpSessionCheckpoint[]
+  prePendingPrune?: string[]
+}
+
+/** Dispatched warm in-place compaction prompt and failure-handling hooks. */
+interface InPlaceCompactionDispatch {
+  sessionId: string
+  promptPromise: Promise<AcpTurnResult>
+  cleanup: () => void
+  finishFailure: (err: unknown) => Promise<{ shouldFallback: boolean; error: Error }>
+}
+
 /**
  * Turn execution for the ACP transport: session establishment, planning,
  * prompt delivery, notice classification, and session-map commitment.
@@ -307,6 +336,11 @@ export class AcpRuntime {
   // Auxiliary agy session ids tracked separately so cross-profile tool-bridge
   // lookups fail closed for non-primary sessions.
   private readonly auxAgySessionIds = new Set<string>()
+  // agy session ids currently executing an in-place compaction turn (layer 2
+  // permission/elicitation deny-all guardrail).
+  private readonly activeCompactionAgySessionIds = new Set<string>()
+  // Uncommitted in-place compaction snapshots keyed by OpenCode session id.
+  private readonly pendingInPlaceCompactions = new Map<string, PendingInPlaceCompaction>()
   private readonly spawnProcess: SpawnAcpProcess | undefined
   private readonly mcp: McpCatalog
   private readonly permission: PermissionGateway
@@ -562,6 +596,14 @@ export class AcpRuntime {
       conn.respondPermissionCancelled(req.id)
       return
     }
+    if (this.activeCompactionAgySessionIds.has(agySessionID)) {
+      this.onDiagnostic("debug", "ACP: denying permission request during in-place compaction", {
+        agySessionID,
+        openCodeSessionID,
+      })
+      conn.respondPermissionCancelled(req.id)
+      return
+    }
     const toolCall = params?.toolCall ?? {}
     const request: AcpPermissionRequest = {
       agySessionID,
@@ -739,6 +781,14 @@ export class AcpRuntime {
       conn.failServerRequest(req.id, "unknown agy session")
       return
     }
+    if (this.activeCompactionAgySessionIds.has(agySessionID)) {
+      this.onDiagnostic("debug", "ACP: rejecting elicitation request during in-place compaction", {
+        agySessionID,
+        openCodeSessionID,
+      })
+      conn.failServerRequest(req.id, "elicitation is not available during compaction")
+      return
+    }
     const headless = this.headlessByAgySession.get(agySessionID) === true
     const request: AcpElicitationRequest = {
       agySessionID,
@@ -810,7 +860,11 @@ export class AcpRuntime {
     }
 
     const queueKey = sessionKeyId(input.key)
-    let previous = this.sessionQueues.get(queueKey) ?? Promise.resolve()
+    const previous = this.sessionQueues.get(queueKey) ?? Promise.resolve()
+    const canTryInPlace =
+      input.key.kind === "aux" &&
+      input.key.requestKind === "compaction" &&
+      (this.config.compactionStrategy ?? "in-place") === "in-place"
 
     let doneResolve!: (value: AcpTurnOutcome) => void
     let doneReject!: (reason: unknown) => void
@@ -887,13 +941,109 @@ export class AcpRuntime {
         })
       }
 
-      try {
-        finish(await this.establishAndDispatch(input, guardedSink, attempt), false)
-      } catch (err) {
-        if (!this.canDegradeOnResourceExhausted(err, attempt, delivered)) throw err
-        await this.degradeSystemPromptForResourceExhausted(queueKey)
-        finish(await this.establishAndDispatch(input, guardedSink, attempt), true)
+      const runAuxTurn = async (): Promise<void> => {
+        try {
+          finish(await this.establishAndDispatch(input, guardedSink, attempt), false)
+        } catch (err) {
+          if (!this.canDegradeOnResourceExhausted(err, attempt, delivered)) throw err
+          await this.degradeSystemPromptForResourceExhausted(queueKey)
+          finish(await this.establishAndDispatch(input, guardedSink, attempt), true)
+        }
       }
+
+      if (canTryInPlace) {
+        const primaryQueueKey = sessionKeyId({
+          kind: "primary",
+          openCodeSessionID: input.key.openCodeSessionID,
+        })
+        const primaryPrevious = this.sessionQueues.get(primaryQueueKey) ?? Promise.resolve()
+        let releasePrimaryImpl!: () => void
+        let primaryReleased = false
+        const releasePrimary = (): void => {
+          if (primaryReleased) return
+          primaryReleased = true
+          releasePrimaryImpl()
+        }
+        const primaryGate = new Promise<void>((resolve) => {
+          releasePrimaryImpl = resolve
+        })
+        const primaryNext = primaryPrevious.then(() => primaryGate, () => primaryGate)
+        this.sessionQueues.set(primaryQueueKey, primaryNext)
+        const clearPrimaryQueue = (): void => {
+          if (this.sessionQueues.get(primaryQueueKey) === primaryNext) {
+            this.sessionQueues.delete(primaryQueueKey)
+          }
+        }
+        primaryNext.then(clearPrimaryQueue, clearPrimaryQueue)
+
+        try {
+          await primaryPrevious.catch(() => undefined)
+          if (preDispatchCancelled || input.signal?.aborted) {
+            releasePrimary()
+            throw createAbortError()
+          }
+          const inPlace = await this.tryDispatchInPlaceCompaction(
+            input,
+            guardedSink,
+            queueKey,
+            () => preDispatchCancelled,
+          )
+          if (inPlace === null) {
+            releasePrimary()
+            await runAuxTurn()
+            return
+          }
+          inPlace.promptPromise.then(
+            (result) => {
+              inPlace.cleanup()
+              releasePrimary()
+              if (
+                this.activityCount === 0 &&
+                this.connection !== null &&
+                this.primaryForkCount >= (this.config.revertMaxForksPerProcess ?? 24)
+              ) {
+                void this.recyclePrimaryConnection()
+              }
+              doneResolve({ sessionId: inPlace.sessionId, modelId: input.modelId, result })
+            },
+            async (err) => {
+              inPlace.cleanup()
+              const outcome = await inPlace.finishFailure(err)
+              releasePrimary()
+              if (!outcome.shouldFallback) {
+                doneReject(outcome.error)
+                return
+              }
+              if (delivered) {
+                this.onDiagnostic(
+                  "warn",
+                  "ACP: in-place compaction failed after partial stream; falling back to aux",
+                  {
+                    openCodeSessionID: input.key.openCodeSessionID,
+                    agySessionID: inPlace.sessionId,
+                    error: outcome.error.message,
+                  },
+                )
+              }
+              try {
+                await runAuxTurn()
+              } catch (auxErr) {
+                doneReject(this.enrichTurnFailure(auxErr))
+              }
+            },
+          ).catch((err) => {
+            inPlace.cleanup()
+            releasePrimary()
+            doneReject(this.enrichTurnFailure(err))
+          })
+          return
+        } catch (err) {
+          releasePrimary()
+          throw err
+        }
+      }
+
+      await runAuxTurn()
     })
 
     const next = started.then(() => done)
@@ -992,7 +1142,7 @@ export class AcpRuntime {
       })
     }
 
-    const plan = this.sessionMap.planTurn(key, deidTurn.contents)
+    let plan = this.sessionMap.planTurn(key, deidTurn.contents)
     // Per-session agy workdir (Phase 2c, spec 8.2): the OpenCode session's
     // project directory becomes the session/new cwd; the child process cwd
     // stays the host location and every fallback (missing or empty cwd) keeps
@@ -1006,7 +1156,7 @@ export class AcpRuntime {
     const liveMcpSig = mcpSignature(mcpServers)
     attempt.mcpCount = mcpServers.length
 
-    const priorMapped = this.sessionMap.get(key)
+    let priorMapped = this.sessionMap.get(key)
     if (primary && priorMapped === undefined) {
       this.onDiagnostic("debug", "ACP: establishing primary session on unmapped profile", {
         openCodeSessionID: input.key.openCodeSessionID,
@@ -1036,6 +1186,25 @@ export class AcpRuntime {
         }
       }
       nextPendingPrune = merged.size > 0 ? [...merged] : undefined
+    }
+    const pendingCompaction = primary
+      ? this.pendingInPlaceCompactions.get(input.key.openCodeSessionID)
+      : undefined
+    if (pendingCompaction !== undefined) {
+      this.pendingInPlaceCompactions.delete(input.key.openCodeSessionID)
+      if (plan.kind === "freshCompaction") {
+        queuePendingPrune([pendingCompaction.preSnapshotID])
+      } else {
+        await this.rollbackInPlaceCompaction(input.key.openCodeSessionID, pendingCompaction, {
+          cwd: sessionCwd,
+          mcpServers,
+        })
+        priorMapped = this.sessionMap.get(key)
+        nextCheckpoints = priorMapped?.checkpoints
+        nextPendingPrune = priorMapped?.pendingPruneSessionIDs
+        plan = this.sessionMap.planTurn(key, deidTurn.contents)
+        promptBlocks = plan.promptBlocks
+      }
     }
     const runReplayFresh = async (
       prefixBlocks: ReturnType<typeof geminiPartsToAcpBlocks>,
@@ -1491,19 +1660,7 @@ export class AcpRuntime {
 
     this.beginActivity()
     this.headlessByAgySession.set(sessionId, input.headless === true)
-    let cancelSent = false
-    const sendCancel = (): void => {
-      if (cancelSent) return
-      cancelSent = true
-      try {
-        if (conn.isAlive()) conn.cancelSession(sessionId)
-      } catch (cancelErr) {
-        this.onDiagnostic("warn", "ACP: failed to send session/cancel", {
-          agySessionID: sessionId,
-          error: String(cancelErr),
-        })
-      }
-    }
+    const sendCancel = this.createCancelSender(conn, sessionId)
     this.activeCancelByQueueKey.set(key, sendCancel)
     const onAbort = (): void => sendCancel()
     input.signal?.addEventListener("abort", onAbort, { once: true })
@@ -1584,42 +1741,10 @@ export class AcpRuntime {
               }
             }
           }
-          const candidate = noticeCandidateFromUpdate(update)
-          if (candidate !== undefined) {
-            // A soft failure returned as assistant text (e.g. an invalid
-            // compaction threshold) is rejected as an agy/plugin error and is
-            // never synthesized as model text (spec 7.3).
-            const softFailure = detectSoftFailure(candidate.text)
-            if (softFailure !== undefined) {
-              failure = new Error(`agy soft failure: ${softFailure.message}`)
-              return
-            }
-            const notice = candidate.notice
-            if (notice.kind !== "none") {
-              this.onNotice?.(notice)
-            }
-            if (notice.kind !== "none" && notice.kind !== "security_warning") {
-              // tos_disabled and license_required -> flag + invalidateAll;
-              // verification_required -> verificationRequired only;
-              // auth_failure -> invalidateAll WITHOUT any flag.
-              if (notice.kind === "tos_disabled" || notice.kind === "license_required") {
-                this.markFlagged(notice.kind === "license_required" ? "licenseRequired" : "tosDisabled")
-                this.noticeMessage = notice.message
-                this.noticeAppealUrl = notice.appealUrl ?? ""
-                this.invalidateAllSessions()
-              } else if (notice.kind === "verification_required") {
-                this.markFlagged("verificationRequired")
-                this.noticeMessage = notice.message
-              } else if (notice.kind === "auth_failure") {
-                this.invalidateAllSessions()
-              }
-              const msg =
-                (notice.kind === "tos_disabled" || notice.kind === "license_required") && notice.appealUrl
-                  ? `${notice.message} ${notice.appealUrl}`
-                  : notice.message
-              failure = new Error(msg)
-              return
-            }
+          const inspected = this.inspectUpdateNotice(update)
+          if (inspected !== null) {
+            failure = inspected.error
+            return
           }
           sink.onUpdate(update)
         })
@@ -1784,6 +1909,9 @@ export class AcpRuntime {
       this.sessionMap.delete(key)
       this.sessionOpenCodeIDs.delete(key)
     }
+    if (scope === "all" || scope === "primary") {
+      this.pendingInPlaceCompactions.delete(openCodeSessionID)
+    }
     void this.forms?.cancelAll(openCodeSessionID).catch((error) => {
       this.onDiagnostic("warn", "ACP: failed to cancel pending forms", {
         openCodeSessionID,
@@ -1820,10 +1948,385 @@ export class AcpRuntime {
     this.sessionOpenCodeIDs.clear()
     this.agyToOpenCodeSession.clear()
     this.auxAgySessionIds.clear()
+    this.activeCompactionAgySessionIds.clear()
+    this.pendingInPlaceCompactions.clear()
     // Identity-level invalidation drops every agy session of both connections,
     // so no stale load or per-session config tracking may survive it.
     this.clearConnectionState(this.connection)
     this.clearConnectionState(this.auxiliaryConnection)
+  }
+
+  private createCancelSender(
+    conn: AcpConnection,
+    sessionId: string,
+    message = "ACP: failed to send session/cancel",
+  ): () => void {
+    let cancelSent = false
+    return (): void => {
+      if (cancelSent) return
+      cancelSent = true
+      try {
+        if (conn.isAlive()) conn.cancelSession(sessionId)
+      } catch (cancelErr) {
+        this.onDiagnostic("warn", message, {
+          agySessionID: sessionId,
+          error: String(cancelErr),
+        })
+      }
+    }
+  }
+
+  private inspectUpdateNotice(
+    update: AcpUpdate,
+    deferInvalidation = false,
+  ): { error: Error; invalidating: boolean } | null {
+    const candidate = noticeCandidateFromUpdate(update)
+    if (candidate === undefined) return null
+    const softFailure = detectSoftFailure(candidate.text)
+    if (softFailure !== undefined) {
+      return { error: new Error(`agy soft failure: ${softFailure.message}`), invalidating: false }
+    }
+    const notice = candidate.notice
+    if (notice.kind !== "none") {
+      this.onNotice?.(notice)
+    }
+    if (notice.kind === "none" || notice.kind === "security_warning") return null
+    let invalidating = false
+    if (notice.kind === "tos_disabled" || notice.kind === "license_required") {
+      this.markFlagged(notice.kind === "license_required" ? "licenseRequired" : "tosDisabled")
+      this.noticeMessage = notice.message
+      this.noticeAppealUrl = notice.appealUrl ?? ""
+      if (deferInvalidation) {
+        invalidating = true
+      } else {
+        this.invalidateAllSessions()
+      }
+    } else if (notice.kind === "verification_required") {
+      this.markFlagged("verificationRequired")
+      this.noticeMessage = notice.message
+    } else if (notice.kind === "auth_failure") {
+      if (deferInvalidation) {
+        invalidating = true
+      } else {
+        this.invalidateAllSessions()
+      }
+    }
+    const msg =
+      (notice.kind === "tos_disabled" || notice.kind === "license_required") && notice.appealUrl
+        ? `${notice.message} ${notice.appealUrl}`
+        : notice.message
+    return { error: new Error(msg), invalidating }
+  }
+
+  private async tryDispatchInPlaceCompaction(
+    input: AcpTurnInput,
+    sink: AcpTurnSink,
+    auxQueueKey: string,
+    isCancelled: () => boolean,
+  ): Promise<InPlaceCompactionDispatch | null> {
+    const conn = this.connection
+    if (conn === null || !conn.isAlive()) return null
+
+    const openCodeSessionID = input.key.openCodeSessionID
+    const primaryKeyID = sessionKeyId({ kind: "primary", openCodeSessionID })
+    let mapped = this.sessionMap.get(primaryKeyID)
+    if (mapped === undefined) {
+      const record = await this.store.load(primaryKeyID).catch(() => undefined)
+      if (record === undefined) return null
+      mapped = {
+        agySessionId: record.agySessionID,
+        modelId: record.modelID,
+        fingerprints: [...record.fingerprints],
+        fingerprintVersion: record.fingerprintVersion ?? 1,
+        ...(record.checkpoints !== undefined
+          ? { checkpoints: record.checkpoints.map((cp) => ({ ...cp, fingerprints: [...cp.fingerprints] })) }
+          : {}),
+        ...(record.pendingPruneSessionIDs !== undefined
+          ? { pendingPruneSessionIDs: [...record.pendingPruneSessionIDs] }
+          : {}),
+      }
+    }
+    if (!this.loadedSet(conn).has(mapped.agySessionId)) return null
+    if (input.modelId !== mapped.modelId) return null
+
+    const filteredContents = filterReasoningParts(input.contents)
+    const deidTurn: { systemPrompt: string | undefined; contents: GeminiContent[] } = this.deid
+      ? this.deid(input.systemPrompt, filteredContents)
+      : { systemPrompt: input.systemPrompt, contents: filteredContents }
+
+    const last = deidTurn.contents[deidTurn.contents.length - 1]
+    if (last === undefined || last.role !== "user") return null
+
+    const pending = this.pendingInPlaceCompactions.get(openCodeSessionID)
+    const isNudge =
+      pending !== undefined &&
+      pending.agySessionID === mapped.agySessionId &&
+      pending.modelID === input.modelId
+    if (!isNudge) {
+      if (pending !== undefined) return null
+      const first = deidTurn.contents[0]
+      if (deidTurn.contents.length < 2 || first === undefined) return null
+      const fp = fingerprintForVersion(mapped.fingerprintVersion)
+      if (mapped.fingerprints.length === 0 || fp(first) !== mapped.fingerprints[0]) return null
+    }
+
+    const sessionCwd = input.cwd !== undefined && input.cwd.length > 0 ? input.cwd : this.cwd
+    const mcpServers = await this.resolveLiveMcpServers()
+    let activePending = pending
+    if (!isNudge) {
+      if (typeof conn.forkSession !== "function") {
+        this.onDiagnostic("warn", "ACP: forkSession unavailable; falling back to aux compaction", {
+          openCodeSessionID,
+          agySessionID: mapped.agySessionId,
+        })
+        return null
+      }
+      try {
+        const snapshot = await conn.forkSession(mapped.agySessionId, sessionCwd, mcpServers)
+        this.primaryForkCount += 1
+        activePending = {
+          agySessionID: mapped.agySessionId,
+          modelID: mapped.modelId,
+          preSnapshotID: snapshot.sessionId,
+          preFingerprints: [...mapped.fingerprints],
+          ...(mapped.fingerprintVersion !== undefined
+            ? { preFingerprintVersion: mapped.fingerprintVersion }
+            : {}),
+          ...(mapped.checkpoints !== undefined
+            ? { preCheckpoints: mapped.checkpoints.map((cp) => ({ ...cp, fingerprints: [...cp.fingerprints] })) }
+            : {}),
+          ...(mapped.pendingPruneSessionIDs !== undefined
+            ? { prePendingPrune: [...mapped.pendingPruneSessionIDs] }
+            : {}),
+        }
+        this.pendingInPlaceCompactions.set(openCodeSessionID, activePending)
+      } catch (forkErr) {
+        this.onDiagnostic("warn", "ACP: pre-compaction forkSession failed; falling back to aux", {
+          openCodeSessionID,
+          agySessionID: mapped.agySessionId,
+          error: String(forkErr),
+        })
+        return null
+      }
+    }
+
+    if (activePending === undefined) return null
+    const promptBlocks = [
+      ...geminiPartsToAcpBlocks(last.parts),
+      { type: "text" as const, text: IN_PLACE_NO_TOOLS_NOTE },
+    ]
+    const sessionId = mapped.agySessionId
+    this.agyToOpenCodeSession.set(sessionId, openCodeSessionID)
+    this.auxAgySessionIds.delete(sessionId)
+    this.activeCompactionAgySessionIds.add(sessionId)
+    this.headlessByAgySession.set(sessionId, input.headless === true)
+    this.beginActivity()
+
+    const sendCancel = this.createCancelSender(conn, sessionId)
+    this.activeCancelByQueueKey.set(auxQueueKey, sendCancel)
+    const onAbort = (): void => sendCancel()
+    input.signal?.addEventListener("abort", onAbort, { once: true })
+    if (input.signal?.aborted) sendCancel()
+    const cleanup = (): void => {
+      input.signal?.removeEventListener("abort", onAbort)
+      if (this.activeCancelByQueueKey.get(auxQueueKey) === sendCancel) {
+        this.activeCancelByQueueKey.delete(auxQueueKey)
+      }
+    }
+
+    let failure: Error | null = null
+    let toolCallTripwired = false
+    let deferredInvalidation = false
+    const promptPromise = (async (): Promise<AcpTurnResult> => {
+      try {
+        const result = await conn.prompt(sessionId, promptBlocks, (update) => {
+          if (failure !== null) return
+          if (String(update.update["sessionUpdate"] ?? "") === "tool_call") {
+            toolCallTripwired = true
+            sendCancel()
+            failure = new Error("in-place compaction aborted: unexpected tool_call")
+            return
+          }
+          const inspected = this.inspectUpdateNotice(update, true)
+          if (inspected !== null) {
+            deferredInvalidation = inspected.invalidating
+            failure = inspected.error
+            return
+          }
+          sink.onUpdate(update)
+        })
+        if (failure !== null) throw failure
+        try {
+          this.postTurn?.(sessionId, (update) => sink.onUpdate(update))
+        } catch {
+          // Post-turn callbacks (e.g. heartbeat watch) must never fail the turn.
+        }
+        return result
+      } catch (err) {
+        if (isSessionNotFoundError(err)) {
+          this.unmarkSessionLoaded(conn, sessionId)
+        }
+        throw err
+      } finally {
+        this.activeCompactionAgySessionIds.delete(sessionId)
+        this.headlessByAgySession.delete(sessionId)
+        this.endActivity()
+      }
+    })()
+
+    const finishFailure = async (err: unknown): Promise<{ shouldFallback: boolean; error: Error }> => {
+      await this.rollbackInPlaceCompaction(openCodeSessionID, activePending, {
+        cwd: sessionCwd,
+        mcpServers,
+      })
+      const rawMessage = err instanceof Error ? err.message : String(err)
+      const notice = classifyNoticeText(rawMessage)
+      const wasCallerAbort =
+        !toolCallTripwired &&
+        (input.signal?.aborted === true || isCancelled() || (err instanceof Error && err.name === "AbortError"))
+      const wasBenching = isBenchingNoticeKind(notice.kind)
+      let finalError: Error
+      if (deferredInvalidation) {
+        this.invalidateAllSessions()
+        finalError = err instanceof Error ? err : new Error(rawMessage)
+      } else if (notice.kind !== "none" && failure === null) {
+        finalError = this.enrichTurnFailure(err)
+      } else {
+        finalError = err instanceof Error ? err : new Error(rawMessage)
+      }
+      if (
+        this.activityCount === 0 &&
+        this.connection !== null &&
+        this.primaryForkCount >= (this.config.revertMaxForksPerProcess ?? 24)
+      ) {
+        void this.recyclePrimaryConnection()
+      }
+      return { shouldFallback: !wasCallerAbort && !wasBenching, error: finalError }
+    }
+
+    return { sessionId, promptPromise, cleanup, finishFailure }
+  }
+
+  private async rollbackInPlaceCompaction(
+    openCodeSessionID: string,
+    pending: PendingInPlaceCompaction,
+    opts?: { cwd?: string; mcpServers?: AcpMcpServer[] },
+  ): Promise<void> {
+    const primaryKeyID = sessionKeyId({ kind: "primary", openCodeSessionID })
+    this.pendingInPlaceCompactions.delete(openCodeSessionID)
+    const conn = this.connection
+    if (conn === null || !conn.isAlive()) {
+      await this.invalidatePrimaryAfterRollbackFailure(
+        primaryKeyID,
+        openCodeSessionID,
+        pending,
+        new Error("primary connection is not alive"),
+      )
+      return
+    }
+    const mcpServers = opts?.mcpServers ?? await this.resolveLiveMcpServers()
+    const liveMcpSig = mcpSignature(mcpServers)
+    const sessionCwd = opts?.cwd ?? this.cwd
+    try {
+      const info = await conn.loadSession(
+        pending.preSnapshotID,
+        sessionCwd,
+        (update) => {
+          const candidate = noticeCandidateFromUpdate(update)
+          if (candidate === undefined) return
+          const notice = candidate.notice
+          if (notice.kind === "none" || notice.kind === "security_warning") return
+          throw new Error(
+            (notice.kind === "tos_disabled" || notice.kind === "license_required") && notice.appealUrl
+              ? `${notice.message} ${notice.appealUrl}`
+              : notice.message,
+          )
+        },
+        mcpServers,
+      )
+      const restoredSessionId = info.sessionId
+      this.markSessionLoaded(conn, restoredSessionId)
+      this.recordAppliedMcpSignature(conn, restoredSessionId, liveMcpSig)
+      this.agyToOpenCodeSession.set(restoredSessionId, openCodeSessionID)
+      this.unmarkSessionLoaded(conn, pending.agySessionID)
+      const mergedPrune = new Set(pending.prePendingPrune ?? [])
+      if (UUID_RE.test(pending.agySessionID)) {
+        mergedPrune.add(pending.agySessionID)
+        this.pendingPruneIDs.add(pending.agySessionID)
+      }
+      const nextPendingPrune = mergedPrune.size > 0 ? [...mergedPrune] : undefined
+      const restoredModelId = pending.modelID || info.models.currentModelId
+      this.sessionMap.restore(
+        primaryKeyID,
+        restoredSessionId,
+        restoredModelId,
+        pending.preFingerprints,
+        pending.preFingerprintVersion ?? 1,
+        pending.preCheckpoints,
+        nextPendingPrune,
+      )
+      const record: AcpSessionRecord = {
+        v: 1,
+        keyID: primaryKeyID,
+        openCodeSessionID,
+        agySessionID: restoredSessionId,
+        modelID: restoredModelId,
+        fingerprints: [...pending.preFingerprints],
+        ...(pending.preFingerprintVersion !== undefined
+          ? { fingerprintVersion: pending.preFingerprintVersion }
+          : {}),
+        ...(pending.preCheckpoints !== undefined && pending.preCheckpoints.length > 0
+          ? { checkpoints: pending.preCheckpoints.map((cp) => ({ ...cp, fingerprints: [...cp.fingerprints] })) }
+          : {}),
+        ...(nextPendingPrune !== undefined && nextPendingPrune.length > 0
+          ? { pendingPruneSessionIDs: [...nextPendingPrune] }
+          : {}),
+        mcpServers: mcpServers.map((server) => server.name),
+        mcpSignature: liveMcpSig,
+        updatedAt: new Date().toISOString(),
+      }
+      await this.store.save(record).catch((saveErr) => {
+        this.onDiagnostic("warn", "ACP: failed to persist rolled-back primary session record", {
+          keyID: primaryKeyID,
+          openCodeSessionID,
+          error: String(saveErr),
+        })
+      })
+      this.onDiagnostic("debug", "ACP: rolled back primary session after in-place compaction", {
+        openCodeSessionID,
+        pollutedSessionID: pending.agySessionID,
+        restoredSessionID: restoredSessionId,
+      })
+    } catch (loadErr) {
+      await this.invalidatePrimaryAfterRollbackFailure(primaryKeyID, openCodeSessionID, pending, loadErr)
+    }
+  }
+
+  private async invalidatePrimaryAfterRollbackFailure(
+    primaryKeyID: string,
+    openCodeSessionID: string,
+    pending: PendingInPlaceCompaction,
+    error: unknown,
+  ): Promise<void> {
+    this.unmarkSessionLoadedEverywhere(pending.agySessionID)
+    this.unmarkSessionLoadedEverywhere(pending.preSnapshotID)
+    if (UUID_RE.test(pending.agySessionID)) this.pendingPruneIDs.add(pending.agySessionID)
+    if (UUID_RE.test(pending.preSnapshotID)) this.pendingPruneIDs.add(pending.preSnapshotID)
+    this.sessionMap.delete(primaryKeyID)
+    this.sessionOpenCodeIDs.delete(primaryKeyID)
+    this.onDiagnostic("warn", "ACP: in-place compaction rollback failed; invalidated primary mapping", {
+      keyID: primaryKeyID,
+      openCodeSessionID,
+      preSnapshotID: pending.preSnapshotID,
+      error: String(error),
+    })
+    await this.store.remove(primaryKeyID).catch((removeErr) => {
+      this.onDiagnostic("warn", "ACP: failed to remove primary session record after rollback failure", {
+        keyID: primaryKeyID,
+        openCodeSessionID,
+        error: String(removeErr),
+      })
+    })
   }
 
   /**
@@ -1961,19 +2464,7 @@ export class AcpRuntime {
     if (signal?.aborted) {
       throw createAbortError()
     }
-    let cancelSent = false
-    const sendCancel = (): void => {
-      if (cancelSent) return
-      cancelSent = true
-      try {
-        if (conn.isAlive()) conn.cancelSession(sessionId)
-      } catch (err) {
-        this.onDiagnostic("warn", "ACP: failed to cancel replay prompt", {
-          agySessionID: sessionId,
-          error: String(err),
-        })
-      }
-    }
+    const sendCancel = this.createCancelSender(conn, sessionId, "ACP: failed to cancel replay prompt")
     this.activeCancelByQueueKey.set(queueKey, sendCancel)
     let timer: ReturnType<typeof setTimeout> | undefined
     let onAbort: (() => void) | undefined
@@ -2017,6 +2508,8 @@ export class AcpRuntime {
   async close(): Promise<void> {
     this.removeIsolatedDir()
     this.primaryForkCount = 0
+    this.activeCompactionAgySessionIds.clear()
+    this.pendingInPlaceCompactions.clear()
     if (this.connection !== null) {
       try {
         await this.connection.close()
@@ -2144,6 +2637,8 @@ export class AcpRuntime {
     this.releaseAuxiliarySlot()
     this.agyToOpenCodeSession.clear()
     this.auxAgySessionIds.clear()
+    this.activeCompactionAgySessionIds.clear()
+    this.pendingInPlaceCompactions.clear()
     // The connections (and every agy session they held) are disposed, so drop
     // all per-connection load and config tracking.
     this.clearConnectionState(this.connection)

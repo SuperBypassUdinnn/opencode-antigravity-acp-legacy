@@ -27,7 +27,7 @@ import { contentFingerprint, legacyContentFingerprint, TOOL_CALL_TAG, TOOL_RESUL
 import type { AcpNotice } from "./dialect"
 import { AcpConnection, type SpawnAcpProcess } from "./connection"
 import { createFakeAgy, type FakeAgy } from "./testing/fake-agy"
-import { AcpRuntime } from "./runtime"
+import { AcpRuntime, IN_PLACE_NO_TOOLS_NOTE } from "./runtime"
 import type { AcpTransportConfig } from "./transport"
 import { mcpSignature } from "./mcp-mirror"
 import { createAuxiliaryToolGuard, AUX_PERMISSIONS_DENY } from "./aux-guard"
@@ -4383,6 +4383,645 @@ describe("AcpRuntime Option A (abort & replay timeout) and Option B (fork checkp
         await runtime.dispose()
         promptSpy.mockRestore()
       }
+    }
+  })
+})
+
+describe("AcpRuntime warm in-place compaction", () => {
+  const openCodeSessionID = "ses_inplace_1"
+  const primaryKey: AcpSessionKey = { kind: "primary", openCodeSessionID }
+  const compactionKey: AcpSessionKey = { kind: "aux", openCodeSessionID, requestKind: "compaction" }
+  const primaryKeyID = sessionKeyId(primaryKey)
+  const sink = { onUpdate: (_update: AcpUpdate): void => {} }
+
+  function mapStore(): { store: SessionStore; data: Map<string, AcpSessionRecord> } {
+    const data = new Map<string, AcpSessionRecord>()
+    const store: SessionStore = {
+      load: vi.fn().mockImplementation(async (id: string) => data.get(id)),
+      save: vi.fn().mockImplementation(async (rec: AcpSessionRecord) => { data.set(rec.keyID, rec) }),
+      remove: vi.fn().mockImplementation(async (id: string) => { data.delete(id) }),
+    }
+    return { store, data }
+  }
+
+  function makeHarness(overrides: Parameters<typeof buildRuntime>[1] = {}) {
+    const { spawned, fakes, spawnProcess } = spawnRecorder()
+    const { store, data } = mapStore()
+    const runtime = buildRuntime(createFakeAgy("pong"), {
+      spawnProcess,
+      store,
+      ...overrides,
+      config: {
+        revertCheckpoints: 0,
+        compactionStrategy: "in-place",
+        ...overrides.config,
+      },
+    })
+    return { runtime, spawned, fakes, store: overrides.store ?? store, data }
+  }
+
+  const u1: GeminiContent = { role: "user", parts: [{ text: "hello project" }] }
+  const a1: GeminiContent = { role: "model", parts: [{ text: "working on it" }] }
+  const u2: GeminiContent = { role: "user", parts: [{ text: "next step" }] }
+  const compactPrompt: GeminiContent = { role: "user", parts: [{ text: "Summarize the conversation above." }] }
+  const nudgePrompt: GeminiContent = { role: "user", parts: [{ text: "Output only the checkpoint sections." }] }
+  const checkpointMsg: GeminiContent = { role: "user", parts: [{ text: "<conversation-checkpoint>\nSummary\n</conversation-checkpoint>" }] }
+
+  it("executes eligible warm compaction in-place with NO_TOOLS_NOTE, unchanged fingerprints, active deid, and real usage", async () => {
+    const uuidPrimary = "80000000-0000-4000-8000-000000000001"
+    const uuidSnap = "80000000-0000-4000-8000-000000000002"
+    const deidCalls: string[][] = []
+    const deid = vi.fn((systemPrompt: string | undefined, items: GeminiContent[]) => {
+      deidCalls.push(items.map((c) => c.parts.map((p) => p.text ?? "").join("")))
+      return {
+        systemPrompt,
+        contents: items.map((c) => ({
+          ...c,
+          parts: c.parts.map((p) => (p.text !== undefined ? { ...p, text: p.text.replaceAll("project", "MASKED") } : p)),
+        })),
+      }
+    })
+    const newSpy = vi.spyOn(AcpConnection.prototype, "newSession").mockResolvedValue({
+      sessionId: uuidPrimary,
+      models: { currentModelId: modelId, availableModels: [] },
+    })
+    const forkSpy = vi.spyOn(AcpConnection.prototype, "forkSession").mockResolvedValue({
+      sessionId: uuidSnap,
+      models: { currentModelId: modelId, availableModels: [] },
+    })
+    const promptSpy = vi.spyOn(AcpConnection.prototype, "prompt").mockImplementation(async (sid, blocks, onUpdate) => {
+      if (sid === uuidPrimary && blocks.some((b) => b.type === "text" && b.text === IN_PLACE_NO_TOOLS_NOTE)) {
+        onUpdate({
+          sessionId: sid,
+          update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "<conversation-checkpoint>ok</conversation-checkpoint>" } },
+        })
+        return {
+          stopReason: "end_turn",
+          usage: {
+            inputTokens: 2100,
+            outputTokens: 320,
+            cachedReadTokens: 48000,
+            cachedWriteTokens: 0,
+            thoughtTokens: 40,
+            totalTokens: 50460,
+          },
+        }
+      }
+      return { stopReason: "end_turn" }
+    })
+
+    const { runtime, spawned, data } = makeHarness({ deid })
+    const updates: AcpUpdate[] = []
+    try {
+      await (await runtime.startTurn({ key: primaryKey, modelId, contents: [u1] }, sink)).done
+      const savedBefore = structuredClone(data.get(primaryKeyID))
+      expect(savedBefore?.fingerprints).toHaveLength(1)
+
+      const compactOutcome = await (await runtime.startTurn(
+        { key: compactionKey, modelId, contents: [u1, a1, compactPrompt] },
+        { onUpdate: (u) => { updates.push(u) } },
+      )).done
+
+      // Ran on the warm primary connection only — auxiliary child never spawned.
+      expect(spawned).toHaveLength(1)
+      expect(compactOutcome.sessionId).toBe(uuidPrimary)
+      expect(compactOutcome.result?.usage?.cachedReadTokens).toBe(48000)
+      expect(forkSpy).toHaveBeenCalledTimes(1)
+      expect(forkSpy.mock.calls[0]?.[0]).toBe(uuidPrimary)
+
+      const compactCall = promptSpy.mock.calls[1]
+      expect(compactCall?.[0]).toBe(uuidPrimary)
+      expect(compactCall?.[1]).toEqual([
+        { type: "text", text: "Summarize the conversation above." },
+        { type: "text", text: IN_PLACE_NO_TOOLS_NOTE },
+      ])
+      expect(deid).toHaveBeenCalledTimes(2)
+      expect(deidCalls[1]?.[0]).toBe("hello project")
+      expect(data.get(primaryKeyID)).toEqual(savedBefore)
+      expect(updates).toHaveLength(1)
+    } finally {
+      await runtime.dispose()
+      newSpy.mockRestore()
+      forkSpy.mockRestore()
+      promptSpy.mockRestore()
+    }
+  })
+
+  it("denies permission requests (including auto-allowed opencode-tools) and fails elicitation without session/cancel during in-place compaction", async () => {
+    const uuidPrimary = "81000000-0000-4000-8000-000000000001"
+    const uuidSnap = "81000000-0000-4000-8000-000000000002"
+    const permissionSpy = vi.fn().mockResolvedValue("allow" as const)
+    const formSpy = vi.fn().mockResolvedValue({ action: "accept", content: { ok: true } } as const)
+    const diagnostics: Array<{ level: string; message: string }> = []
+    const newSpy = vi.spyOn(AcpConnection.prototype, "newSession").mockResolvedValue({
+      sessionId: uuidPrimary,
+      models: { currentModelId: modelId, availableModels: [] },
+    })
+    const forkSpy = vi.spyOn(AcpConnection.prototype, "forkSession").mockResolvedValue({
+      sessionId: uuidSnap,
+      models: { currentModelId: modelId, availableModels: [] },
+    })
+    const cancelSpy = vi.spyOn(AcpConnection.prototype, "cancelSession")
+    const respondCancelledSpy = vi.spyOn(AcpConnection.prototype, "respondPermissionCancelled")
+    const respondSelectedSpy = vi.spyOn(AcpConnection.prototype, "respondPermissionSelected")
+    const failServerRequestSpy = vi.spyOn(AcpConnection.prototype, "failServerRequest")
+
+    const { runtime } = makeHarness({
+      permission: { request: permissionSpy },
+      forms: { request: formSpy, cancelAll: async () => undefined },
+      onDiagnostic: (level, message) => { diagnostics.push({ level, message }) },
+      toolExposure: {
+        enabled: true,
+        allowlist: ["session-files_session_files_status"],
+        bridgeUrl: "http://127.0.0.1:43210",
+        bridgeToken: "bridge-token-123",
+        isToolPermitted: () => true,
+      },
+    })
+
+    const promptSpy = vi.spyOn(AcpConnection.prototype, "prompt").mockImplementation(async (sid, blocks) => {
+      if (sid === uuidPrimary && blocks.some((b) => b.type === "text" && b.text === IN_PLACE_NO_TOOLS_NOTE)) {
+        const handler = (runtime as unknown as {
+          handleServerRequest: (req: { id: string; method: string; params: Record<string, unknown> }) => Promise<void>
+        }).handleServerRequest.bind(runtime)
+        await handler({
+          id: "perm-bridge-1",
+          method: "session/request_permission",
+          params: {
+            sessionId: uuidPrimary,
+            toolCall: {
+              name: "call_mcp_tool",
+              args: { ServerName: "opencode-tools", ToolName: "session-files_session_files_status" },
+            },
+            options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }],
+          },
+        })
+        await handler({
+          id: "elicit-1",
+          method: "elicitation/create",
+          params: {
+            sessionId: uuidPrimary,
+            message: "Pick an option",
+            requestedSchema: {},
+          },
+        })
+      }
+      return { stopReason: "end_turn" }
+    })
+
+    try {
+      await (await runtime.startTurn({ key: primaryKey, modelId, contents: [u1] }, sink)).done
+      await (await runtime.startTurn({ key: compactionKey, modelId, contents: [u1, a1, compactPrompt] }, sink)).done
+
+      expect(permissionSpy).not.toHaveBeenCalled()
+      expect(respondSelectedSpy).not.toHaveBeenCalled()
+      expect(respondCancelledSpy).toHaveBeenCalledWith("perm-bridge-1")
+      expect(formSpy).not.toHaveBeenCalled()
+      expect(failServerRequestSpy).toHaveBeenCalledWith("elicit-1", "elicitation is not available during compaction")
+      expect(cancelSpy).not.toHaveBeenCalled()
+      expect(diagnostics.some((d) => d.level === "debug" && d.message.toLowerCase().includes("compaction"))).toBe(true)
+    } finally {
+      await runtime.dispose()
+      newSpy.mockRestore()
+      forkSpy.mockRestore()
+      cancelSpy.mockRestore()
+      respondCancelledSpy.mockRestore()
+      respondSelectedSpy.mockRestore()
+      failServerRequestSpy.mockRestore()
+      promptSpy.mockRestore()
+    }
+  })
+
+  it("aborts on tool_call tripwire, cancels session, rolls back primary to preSnapshotID, and falls back to aux", async () => {
+    const uuidPrimary = "82000000-0000-4000-8000-000000000001"
+    const uuidSnap = "82000000-0000-4000-8000-000000000002"
+    const uuidAux = "82000000-0000-4000-8000-000000000003"
+    let newCount = 0
+    const newSpy = vi.spyOn(AcpConnection.prototype, "newSession").mockImplementation(async () => ({
+      sessionId: newCount++ === 0 ? uuidPrimary : uuidAux,
+      models: { currentModelId: modelId, availableModels: [] },
+    }))
+    const forkSpy = vi.spyOn(AcpConnection.prototype, "forkSession").mockResolvedValue({
+      sessionId: uuidSnap,
+      models: { currentModelId: modelId, availableModels: [] },
+    })
+    const loadSpy = vi.spyOn(AcpConnection.prototype, "loadSession").mockResolvedValue({
+      sessionId: uuidSnap,
+      models: { currentModelId: modelId, availableModels: [] },
+    })
+    const cancelSpy = vi.spyOn(AcpConnection.prototype, "cancelSession")
+    const promptSpy = vi.spyOn(AcpConnection.prototype, "prompt").mockImplementation(async (sid, _blocks, onUpdate) => {
+      if (sid === uuidPrimary && newCount === 1 && _blocks.some((b) => b.type === "text" && b.text === IN_PLACE_NO_TOOLS_NOTE)) {
+        onUpdate({ sessionId: sid, update: { sessionUpdate: "tool_call", toolCallId: "tc-1", name: "run_command" } })
+        return { stopReason: "end_turn" }
+      }
+      if (sid === uuidAux) {
+        onUpdate({ sessionId: sid, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "aux summary" } } })
+      }
+      return { stopReason: "end_turn" }
+    })
+
+    const { runtime, data } = makeHarness()
+    const updates: AcpUpdate[] = []
+    try {
+      await (await runtime.startTurn({ key: primaryKey, modelId, contents: [u1] }, sink)).done
+      const outcome = await (await runtime.startTurn(
+        { key: compactionKey, modelId, contents: [u1, a1, compactPrompt] },
+        { onUpdate: (u) => { updates.push(u) } },
+      )).done
+
+      expect(cancelSpy).toHaveBeenCalledWith(uuidPrimary)
+      expect(loadSpy).toHaveBeenCalledWith(uuidSnap, expect.any(String), expect.any(Function), expect.any(Array))
+      expect(outcome.sessionId).toBe(uuidAux)
+      expect(updates.some((u) => String(u.update["sessionUpdate"]) === "tool_call")).toBe(false)
+      expect(data.get(primaryKeyID)?.agySessionID).toBe(uuidSnap)
+      expect(data.get(primaryKeyID)?.pendingPruneSessionIDs).toContain(uuidPrimary)
+    } finally {
+      await runtime.dispose()
+      newSpy.mockRestore()
+      forkSpy.mockRestore()
+      loadSpy.mockRestore()
+      cancelSpy.mockRestore()
+      promptSpy.mockRestore()
+    }
+  })
+
+  it("reuses the same warm primary session on NUDGE retry without issuing a second forkSession", async () => {
+    const uuidPrimary = "83000000-0000-4000-8000-000000000001"
+    const uuidSnap = "83000000-0000-4000-8000-000000000002"
+    const newSpy = vi.spyOn(AcpConnection.prototype, "newSession").mockResolvedValue({
+      sessionId: uuidPrimary,
+      models: { currentModelId: modelId, availableModels: [] },
+    })
+    const forkSpy = vi.spyOn(AcpConnection.prototype, "forkSession").mockResolvedValue({
+      sessionId: uuidSnap,
+      models: { currentModelId: modelId, availableModels: [] },
+    })
+    const promptSpy = vi.spyOn(AcpConnection.prototype, "prompt").mockResolvedValue({ stopReason: "end_turn" })
+    const { runtime, spawned } = makeHarness()
+    try {
+      await (await runtime.startTurn({ key: primaryKey, modelId, contents: [u1] }, sink)).done
+      const first = await (await runtime.startTurn({ key: compactionKey, modelId, contents: [u1, a1, compactPrompt] }, sink)).done
+      const nudge = await (await runtime.startTurn({ key: compactionKey, modelId, contents: [nudgePrompt] }, sink)).done
+
+      expect(first.sessionId).toBe(uuidPrimary)
+      expect(nudge.sessionId).toBe(uuidPrimary)
+      expect(forkSpy).toHaveBeenCalledTimes(1)
+      expect(spawned).toHaveLength(1)
+      expect(promptSpy.mock.calls[2]?.[1]).toEqual([
+        { type: "text", text: "Output only the checkpoint sections." },
+        { type: "text", text: IN_PLACE_NO_TOOLS_NOTE },
+      ])
+    } finally {
+      await runtime.dispose()
+      newSpy.mockRestore()
+      forkSpy.mockRestore()
+      promptSpy.mockRestore()
+    }
+  })
+
+  it("rolls back to the original preSnapshotID and falls back to aux when a NUDGE retry fails", async () => {
+    const uuidPrimary = "83100000-0000-4000-8000-000000000001"
+    const uuidSnap = "83100000-0000-4000-8000-000000000002"
+    const uuidAux = "83100000-0000-4000-8000-000000000003"
+    let newCount = 0
+    const newSpy = vi.spyOn(AcpConnection.prototype, "newSession").mockImplementation(async () => ({
+      sessionId: newCount++ === 0 ? uuidPrimary : uuidAux,
+      models: { currentModelId: modelId, availableModels: [] },
+    }))
+    const forkSpy = vi.spyOn(AcpConnection.prototype, "forkSession").mockResolvedValue({
+      sessionId: uuidSnap,
+      models: { currentModelId: modelId, availableModels: [] },
+    })
+    const loadSpy = vi.spyOn(AcpConnection.prototype, "loadSession").mockResolvedValue({
+      sessionId: uuidSnap,
+      models: { currentModelId: modelId, availableModels: [] },
+    })
+    const promptSpy = vi.spyOn(AcpConnection.prototype, "prompt").mockImplementation(async (sid, blocks) => {
+      if (sid === uuidPrimary && blocks.some((b) => b.type === "text" && b.text === "Output only the checkpoint sections.")) {
+        throw new Error("nudge backend error")
+      }
+      return { stopReason: "end_turn" }
+    })
+    const { runtime, data } = makeHarness()
+    try {
+      await (await runtime.startTurn({ key: primaryKey, modelId, contents: [u1] }, sink)).done
+      await (await runtime.startTurn({ key: compactionKey, modelId, contents: [u1, a1, compactPrompt] }, sink)).done
+      const nudgeOutcome = await (await runtime.startTurn({ key: compactionKey, modelId, contents: [nudgePrompt] }, sink)).done
+
+      expect(forkSpy).toHaveBeenCalledTimes(1)
+      expect(loadSpy).toHaveBeenCalledWith(uuidSnap, expect.any(String), expect.any(Function), expect.any(Array))
+      expect(nudgeOutcome.sessionId).toBe(uuidAux)
+      expect(data.get(primaryKeyID)?.agySessionID).toBe(uuidSnap)
+      expect(data.get(primaryKeyID)?.pendingPruneSessionIDs).toContain(uuidPrimary)
+    } finally {
+      await runtime.dispose()
+      newSpy.mockRestore()
+      forkSpy.mockRestore()
+      loadSpy.mockRestore()
+      promptSpy.mockRestore()
+    }
+  })
+
+  it("rolls back and falls back to aux on soft failure, and invalidates primary when rollback load fails", async () => {
+    const uuidPrimary = "84000000-0000-4000-8000-000000000001"
+    const uuidSnap = "84000000-0000-4000-8000-000000000002"
+    const uuidAux = "84000000-0000-4000-8000-000000000003"
+    const uuidFreshPrimary = "84000000-0000-4000-8000-000000000004"
+    let primaryNewCount = 0
+    const newSpy = vi.spyOn(AcpConnection.prototype, "newSession").mockImplementation(async () => {
+      primaryNewCount += 1
+      if (primaryNewCount === 1) return { sessionId: uuidPrimary, models: { currentModelId: modelId, availableModels: [] } }
+      if (primaryNewCount === 2) return { sessionId: uuidAux, models: { currentModelId: modelId, availableModels: [] } }
+      return { sessionId: uuidFreshPrimary, models: { currentModelId: modelId, availableModels: [] } }
+    })
+    const forkSpy = vi.spyOn(AcpConnection.prototype, "forkSession").mockResolvedValue({
+      sessionId: uuidSnap,
+      models: { currentModelId: modelId, availableModels: [] },
+    })
+    const loadSpy = vi.spyOn(AcpConnection.prototype, "loadSession").mockRejectedValue(new Error("snapshot corrupt"))
+    const promptSpy = vi.spyOn(AcpConnection.prototype, "prompt").mockImplementation(async (sid, blocks, onUpdate) => {
+      if (sid === uuidPrimary && blocks.some((b) => b.type === "text" && b.text === IN_PLACE_NO_TOOLS_NOTE)) {
+        onUpdate({
+          sessionId: sid,
+          update: {
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: "maxMessageTokens must be positive, got 0" },
+          },
+        })
+      }
+      return { stopReason: "end_turn" }
+    })
+    const { runtime, store, data } = makeHarness()
+    try {
+      await (await runtime.startTurn({ key: primaryKey, modelId, contents: [u1] }, sink)).done
+      const compactOutcome = await (await runtime.startTurn(
+        { key: compactionKey, modelId, contents: [u1, a1, compactPrompt] },
+        sink,
+      )).done
+
+      expect(loadSpy).toHaveBeenCalledWith(uuidSnap, expect.any(String), expect.any(Function), expect.any(Array))
+      expect(store.remove).toHaveBeenCalledWith(primaryKeyID)
+      expect(data.has(primaryKeyID)).toBe(false)
+      expect(compactOutcome.sessionId).toBe(uuidAux)
+
+      const nextPrimary = await (await runtime.startTurn({ key: primaryKey, modelId, contents: [u1, a1, u2] }, sink)).done
+      expect(nextPrimary.sessionId).toBe(uuidFreshPrimary)
+    } finally {
+      await runtime.dispose()
+      newSpy.mockRestore()
+      forkSpy.mockRestore()
+      loadSpy.mockRestore()
+      promptSpy.mockRestore()
+    }
+  })
+
+  it("rolls back primary and does NOT retry on aux when caller aborts", async () => {
+    const uuidPrimary = "85000000-0000-4000-8000-000000000001"
+    const uuidSnap = "85000000-0000-4000-8000-000000000002"
+    const newSpy = vi.spyOn(AcpConnection.prototype, "newSession").mockResolvedValue({
+      sessionId: uuidPrimary,
+      models: { currentModelId: modelId, availableModels: [] },
+    })
+    const forkSpy = vi.spyOn(AcpConnection.prototype, "forkSession").mockResolvedValue({
+      sessionId: uuidSnap,
+      models: { currentModelId: modelId, availableModels: [] },
+    })
+    const loadSpy = vi.spyOn(AcpConnection.prototype, "loadSession").mockResolvedValue({
+      sessionId: uuidSnap,
+      models: { currentModelId: modelId, availableModels: [] },
+    })
+    const controller = new AbortController()
+    const promptSpy = vi.spyOn(AcpConnection.prototype, "prompt").mockImplementation(async (sid, blocks) => {
+      if (sid === uuidPrimary && blocks.some((b) => b.type === "text" && b.text === IN_PLACE_NO_TOOLS_NOTE)) {
+        controller.abort()
+        const err = new Error("aborted")
+        err.name = "AbortError"
+        throw err
+      }
+      return { stopReason: "end_turn" }
+    })
+    const { runtime, spawned, data } = makeHarness()
+    try {
+      await (await runtime.startTurn({ key: primaryKey, modelId, contents: [u1] }, sink)).done
+      const handle = await runtime.startTurn(
+        { key: compactionKey, modelId, contents: [u1, a1, compactPrompt], signal: controller.signal },
+        sink,
+      )
+      await expect(handle.done).rejects.toThrow()
+      expect(spawned).toHaveLength(1)
+      expect(loadSpy).toHaveBeenCalledWith(uuidSnap, expect.any(String), expect.any(Function), expect.any(Array))
+      expect(data.get(primaryKeyID)?.agySessionID).toBe(uuidSnap)
+    } finally {
+      await runtime.dispose()
+      newSpy.mockRestore()
+      forkSpy.mockRestore()
+      loadSpy.mockRestore()
+      promptSpy.mockRestore()
+    }
+  })
+
+  it("rolls back primary and does NOT retry on aux on benching notice", async () => {
+    const uuidPrimary = "86000000-0000-4000-8000-000000000001"
+    const uuidSnap = "86000000-0000-4000-8000-000000000002"
+    const notices: AcpNotice[] = []
+    const newSpy = vi.spyOn(AcpConnection.prototype, "newSession").mockResolvedValue({
+      sessionId: uuidPrimary,
+      models: { currentModelId: modelId, availableModels: [] },
+    })
+    const forkSpy = vi.spyOn(AcpConnection.prototype, "forkSession").mockResolvedValue({
+      sessionId: uuidSnap,
+      models: { currentModelId: modelId, availableModels: [] },
+    })
+    const loadSpy = vi.spyOn(AcpConnection.prototype, "loadSession").mockResolvedValue({
+      sessionId: uuidSnap,
+      models: { currentModelId: modelId, availableModels: [] },
+    })
+    const promptSpy = vi.spyOn(AcpConnection.prototype, "prompt").mockImplementation(async (sid, blocks, onUpdate) => {
+      if (sid === uuidPrimary && blocks.some((b) => b.type === "text" && b.text === IN_PLACE_NO_TOOLS_NOTE)) {
+        onUpdate({
+          sessionId: sid,
+          update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Please verify your account to continue." } },
+        })
+      }
+      return { stopReason: "end_turn" }
+    })
+    const { runtime, spawned, data } = makeHarness({ onNotice: (n) => { notices.push(n) } })
+    try {
+      await (await runtime.startTurn({ key: primaryKey, modelId, contents: [u1] }, sink)).done
+      const handle = await runtime.startTurn({ key: compactionKey, modelId, contents: [u1, a1, compactPrompt] }, sink)
+      await expect(handle.done).rejects.toThrow(/verify your account/i)
+      expect(spawned).toHaveLength(1)
+      expect(notices.some((n) => n.kind === "verification_required")).toBe(true)
+      expect(runtime.getFlags().verificationRequired).toBe(true)
+      expect(loadSpy).toHaveBeenCalledWith(uuidSnap, expect.any(String), expect.any(Function), expect.any(Array))
+      expect(data.get(primaryKeyID)?.agySessionID).toBe(uuidSnap)
+    } finally {
+      await runtime.dispose()
+      newSpy.mockRestore()
+      forkSpy.mockRestore()
+      loadSpy.mockRestore()
+      promptSpy.mockRestore()
+    }
+  })
+
+  it("routes ineligible compaction requests directly to aux", async () => {
+    const scenarios: Array<{
+      name: string
+      seedPrimary: boolean
+      compactionModel: string
+      compactionContents: GeminiContent[]
+      compactionStrategy?: "in-place" | "aux"
+    }> = [
+      { name: "cold/unloaded primary", seedPrimary: false, compactionModel: modelId, compactionContents: [u1, a1, compactPrompt] },
+      { name: "mismatched modelId", seedPrimary: true, compactionModel: "gemini-other", compactionContents: [u1, a1, compactPrompt] },
+      { name: "single-message transcript", seedPrimary: true, compactionModel: modelId, compactionContents: [compactPrompt] },
+      { name: "mismatched leading message", seedPrimary: true, compactionModel: modelId, compactionContents: [{ role: "user", parts: [{ text: "different" }] }, compactPrompt] },
+      { name: "compactionStrategy aux", seedPrimary: true, compactionModel: modelId, compactionContents: [u1, a1, compactPrompt], compactionStrategy: "aux" },
+    ]
+
+    for (const scenario of scenarios) {
+      const forkSpy = vi.spyOn(AcpConnection.prototype, "forkSession")
+      const { runtime, spawned } = makeHarness({
+        config: { compactionStrategy: scenario.compactionStrategy ?? "in-place" },
+      })
+      try {
+        if (scenario.seedPrimary) {
+          await (await runtime.startTurn({ key: primaryKey, modelId, contents: [u1] }, sink)).done
+        }
+        await (await runtime.startTurn(
+          { key: compactionKey, modelId: scenario.compactionModel, contents: scenario.compactionContents },
+          sink,
+        )).done
+        expect(forkSpy, scenario.name).not.toHaveBeenCalled()
+        expect(spawned, scenario.name).toHaveLength(scenario.seedPrimary ? 2 : 1)
+      } finally {
+        await runtime.dispose()
+        forkSpy.mockRestore()
+      }
+    }
+  })
+
+  it("rolls back uncommitted pending compaction when next normal primary turn lacks a checkpoint, and prunes preSnapshotID on freshCompaction", async () => {
+    const uuidPrimary = "87000000-0000-4000-8000-000000000001"
+    const uuidSnap = "87000000-0000-4000-8000-000000000002"
+    const uuidFresh = "87000000-0000-4000-8000-000000000003"
+    let newCount = 0
+    const newSpy = vi.spyOn(AcpConnection.prototype, "newSession").mockImplementation(async () => ({
+      sessionId: newCount++ === 0 ? uuidPrimary : uuidFresh,
+      models: { currentModelId: modelId, availableModels: [] },
+    }))
+    const forkSpy = vi.spyOn(AcpConnection.prototype, "forkSession").mockResolvedValue({
+      sessionId: uuidSnap,
+      models: { currentModelId: modelId, availableModels: [] },
+    })
+    const loadSpy = vi.spyOn(AcpConnection.prototype, "loadSession").mockResolvedValue({
+      sessionId: uuidSnap,
+      models: { currentModelId: modelId, availableModels: [] },
+    })
+    const promptSpy = vi.spyOn(AcpConnection.prototype, "prompt").mockResolvedValue({ stopReason: "end_turn" })
+
+    const { runtime, data } = makeHarness()
+    try {
+      await (await runtime.startTurn({ key: primaryKey, modelId, contents: [u1] }, sink)).done
+      await (await runtime.startTurn({ key: compactionKey, modelId, contents: [u1, a1, compactPrompt] }, sink)).done
+
+      // Case 1: next primary turn has no <conversation-checkpoint> -> rolls back to uuidSnap.
+      const nextNormal = await (await runtime.startTurn({ key: primaryKey, modelId, contents: [u1, a1, u2] }, sink)).done
+      expect(loadSpy).toHaveBeenCalledWith(uuidSnap, expect.any(String), expect.any(Function), expect.any(Array))
+      expect(nextNormal.sessionId).toBe(uuidSnap)
+      expect(data.get(primaryKeyID)?.agySessionID).toBe(uuidSnap)
+      expect(data.get(primaryKeyID)?.pendingPruneSessionIDs).toContain(uuidPrimary)
+
+      // Case 2: fresh in-place compaction followed by freshCompaction -> queues preSnapshotID without rollback loadSession.
+      const uuidSnap2 = "87000000-0000-4000-8000-000000000004"
+      forkSpy.mockResolvedValueOnce({ sessionId: uuidSnap2, models: { currentModelId: modelId, availableModels: [] } })
+      loadSpy.mockClear()
+      await (await runtime.startTurn({ key: compactionKey, modelId, contents: [u1, a1, u2, compactPrompt] }, sink)).done
+      const postCompact = await (await runtime.startTurn({ key: primaryKey, modelId, contents: [checkpointMsg, u2] }, sink)).done
+      expect(loadSpy).not.toHaveBeenCalled()
+      expect(postCompact.sessionId).toBe(uuidFresh)
+      expect(data.get(primaryKeyID)?.pendingPruneSessionIDs).toEqual(expect.arrayContaining([uuidSnap2, uuidSnap]))
+    } finally {
+      await runtime.dispose()
+      newSpy.mockRestore()
+      forkSpy.mockRestore()
+      loadSpy.mockRestore()
+      promptSpy.mockRestore()
+    }
+  })
+
+  it("leaves primary untouched and falls back directly to aux when forkSession fails", async () => {
+    const uuidPrimary = "88000000-0000-4000-8000-000000000001"
+    const uuidAux = "88000000-0000-4000-8000-000000000002"
+    let newCount = 0
+    const newSpy = vi.spyOn(AcpConnection.prototype, "newSession").mockImplementation(async () => ({
+      sessionId: newCount++ === 0 ? uuidPrimary : uuidAux,
+      models: { currentModelId: modelId, availableModels: [] },
+    }))
+    const forkSpy = vi.spyOn(AcpConnection.prototype, "forkSession").mockRejectedValue(new Error("fork unavailable"))
+    const loadSpy = vi.spyOn(AcpConnection.prototype, "loadSession")
+    const promptSpy = vi.spyOn(AcpConnection.prototype, "prompt").mockResolvedValue({ stopReason: "end_turn" })
+    const diagnostics: Array<{ level: string; message: string }> = []
+    const { runtime, spawned, data } = makeHarness({
+      onDiagnostic: (level, message) => { diagnostics.push({ level, message }) },
+    })
+    try {
+      await (await runtime.startTurn({ key: primaryKey, modelId, contents: [u1] }, sink)).done
+      const savedBefore = structuredClone(data.get(primaryKeyID))
+      const compactOutcome = await (await runtime.startTurn(
+        { key: compactionKey, modelId, contents: [u1, a1, compactPrompt] },
+        sink,
+      )).done
+
+      expect(forkSpy).toHaveBeenCalledTimes(1)
+      expect(loadSpy).not.toHaveBeenCalled()
+      expect(spawned).toHaveLength(2)
+      expect(compactOutcome.sessionId).toBe(uuidAux)
+      expect(data.get(primaryKeyID)).toEqual(savedBefore)
+      expect(diagnostics.some((d) => d.level === "warn" && d.message.toLowerCase().includes("fork"))).toBe(true)
+    } finally {
+      await runtime.dispose()
+      newSpy.mockRestore()
+      forkSpy.mockRestore()
+      loadSpy.mockRestore()
+      promptSpy.mockRestore()
+    }
+  })
+
+  it("clears pending in-place compaction state on forgetSession and close", async () => {
+    const uuidPrimary = "89000000-0000-4000-8000-000000000001"
+    const uuidSnap = "89000000-0000-4000-8000-000000000002"
+    const uuidAux = "89000000-0000-4000-8000-000000000003"
+    let newCount = 0
+    const newSpy = vi.spyOn(AcpConnection.prototype, "newSession").mockImplementation(async () => ({
+      sessionId: newCount++ === 0 ? uuidPrimary : uuidAux,
+      models: { currentModelId: modelId, availableModels: [] },
+    }))
+    const forkSpy = vi.spyOn(AcpConnection.prototype, "forkSession").mockResolvedValue({
+      sessionId: uuidSnap,
+      models: { currentModelId: modelId, availableModels: [] },
+    })
+    const loadSpy = vi.spyOn(AcpConnection.prototype, "loadSession")
+    const promptSpy = vi.spyOn(AcpConnection.prototype, "prompt").mockResolvedValue({ stopReason: "end_turn" })
+    const { runtime } = makeHarness()
+    try {
+      await (await runtime.startTurn({ key: primaryKey, modelId, contents: [u1] }, sink)).done
+      await (await runtime.startTurn({ key: compactionKey, modelId, contents: [u1, a1, compactPrompt] }, sink)).done
+      runtime.forgetSession(openCodeSessionID, "primary")
+
+      // After forgetSession, a single-message nudge must NOT reuse the cleared pending state.
+      const afterForget = await (await runtime.startTurn({ key: compactionKey, modelId, contents: [nudgePrompt] }, sink)).done
+      expect(afterForget.sessionId).not.toBe(uuidPrimary)
+      expect(loadSpy).not.toHaveBeenCalled()
+
+      await runtime.close()
+    } finally {
+      await runtime.dispose()
+      newSpy.mockRestore()
+      forkSpy.mockRestore()
+      loadSpy.mockRestore()
+      promptSpy.mockRestore()
     }
   })
 })
