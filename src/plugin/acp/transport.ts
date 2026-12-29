@@ -283,8 +283,15 @@ export interface AcpTransportConfig {
   acpDeidMode?: "partial" | "strict"
   acpDeidStrictMediaExtensions?: string[]
   acpDeidStrictDenyTools?: string[]
-  // Tool exposure resolved from acp_tool_expose / acp_tool_expose_allowlist.
-  toolExposure?: { enabled: boolean; allowlist: string[] }
+  // Tool exposure resolved from acp_tool_expose / acp_tool_expose_allowlist,
+  // with optional loopback bridge credentials and per-tool permit hook.
+  toolExposure?: {
+    enabled: boolean
+    allowlist: string[]
+    bridgeUrl?: string
+    bridgeToken?: string
+    isToolPermitted?: (toolName: string) => boolean
+  }
   onDiagnostic?: (level: "warn" | "debug", message: string, fields?: Record<string, unknown>) => void
 }
 

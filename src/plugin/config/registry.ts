@@ -389,7 +389,7 @@ export const SETTINGS: readonly SettingDefinition[] = [
     status: "verified",
     since: "1.6.3",
     scope: "both",
-    description: "Opt-in bridge of allowlisted OpenCode-owned capabilities as MCP tools for agy. Default off; empty allowlist exposes nothing. Calls are permission-gated through the existing gateway. Auxiliary sessions never see bridged tools.",
+    description: "Opt-in bridge of allowlisted OpenCode-owned tools and capabilities as MCP tools for agy. Default off; empty allowlist exposes nothing. Entries support exact names, <namespace>:* wildcards, and presets (preset:coding, preset:gui, preset:v1); a non-overridable built-in denylist always blocks core built-in and loop tools. Calls are permission-gated through the existing gateway. Auxiliary sessions never see bridged tools.",
   },
   {
     key: "acp_tool_expose_allowlist",
@@ -400,7 +400,7 @@ export const SETTINGS: readonly SettingDefinition[] = [
     status: "verified",
     since: "1.6.3",
     scope: "both",
-    description: "Allowlist of OpenCode-owned capability names bridged as MCP tools for agy when acp_tool_expose is on. Empty allowlist exposes nothing. Calls are permission-gated through the existing gateway. Auxiliary sessions never see bridged tools.",
+    description: "Allowlist of OpenCode-owned tool and capability entries bridged as MCP tools for agy when acp_tool_expose is on. Supports exact tool ids/names, <namespace>:* wildcards, and presets (preset:coding, preset:gui, preset:v1). A non-overridable built-in denylist always blocks core built-in and loop tools (read, write, edit, patch, shell, grep, glob, question, todowrite, execute, file_diff, cancel). Empty allowlist exposes nothing; uninstalled entries are ignored silently. Calls are permission-gated through the existing gateway. Auxiliary sessions never see bridged tools.",
   },
   {
     key: "acp_subagent_shadow_sessions",

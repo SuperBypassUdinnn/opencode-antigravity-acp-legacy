@@ -301,6 +301,8 @@ export class SseSynthesizer {
               return [nested === undefined ? mapped : { ...mapped, content: nested }]
             })
           : undefined
+        const rawOutput =
+          u.update["rawOutput"] !== undefined ? u.update["rawOutput"] : u.update["output"]
         const call = { title: titleStr, status: statusStr, toolSummary }
 
         if (this.onToolObservation) {
@@ -311,6 +313,7 @@ export class SseSynthesizer {
             ...(statusStr !== undefined ? { status: statusStr } : {}),
             ...(rawInputRecord !== undefined ? { rawInput: rawInputRecord } : {}),
             ...(contentChunks !== undefined ? { content: contentChunks } : {}),
+            ...(rawOutput !== undefined ? { rawOutput } : {}),
           }
           const gen = this.generation
           const effectiveToolId = toolCallIdStr ?? idStr

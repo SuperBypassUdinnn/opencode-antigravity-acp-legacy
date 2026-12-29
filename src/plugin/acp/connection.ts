@@ -290,6 +290,20 @@ export class AcpConnection {
   }
 
   /**
+   * Cancel an active agy turn with the ACP `session/cancel` notification.
+   * Sent as a notification (no id) so it never enters the pending-request table.
+   */
+  cancelSession(sessionId: string): void {
+    this.process.stdin.write(
+      `${JSON.stringify({
+        jsonrpc: "2.0",
+        method: "session/cancel",
+        params: { sessionId },
+      })}\n`,
+    )
+  }
+
+  /**
    * Respond to a headless `ask_question` tool call that agy carried as a
    * `tool_call` notification alongside an `elicitation/create`. The plugin
    * declines the elicitation (headless turns never show a form), but agy 1.6.0

@@ -1,25 +1,27 @@
-// Purpose: unit tests for bridge builder: null on empty, stdio descriptor with baked env, unknown-id filtering.
-// Data & Logic Flow: buildBridgeEntry filters the allowlist; null when empty, else opencode-tools descriptor with env.
+// Purpose: unit tests for bridge builder: null on empty, standalone local mode, loopback bridge mode with expanded allowlist and hard-denylist filtering, and partial-config fail-closed fallback.
+// Data & Logic Flow: buildBridgeEntry injects bridge URL/token and expanded non-denylisted allowlist when both bridgeUrl and bridgeToken are non-empty; otherwise normalizes local capabilities only and returns null when empty.
 // Key Components: buildBridgeEntry, resolveAggregatorEntryPath
 //
-// Full detail: unit tests for the bridge entry builder: empty allowlist yields
-// null, non-empty yields the opencode-tools stdio descriptor with the
-// allowlist baked into env, and unknown-id filtering matches the aggregator's.
-// Hermetic: no dist artifact required, no real gamepadd socket.
-// Data & Logic Flow: buildBridgeEntry filters the allowlist through the same
-// normalizeAllowlist as the aggregator, returns null when nothing remains,
-// otherwise returns { name: "opencode-tools", command: "node",
-// args: [<resolved aggregator.js>], env: [{ name: "ACP_TOOL_EXPOSE_ALLOWLIST",
-// value: <joined ids> }] }.
+// Full detail: unit tests for the bridge entry builder covering empty/whitespace
+// allowlists, standalone local mode (gamepad-list), unknown-id filtering,
+// bridge mode with preset:v1 and subagent, hard-denylist removal, denylist-only
+// null return, stock-host fail-closed behavior for OpenCode-only allowlists, and
+// partial bridge config fallback. Hermetic: no dist artifact required, no real
+// gamepadd socket.
 
 import { describe, expect, it } from "vitest"
 
-import { buildBridgeEntry, resolveAggregatorEntryPath } from "./bridge"
+import { ALLOWLIST_PRESETS } from "./allowlist"
 import { normalizeAllowlist } from "./aggregator"
+import { buildBridgeEntry, resolveAggregatorEntryPath } from "./bridge"
+
+const BRIDGE_URL = "http://127.0.0.1:43210"
+const BRIDGE_TOKEN = "test-bridge-token-0123456789abcdef"
 
 it("empty allowlist yields null", () => {
   expect(buildBridgeEntry({ allowlist: [] })).toBeNull()
   expect(buildBridgeEntry({ allowlist: ["", " ", "  "] })).toBeNull()
+  expect(buildBridgeEntry({ allowlist: [], bridgeUrl: BRIDGE_URL, bridgeToken: BRIDGE_TOKEN })).toBeNull()
 })
 
 it("non-empty allowlist yields the stdio entry with baked env", () => {
@@ -44,4 +46,74 @@ it("unknown-id filtering matches the aggregator's", () => {
 
 it("unknown-only allowlist yields null", () => {
   expect(buildBridgeEntry({ allowlist: ["bogus", "nope"] })).toBeNull()
+})
+
+describe("bridge mode", () => {
+  it("injects expanded preset:v1 allowlist plus bridge URL and token", () => {
+    const entry = buildBridgeEntry({
+      allowlist: ["preset:v1"],
+      bridgeUrl: BRIDGE_URL,
+      bridgeToken: BRIDGE_TOKEN,
+    })
+    expect(entry).not.toBeNull()
+    expect(entry!.name).toBe("opencode-tools")
+    expect(entry!.command).toBe("node")
+    expect(entry!.args).toEqual([resolveAggregatorEntryPath()])
+    expect(entry!.env).toEqual([
+      { name: "ACP_TOOL_EXPOSE_ALLOWLIST", value: ALLOWLIST_PRESETS["preset:v1"]!.join(",") },
+      { name: "ACP_TOOL_BRIDGE_URL", value: BRIDGE_URL },
+      { name: "ACP_TOOL_BRIDGE_TOKEN", value: BRIDGE_TOKEN },
+    ])
+  })
+
+  it("drops hard-denylisted tokens and deduplicates while preserving order", () => {
+    const entry = buildBridgeEntry({
+      allowlist: ["subagent", "read", "shell", "skill", "subagent", "execute"],
+      bridgeUrl: BRIDGE_URL,
+      bridgeToken: BRIDGE_TOKEN,
+    })
+    expect(entry).not.toBeNull()
+    expect(entry!.env).toEqual([
+      { name: "ACP_TOOL_EXPOSE_ALLOWLIST", value: "subagent,skill" },
+      { name: "ACP_TOOL_BRIDGE_URL", value: BRIDGE_URL },
+      { name: "ACP_TOOL_BRIDGE_TOKEN", value: BRIDGE_TOKEN },
+    ])
+  })
+
+  it("returns null when only hard-denylisted tokens remain", () => {
+    expect(
+      buildBridgeEntry({
+        allowlist: ["read", "shell", "execute", "cancel"],
+        bridgeUrl: BRIDGE_URL,
+        bridgeToken: BRIDGE_TOKEN,
+      }),
+    ).toBeNull()
+  })
+
+  it("returns null on stock host when allowlist contains only OpenCode tools or presets", () => {
+    expect(buildBridgeEntry({ allowlist: ["preset:v1"] })).toBeNull()
+    expect(buildBridgeEntry({ allowlist: ["subagent"] })).toBeNull()
+    expect(buildBridgeEntry({ allowlist: ["worktree:*"] })).toBeNull()
+  })
+
+  it("keeps explicit gamepad-list standalone descriptor on stock host alongside OpenCode tokens", () => {
+    const entry = buildBridgeEntry({ allowlist: ["preset:v1", "subagent", "gamepad-list"] })
+    expect(entry).not.toBeNull()
+    expect(entry!.env).toEqual([{ name: "ACP_TOOL_EXPOSE_ALLOWLIST", value: "gamepad-list" }])
+  })
+
+  it("falls back to local-only normalization when only bridgeUrl or bridgeToken is provided", () => {
+    expect(buildBridgeEntry({ allowlist: ["preset:v1"], bridgeUrl: BRIDGE_URL })).toBeNull()
+    expect(buildBridgeEntry({ allowlist: ["preset:v1"], bridgeToken: BRIDGE_TOKEN })).toBeNull()
+    expect(buildBridgeEntry({ allowlist: ["preset:v1"], bridgeUrl: "   ", bridgeToken: BRIDGE_TOKEN })).toBeNull()
+    expect(buildBridgeEntry({ allowlist: ["preset:v1"], bridgeUrl: BRIDGE_URL, bridgeToken: "   " })).toBeNull()
+
+    const urlOnly = buildBridgeEntry({ allowlist: ["subagent", "gamepad-list"], bridgeUrl: BRIDGE_URL })
+    expect(urlOnly).not.toBeNull()
+    expect(urlOnly!.env).toEqual([{ name: "ACP_TOOL_EXPOSE_ALLOWLIST", value: "gamepad-list" }])
+
+    const tokenOnly = buildBridgeEntry({ allowlist: ["subagent", "gamepad-list"], bridgeToken: BRIDGE_TOKEN })
+    expect(tokenOnly).not.toBeNull()
+    expect(tokenOnly!.env).toEqual([{ name: "ACP_TOOL_EXPOSE_ALLOWLIST", value: "gamepad-list" }])
+  })
 })

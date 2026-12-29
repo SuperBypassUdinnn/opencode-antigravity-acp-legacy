@@ -82,7 +82,69 @@ const manageSubagentsSpec: NativeToolSpec = {
   inputFields: [
     field("action", "Action"),
     field("agent_name", "AgentName"),
+    field("conversation_ids", "ConversationIds"),
     field("prompt", "Prompt"),
+  ],
+}
+const manageTaskSpec: NativeToolSpec = {
+  name: "manage_task",
+  inputFields: [
+    field("action", "Action"),
+    field("task_id", "TaskId"),
+  ],
+}
+const scheduleSpec: NativeToolSpec = {
+  name: "schedule",
+  inputFields: [
+    field("duration_seconds", "DurationSeconds"),
+    field("cron_expression", "CronExpression"),
+    field("max_iterations", "MaxIterations"),
+    field("timer_condition", "TimerCondition"),
+    field("is_daemon", "IsDaemon"),
+  ],
+}
+const defineSubagentSpec: NativeToolSpec = {
+  name: "define_subagent",
+  inputFields: [
+    field("name", "Name"),
+    field("description", "Description"),
+  ],
+}
+const sendMessageSpec: NativeToolSpec = {
+  name: "send_message",
+  inputFields: [
+    field("recipient", "Recipient"),
+  ],
+}
+const listResourcesSpec: NativeToolSpec = {
+  name: "list_resources",
+  inputFields: [
+    field("server", "ServerName"),
+  ],
+}
+const readResourceSpec: NativeToolSpec = {
+  name: "read_resource",
+  inputFields: [
+    field("server", "ServerName"),
+    field("uri", "Uri"),
+  ],
+}
+const runWorkflowSpec: NativeToolSpec = {
+  name: "run_workflow",
+  inputFields: [
+    field("description", "Description"),
+    field("script_path", "ScriptPath"),
+    field("cwd", "Cwd"),
+  ],
+}
+const swarmSpec: NativeToolSpec = {
+  name: "swarm",
+  inputFields: [
+    field("action", "Action"),
+    field("name", "Name"),
+    field("model", "Model"),
+    field("workspace", "Workspace"),
+    field("title", "Title"),
   ],
 }
 const questionSpec: NativeToolSpec = {
@@ -95,6 +157,16 @@ const updateStepsSpec: NativeToolSpec = {
   inputFields: [field("todos", "steps", "Steps", "Todos")],
   todo: true,
 }
+const callMcpToolSpec: NativeToolSpec = {
+  name: "call_mcp_tool",
+  inputFields: [
+    field("server", "ServerName"),
+    field("tool", "ToolName"),
+    field("arguments", "Arguments"),
+  ],
+}
+
+const MAX_DISPLAY_ARGUMENTS_CHARS = 2048
 
 /**
  * Pure mapping table: agy tool name -> canonical native display spec. Mapped
@@ -108,12 +180,15 @@ const AGY_TO_NATIVE: Record<string, NativeToolSpec> = {
   shell: shellSpec,
   // Read family
   read_file: readSpec,
+  view_file: readSpec,
   read: readSpec,
   // Write family
   write_file: writeSpec,
+  write_to_file: writeSpec,
   write: writeSpec,
   // Edit family: diffs extracted from content blocks
   edit_file: editSpec,
+  replace_file_content: editSpec,
   str_replace_editor: editSpec,
   edit: editSpec,
   // Grep family
@@ -122,19 +197,32 @@ const AGY_TO_NATIVE: Record<string, NativeToolSpec> = {
   glob: globSpec,
   // Web family
   web_search: websearchSpec,
+  search_web: websearchSpec,
   websearch: websearchSpec,
   webfetch: webfetchSpec,
+  read_url_content: webfetchSpec,
   fetch: webfetchSpec,
   fetch_page: webfetchSpec,
   // Subagent family
   invoke_subagent: subagentSpec,
   manage_subagents: manageSubagentsSpec,
+  define_subagent: defineSubagentSpec,
+  send_message: sendMessageSpec,
+  // Task & scheduling family (agy-specific names kept to avoid collisions)
+  manage_task: manageTaskSpec,
+  schedule: scheduleSpec,
+  run_workflow: runWorkflowSpec,
+  swarm: swarmSpec,
   // Question family
   ask_question: questionSpec,
   // Todo family: status normalization
   todo: todoSpec,
   todowrite: todoSpec,
   update_steps: updateStepsSpec,
+  // MCP family
+  call_mcp_tool: callMcpToolSpec,
+  list_resources: listResourcesSpec,
+  read_resource: readResourceSpec,
 }
 
 /** Kind-only fallback for names the table does not record. */
@@ -158,6 +246,20 @@ export function mapToolForDisplay(name: string, kind?: string): NativeToolSpec {
   return { name, inputFields: [] }
 }
 
+function boundDisplayValue(value: unknown, maxChars: number): unknown {
+  let serialized: string | undefined
+  try {
+    serialized = JSON.stringify(value)
+  } catch {
+    return "[unserializable arguments]"
+  }
+  if (serialized === undefined) {
+    return value === undefined ? undefined : "[unserializable arguments]"
+  }
+  if (serialized.length <= maxChars) return value
+  return `${serialized.slice(0, Math.max(0, maxChars - 1))}…`
+}
+
 /**
  * Keep only the allowlisted input fields, mapping each raw key (canonical
  * lowercase key or accepted agy alias) to the canonical key read by the TUI
@@ -173,7 +275,10 @@ export function redactInput(
     const source = [field.key, ...field.aliases].find((candidate) =>
       Object.prototype.hasOwnProperty.call(input, candidate),
     )
-    if (source !== undefined) out[field.key] = input[source]
+    if (source !== undefined) {
+      out[field.key] =
+        field.key === "arguments" ? boundDisplayValue(input[source], MAX_DISPLAY_ARGUMENTS_CHARS) : input[source]
+    }
   }
   return Object.keys(out).length > 0 ? out : undefined
 }

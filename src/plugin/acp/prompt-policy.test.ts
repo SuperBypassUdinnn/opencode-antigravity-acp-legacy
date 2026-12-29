@@ -3,7 +3,7 @@
 // Key Components: ACP_DROPPED_INSTRUCTION_KEYS, trimSystemParts, filterReasoningParts, fingerprintContents, createPromptPolicy.
 
 import { describe, expect, it } from "vitest"
-import { AGY_OVERLAY_TEXT } from "./agy-overlay"
+import { AGY_OVERLAY_TEXT, buildAgyOverlay, type AgyOverlayOptions } from "./agy-overlay"
 import {
   ACP_DROPPED_INSTRUCTION_KEYS,
   createPromptPolicy,
@@ -174,5 +174,123 @@ describe("createPromptPolicy", () => {
     ]
     expect(policy.filterContents(contents)[0]?.parts).toEqual([{ text: "answer" }])
     expect(typeof policy.fingerprint(contents)).toBe("string")
+  })
+})
+
+function estimateTokens(text: string): number {
+  const words = text.trim().split(/\s+/).filter(Boolean).length
+  return Math.max(Math.ceil(text.length / 3.5), Math.ceil(words * 1.35))
+}
+
+describe("buildAgyOverlay", () => {
+  it("builds Mode A overlay when subagentBridged is true", () => {
+    const options: AgyOverlayOptions = {
+      bridgeActive: true,
+      subagentBridged: true,
+      exposedToolSummary: ["subagent", "worktree:*", "mcp-profiles:*"],
+    }
+    const overlay = buildAgyOverlay(options)
+
+    expect(overlay).toContain('ServerName="opencode-tools"')
+    expect(overlay).toContain('ToolName="subagent"')
+    expect(overlay).toContain("SDD implementation")
+    expect(overlay).toContain("code review")
+    expect(overlay).toContain("research")
+    expect(overlay).toContain('<background-result kind="subagent">')
+    expect(overlay).toContain("running")
+    expect(overlay).toContain("sessionID")
+    expect(overlay).toMatch(/never\s+sleep,\s+poll/i)
+    expect(overlay).toMatch(/invoke_subagent.*explicitly requested by the user/i)
+
+    expect(overlay).toContain("subagent")
+    expect(overlay).toContain("worktree:*")
+    expect(overlay).toContain("mcp-profiles:*")
+    expect(overlay).not.toContain("desktop:*")
+    expect(overlay).not.toContain("screenshot:*")
+
+    expect(overlay).toMatch(/do not\s+switch\s+OpenCode\s+modes/i)
+    expect(overlay).toMatch(/directly\s+control\s+the\s+OpenCode\s+conversation\s+flow/i)
+    expect(estimateTokens(overlay)).toBeLessThan(1200)
+  })
+
+  it("deduplicates and omits empty exposedToolSummary in Mode A", () => {
+    const emptyOverlay = buildAgyOverlay({
+      bridgeActive: true,
+      subagentBridged: true,
+      exposedToolSummary: [],
+    })
+    expect(emptyOverlay).not.toContain("Exposed opencode-tools:")
+    expect(estimateTokens(emptyOverlay)).toBeLessThan(1200)
+
+    const dedupedOverlay = buildAgyOverlay({
+      bridgeActive: true,
+      subagentBridged: true,
+      exposedToolSummary: ["  worktree:*  ", "", "worktree:*", "skill"],
+    })
+    const summaryLine = dedupedOverlay
+      .split("\n")
+      .find((line) => line.startsWith("Exposed opencode-tools:"))
+    expect(summaryLine).toBe("Exposed opencode-tools: worktree:*, skill.")
+  })
+
+  it("caps an oversized exposedToolSummary to stay under the token budget", () => {
+    const hugeSummary = Array.from(
+      { length: 200 },
+      (_, index) => `namespace_${index}_tool_${"x".repeat(80)}`,
+    )
+    const overlay = buildAgyOverlay({
+      bridgeActive: true,
+      subagentBridged: true,
+      exposedToolSummary: hugeSummary,
+    })
+    expect(overlay).toMatch(/\(\+\d+ more\)/)
+    expect(estimateTokens(overlay)).toBeLessThan(1200)
+  })
+
+  it("builds Mode B overlay when subagentBridged is false or omitted", () => {
+    const modeB = buildAgyOverlay({ bridgeActive: false, subagentBridged: false })
+    const defaultOverlay = buildAgyOverlay()
+
+    expect(modeB).toBe(defaultOverlay)
+    expect(AGY_OVERLAY_TEXT).toBe(modeB)
+
+    expect(modeB).toContain("not an SDD controller")
+    expect(modeB).toMatch(/SDD controller orchestration/i)
+    expect(modeB).toMatch(/writer or implementer subagents/i)
+    expect(modeB).toMatch(/switch OpenCode modes/i)
+    expect(modeB).toMatch(/directly control the OpenCode conversation flow/i)
+
+    expect(modeB).toContain("invoke_subagent")
+    expect(modeB).toMatch(/bounded read-only work/i)
+    expect(modeB).toContain("research")
+    expect(modeB).toContain("code-review")
+    expect(modeB).toContain("Standards + Spec")
+
+    expect(modeB).not.toContain("opencode-tools")
+    expect(modeB).not.toMatch(/\bsubagent\b/)
+    expect(estimateTokens(modeB)).toBeLessThan(1200)
+  })
+
+  it("keeps Mode B when bridgeActive is true but subagent is not bridged", () => {
+    const overlay = buildAgyOverlay({
+      bridgeActive: true,
+      subagentBridged: false,
+      exposedToolSummary: ["worktree:*"],
+    })
+    expect(overlay).toBe(AGY_OVERLAY_TEXT)
+    expect(overlay).not.toContain("opencode-tools")
+    expect(overlay).not.toContain("worktree:*")
+  })
+
+  it("guides agy to slice logs with read_file and summarize verbose run_command output", () => {
+    for (const overlay of [
+      AGY_OVERLAY_TEXT,
+      buildAgyOverlay({ bridgeActive: true, subagentBridged: true, exposedToolSummary: ["subagent"] }),
+    ]) {
+      expect(overlay).toContain("StartLine/EndLine")
+      expect(overlay).toContain("test-gate")
+      expect(overlay).toContain("/tmp/opencode/<name>.log")
+      expect(estimateTokens(overlay)).toBeLessThan(1200)
+    }
   })
 })

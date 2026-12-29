@@ -29,6 +29,8 @@ import { detectVault } from "./deid/engine-host"
 import { deidAdapterPaths, resolveGeminiRoot } from "./deid/provision"
 import { DEFAULT_STRICT_MEDIA_EXTENSIONS, buildStrictPosture, type StrictMediaSource } from "./deid/strict-settings"
 import { normalizeAllowlist } from "./expose/aggregator"
+import { ALLOWLIST_PRESETS, expandAllowlistTokens, HARD_DENYLIST } from "./expose/allowlist"
+import { detectSessionToolAPI } from "./expose/host-server"
 import { detectToolPartAPI } from "./acp/host/opencode-tool-part-gateway"
 import type { SessionProfileStore } from "./profiles/store"
 import type { ProfileHealthStore, BenchRecord } from "./profiles/health"
@@ -105,6 +107,9 @@ export interface DoctorReport {
     allowlist: string[]
     bridgeInjected: boolean
     capabilities: string[]
+    hostToolExecuteSupported?: boolean
+    presets?: string[]
+    diagnostic?: string
   }
   staleSessionMappings: Array<{ sessionID: string; profileID: string }>
   renameWarnings: string[]
@@ -330,18 +335,38 @@ async function collectDeid(loaded: LoadedConfig): Promise<DoctorReport["deid"]> 
 
 /**
  * Collect the expose section of the Doctor report. Every value is derived
- * from the loaded configuration and the capability registry: nothing is
- * probed, spawned, or read from the real environment, so the section is
- * content-free and hermetic. `bridgeInjected` mirrors the runtime's injection
- * rule (exposure on with a non-empty normalized allowlist); the off state and
- * the empty allowlist both inject nothing. `capabilities` lists the
- * registry-known capability ids that survived allowlist normalization.
+ * from the loaded configuration, the capability registry, and host feature
+ * detection (`detectSessionToolAPI`): nothing is spawned or read from the real
+ * environment, so the section is content-free and hermetic. `bridgeInjected`
+ * mirrors the runtime's injection rule (local capabilities when present, or
+ * non-denylisted allowlist entries when the host exposes `ctx.session.tool`).
  */
-function collectExpose(loaded: LoadedConfig): DoctorReport["expose"] {
+function collectExpose(loaded: LoadedConfig, host: unknown): DoctorReport["expose"] {
   const enabled = Boolean(loaded.config.acp_tool_expose)
   const allowlist: string[] = loaded.config.acp_tool_expose_allowlist ?? []
+  const hostToolExecuteSupported = detectSessionToolAPI(host) !== undefined
   const capabilities = enabled ? normalizeAllowlist(allowlist) : []
-  return { enabled, allowlist, bridgeInjected: enabled && capabilities.length > 0, capabilities }
+  const expanded = enabled ? expandAllowlistTokens(allowlist) : []
+  const allowedTokens = expanded.filter((token) => !HARD_DENYLIST.has(token))
+  const presets = allowlist
+    .map((token) => token.trim())
+    .filter((token) => Object.hasOwn(ALLOWLIST_PRESETS, token))
+  const bridgeInjected =
+    enabled && (capabilities.length > 0 || (hostToolExecuteSupported && allowedTokens.length > 0))
+  const needsHostTools = allowedTokens.some((token) => !capabilities.includes(token))
+  const diagnostic =
+    enabled && !hostToolExecuteSupported && needsHostTools
+      ? "acp_tool_expose is enabled, but this OpenCode host does not expose ctx.session.tool.{execute,definitions}; generic OpenCode tool bridging is disabled (local capabilities only)."
+      : undefined
+  return {
+    enabled,
+    allowlist,
+    bridgeInjected,
+    capabilities,
+    hostToolExecuteSupported,
+    ...(presets.length > 0 ? { presets } : {}),
+    ...(diagnostic !== undefined ? { diagnostic } : {}),
+  }
 }
 
 /**
@@ -433,7 +458,7 @@ export async function collectDoctorReport(input: CollectDoctorReportInput): Prom
       mode: toolPartAPI ? "native" : "narration",
       narration: narrationMode,
     },
-    expose: await collectExpose(loaded),
+    expose: collectExpose(loaded, host),
     staleSessionMappings: stale,
     renameWarnings: [],
     incidents,

@@ -179,7 +179,13 @@ function buildRuntime(
     auxGeminiDir?: string
     deid?: (systemPrompt: string | undefined, contents: GeminiContent[]) => { systemPrompt: string | undefined; contents: GeminiContent[] }
     postTurn?: (sessionId: string, emitUpdate: (update: AcpUpdate) => void) => void
-    toolExposure?: { enabled: boolean; allowlist: string[] }
+    toolExposure?: {
+      enabled: boolean
+      allowlist: string[]
+      bridgeUrl?: string
+      bridgeToken?: string
+      isToolPermitted?: (toolName: string) => boolean
+    }
   }> = {},
 ): AcpRuntime {
   return new AcpRuntime({
@@ -1222,9 +1228,9 @@ describe("AcpRuntime", () => {
     }
   })
 
-  it("answers a cancelled elicitation with the cancel action", async () => {
+  it("answers a cancelled elicitation with the cancel action and cancels the agy turn", async () => {
     const formRequest = vi.fn().mockResolvedValue({ action: "cancel" })
-    const { fake } = spawnSpy("elicit-accept")
+    const { fake, writes } = spawnSpy("elicit-accept")
     const runtime = buildRuntime(fake, {
       forms: { request: formRequest, cancelAll: async (): Promise<void> => undefined },
     })
@@ -1236,6 +1242,47 @@ describe("AcpRuntime", () => {
       const results = fake.elicitationResults
       expect(results).toHaveLength(1)
       expect(results[0]).toEqual({ action: "cancel" })
+      const parsed = writes()
+        .map((line) => {
+          try {
+            return JSON.parse(line) as { id?: unknown; method?: unknown; params?: unknown; result?: unknown }
+          } catch {
+            return undefined
+          }
+        })
+        .filter((msg): msg is { id?: unknown; method?: unknown; params?: unknown; result?: unknown } => msg !== undefined)
+      expect(parsed.some((msg) => msg.id === "elicit-1" && msg.method === undefined && JSON.stringify(msg.result) === JSON.stringify({ action: "cancel" }))).toBe(true)
+      const cancelNotifications = parsed.filter((msg) => msg.method === "session/cancel")
+      expect(cancelNotifications).toHaveLength(1)
+      expect(cancelNotifications[0]).toEqual({
+        jsonrpc: "2.0",
+        method: "session/cancel",
+        params: { sessionId: "fake-session-1" },
+      })
+    } finally {
+      await runtime.dispose()
+    }
+  })
+
+  it("answers an elicitation error with JSON-RPC error and does not send session/cancel", async () => {
+    const formRequest = vi.fn().mockResolvedValue({
+      action: "error",
+      message: "elicitation is not available in this run",
+    } as const)
+    const { fake, writes } = spawnSpy("elicit-accept")
+    const runtime = buildRuntime(fake, {
+      forms: { request: formRequest, cancelAll: async (): Promise<void> => undefined },
+    })
+    const sink = { onUpdate: (update: AcpUpdate): void => {} }
+    try {
+      await (await runtime.startTurn({ key, modelId, contents }, sink)).done
+      expect(fake.elicitationResults).toHaveLength(1)
+      expect(fake.elicitationResults[0]).toEqual({
+        action: "error",
+        message: "elicitation is not available in this run",
+      })
+      const cancelNotifications = writes().filter((line) => line.includes('"session/cancel"'))
+      expect(cancelNotifications).toHaveLength(0)
     } finally {
       await runtime.dispose()
     }
@@ -1870,8 +1917,22 @@ describe("AcpRuntime auxiliary session isolation", () => {
         expect(typeof record.agySessionID).toBe("string")
         expect(typeof record.keyID).toBe("string")
       }
+      expect(runtime.resolveSessionContext(sessionIds[0]!)).toEqual({
+        openCodeSessionID: "ses_multi",
+        isAux: false,
+      })
+      for (const auxId of sessionIds.slice(1)) {
+        expect(runtime.resolveSessionContext(auxId)).toEqual({
+          openCodeSessionID: "ses_multi",
+          isAux: true,
+        })
+      }
+      expect(runtime.resolveSessionContext("unknown-agy-session")).toBeUndefined()
     } finally {
       await runtime.dispose()
+    }
+    for (const id of sessionIds) {
+      expect(runtime.resolveSessionContext(id)).toBeUndefined()
     }
   })
 
@@ -2544,6 +2605,357 @@ describe("Tool exposure wiring", () => {
     expect(servers.filter((server) => server.name === "user-mcp")).toEqual(userServers)
     expect(servers.filter((server) => server.name === "opencode-tools")).toHaveLength(1)
   })
+
+  it("forwards bridgeUrl and bridgeToken into opencode-tools env without leaking secrets in diagnostics", async () => {
+    const { fake, writeSpy } = spawnSpy("pong")
+    const bridgeUrl = "http://127.0.0.1:43210"
+    const bridgeToken = "secret-bridge-token-value"
+    const diagnostics: Array<{ message: string; fields?: Record<string, unknown> }> = []
+    const runtime = buildRuntime(fake, {
+      mcp: emptyCatalog(),
+      toolExposure: {
+        enabled: true,
+        allowlist: ["preset:v1", "shell"],
+        bridgeUrl,
+        bridgeToken,
+      },
+      onDiagnostic: (_level, message, fields) => diagnostics.push({ message, fields }),
+    })
+    try {
+      await runtime.startTurn({ key, modelId, contents }, { onUpdate: () => undefined })
+      await runtime.dispose()
+    } catch {
+      await runtime.dispose().catch(() => undefined)
+    }
+    const servers = resolvedFromWrites(writeSpy.mock.calls.map((call) => String(call[0])))
+    const bridge = bridgeEntry(servers)
+    expect(bridge).toBeDefined()
+    const envMap = new Map((bridge!.env ?? []).map((entry) => [entry.name, entry.value]))
+    expect(envMap.get("ACP_TOOL_BRIDGE_URL")).toBe(bridgeUrl)
+    expect(envMap.get("ACP_TOOL_BRIDGE_TOKEN")).toBe(bridgeToken)
+    const allowlistEnv = envMap.get("ACP_TOOL_EXPOSE_ALLOWLIST") ?? ""
+    expect(allowlistEnv.split(",")).toContain("subagent")
+    expect(allowlistEnv.split(",")).not.toContain("shell")
+
+    const bridgeDiag = diagnostics.find((entry) => entry.message.includes("bridge injected"))
+    expect(bridgeDiag).toBeDefined()
+    const serialized = JSON.stringify(diagnostics)
+    expect(serialized).not.toContain(bridgeToken)
+    expect(serialized).not.toContain(bridgeUrl)
+    expect(serialized).not.toContain("subagent")
+    expect(bridgeDiag!.fields?.capabilityCount).toBe(allowlistEnv.split(",").length)
+  })
+})
+
+describe("Single-gate auto-allow for opencode-tools hop", () => {
+  const bridgeUrl = "http://127.0.0.1:43210"
+  const bridgeToken = "secret-hop-token"
+  const baseOptions = [
+    { optionId: "allow", name: "Allow", kind: "allow_once" },
+    { optionId: "deny", name: "Deny", kind: "reject_once" },
+  ]
+  const opencodeCallParams = (toolName: string, extra?: Record<string, unknown>) => ({
+    toolName: "call_mcp_tool",
+    args: { ServerName: "opencode-tools", ToolName: toolName, ...extra },
+    options: baseOptions,
+  })
+
+  it("auto-allows primary session with active bridge and permitted opencode-tools ToolName without calling permission.request", async () => {
+    const gatewayRequest = vi.fn().mockResolvedValue("deny" as const)
+    const diagnostics: Array<{ message: string; fields?: Record<string, unknown> }> = []
+    const { fake } = spawnSpy("tool-allow", {
+      permissionParams: opencodeCallParams("subagent", { Arguments: { secretArg: "must-not-log" } }),
+    })
+    const runtime = buildRuntime(fake, {
+      permission: { request: gatewayRequest } as unknown as PermissionGateway,
+      toolExposure: { enabled: true, allowlist: ["subagent"], bridgeUrl, bridgeToken },
+      onDiagnostic: (_level, message, fields) => diagnostics.push({ message, fields }),
+    })
+    const sink = { onUpdate: (_update: AcpUpdate): void => {} }
+    try {
+      const outcome = await (await runtime.startTurn({ key, modelId, contents }, sink)).done
+      expect(outcome.result?.stopReason).toBe("end_turn")
+      expect(gatewayRequest).not.toHaveBeenCalled()
+      expect(fake.permissionResults).toEqual([{ outcome: { outcome: "selected", optionId: "allow" } }])
+      const serialized = JSON.stringify(diagnostics)
+      expect(serialized).not.toContain(bridgeToken)
+      expect(serialized).not.toContain("must-not-log")
+    } finally {
+      await runtime.dispose()
+    }
+  })
+
+  it("auto-allows exact subagent under preset:v1 when no isToolPermitted hook is provided", async () => {
+    const gatewayRequest = vi.fn().mockResolvedValue("deny" as const)
+    const { fake } = spawnSpy("tool-allow", {
+      permissionParams: opencodeCallParams("subagent"),
+    })
+    const runtime = buildRuntime(fake, {
+      permission: { request: gatewayRequest } as unknown as PermissionGateway,
+      toolExposure: { enabled: true, allowlist: ["preset:v1"], bridgeUrl, bridgeToken },
+    })
+    const sink = { onUpdate: (_update: AcpUpdate): void => {} }
+    try {
+      const outcome = await (await runtime.startTurn({ key, modelId, contents }, sink)).done
+      expect(outcome.result?.stopReason).toBe("end_turn")
+      expect(gatewayRequest).not.toHaveBeenCalled()
+      expect(fake.permissionResults).toEqual([{ outcome: { outcome: "selected", optionId: "allow" } }])
+    } finally {
+      await runtime.dispose()
+    }
+  })
+
+  it("routes non-bridge MCP server calls through permission.request", async () => {
+    const gatewayRequest = vi.fn().mockResolvedValue("deny" as const)
+    const { fake } = spawnSpy("tool-allow", {
+      permissionParams: {
+        toolName: "call_mcp_tool",
+        args: { ServerName: "codegraph", ToolName: "codegraph_explore" },
+        options: baseOptions,
+      },
+    })
+    const runtime = buildRuntime(fake, {
+      permission: { request: gatewayRequest } as unknown as PermissionGateway,
+      toolExposure: { enabled: true, allowlist: ["preset:v1"], bridgeUrl, bridgeToken },
+    })
+    const sink = { onUpdate: (_update: AcpUpdate): void => {} }
+    try {
+      const outcome = await (await runtime.startTurn({ key, modelId, contents }, sink)).done
+      expect(outcome.result?.stopReason).toBe("permission_denied")
+      expect(gatewayRequest).toHaveBeenCalledTimes(1)
+      expect(fake.permissionResults).toEqual([{ outcome: { outcome: "selected", optionId: "deny" } }])
+    } finally {
+      await runtime.dispose()
+    }
+  })
+
+  it("does not auto-allow hard-denylisted ToolName even if explicitly allowlisted", async () => {
+    const gatewayRequest = vi.fn().mockResolvedValue("deny" as const)
+    const { fake } = spawnSpy("tool-allow", {
+      permissionParams: opencodeCallParams("shell"),
+    })
+    const runtime = buildRuntime(fake, {
+      permission: { request: gatewayRequest } as unknown as PermissionGateway,
+      toolExposure: { enabled: true, allowlist: ["subagent", "shell"], bridgeUrl, bridgeToken },
+    })
+    const sink = { onUpdate: (_update: AcpUpdate): void => {} }
+    try {
+      const outcome = await (await runtime.startTurn({ key, modelId, contents }, sink)).done
+      expect(outcome.result?.stopReason).toBe("permission_denied")
+      expect(gatewayRequest).toHaveBeenCalledTimes(1)
+    } finally {
+      await runtime.dispose()
+    }
+  })
+
+  it("does not auto-allow hard-denylisted ToolName even when isToolPermitted returns true", async () => {
+    const gatewayRequest = vi.fn().mockResolvedValue("deny" as const)
+    const isToolPermitted = vi.fn().mockReturnValue(true)
+    const { fake } = spawnSpy("tool-allow", {
+      permissionParams: opencodeCallParams("shell"),
+    })
+    const runtime = buildRuntime(fake, {
+      permission: { request: gatewayRequest } as unknown as PermissionGateway,
+      toolExposure: { enabled: true, allowlist: ["preset:v1"], bridgeUrl, bridgeToken, isToolPermitted },
+    })
+    const sink = { onUpdate: (_update: AcpUpdate): void => {} }
+    try {
+      const outcome = await (await runtime.startTurn({ key, modelId, contents }, sink)).done
+      expect(outcome.result?.stopReason).toBe("permission_denied")
+      expect(gatewayRequest).toHaveBeenCalledTimes(1)
+      expect(isToolPermitted).not.toHaveBeenCalled()
+    } finally {
+      await runtime.dispose()
+    }
+  })
+
+  it("routes non-allowlisted opencode-tools ToolName through permission.request", async () => {
+    const gatewayRequest = vi.fn().mockResolvedValue("deny" as const)
+    const { fake } = spawnSpy("tool-allow", {
+      permissionParams: opencodeCallParams("skill"),
+    })
+    const runtime = buildRuntime(fake, {
+      permission: { request: gatewayRequest } as unknown as PermissionGateway,
+      toolExposure: { enabled: true, allowlist: ["subagent"], bridgeUrl, bridgeToken },
+    })
+    const sink = { onUpdate: (_update: AcpUpdate): void => {} }
+    try {
+      const outcome = await (await runtime.startTurn({ key, modelId, contents }, sink)).done
+      expect(outcome.result?.stopReason).toBe("permission_denied")
+      expect(gatewayRequest).toHaveBeenCalledTimes(1)
+    } finally {
+      await runtime.dispose()
+    }
+  })
+
+  it("respects isToolPermitted hook true/false and fails closed when it throws", async () => {
+    const allowGateway = vi.fn().mockResolvedValue("deny" as const)
+    const allowHook = vi.fn((toolName: string) => toolName === "worktree_worktree_status")
+    const allowCase = spawnSpy("tool-allow", {
+      permissionParams: opencodeCallParams("worktree_worktree_status"),
+    })
+    const allowRuntime = buildRuntime(allowCase.fake, {
+      permission: { request: allowGateway } as unknown as PermissionGateway,
+      toolExposure: {
+        enabled: true,
+        allowlist: ["preset:v1"],
+        bridgeUrl,
+        bridgeToken,
+        isToolPermitted: allowHook,
+      },
+    })
+    try {
+      const outcome = await (await allowRuntime.startTurn({ key, modelId, contents }, { onUpdate: () => {} })).done
+      expect(outcome.result?.stopReason).toBe("end_turn")
+      expect(allowHook).toHaveBeenCalledWith("worktree_worktree_status")
+      expect(allowGateway).not.toHaveBeenCalled()
+    } finally {
+      await allowRuntime.dispose()
+    }
+
+    const denyGateway = vi.fn().mockResolvedValue("deny" as const)
+    const denyHook = vi.fn().mockReturnValue(false)
+    const denyCase = spawnSpy("tool-allow", {
+      permissionParams: opencodeCallParams("subagent"),
+    })
+    const denyRuntime = buildRuntime(denyCase.fake, {
+      permission: { request: denyGateway } as unknown as PermissionGateway,
+      toolExposure: {
+        enabled: true,
+        allowlist: ["preset:v1"],
+        bridgeUrl,
+        bridgeToken,
+        isToolPermitted: denyHook,
+      },
+    })
+    try {
+      const outcome = await (await denyRuntime.startTurn({ key, modelId, contents }, { onUpdate: () => {} })).done
+      expect(outcome.result?.stopReason).toBe("permission_denied")
+      expect(denyHook).toHaveBeenCalledWith("subagent")
+      expect(denyGateway).toHaveBeenCalledTimes(1)
+    } finally {
+      await denyRuntime.dispose()
+    }
+
+    const throwGateway = vi.fn().mockResolvedValue("deny" as const)
+    const throwHook = vi.fn(() => {
+      throw new Error("hook boom")
+    })
+    const throwCase = spawnSpy("tool-allow", {
+      permissionParams: opencodeCallParams("subagent"),
+    })
+    const throwRuntime = buildRuntime(throwCase.fake, {
+      permission: { request: throwGateway } as unknown as PermissionGateway,
+      toolExposure: {
+        enabled: true,
+        allowlist: ["preset:v1"],
+        bridgeUrl,
+        bridgeToken,
+        isToolPermitted: throwHook,
+      },
+    })
+    try {
+      const outcome = await (await throwRuntime.startTurn({ key, modelId, contents }, { onUpdate: () => {} })).done
+      expect(outcome.result?.stopReason).toBe("permission_denied")
+      expect(throwGateway).toHaveBeenCalledTimes(1)
+    } finally {
+      await throwRuntime.dispose()
+    }
+  })
+
+  it("never auto-allows auxiliary sessions even when bridge is active and ToolName is permitted", async () => {
+    const auxGeminiDir = mkdtempSync(join(tmpdir(), "agy-acp-aux-hop-"))
+    const primaryFake = createFakeAgy("pong", { sessionCount: 2, distinctSessionIds: true })
+    const auxFake = createFakeAgy("tool-allow", {
+      sessionCount: 2,
+      distinctSessionIds: true,
+      permissionSessionId: "fake-session-1",
+      permissionParams: opencodeCallParams("subagent"),
+    })
+    let spawnIndex = 0
+    const spawnProcess: SpawnAcpProcess = () => {
+      const fake = spawnIndex === 0 ? primaryFake : auxFake
+      spawnIndex++
+      return fake
+    }
+    const gatewayRequest = vi.fn().mockResolvedValue("allow" as const)
+    const profile: ProfileInfo = {
+      id: "alpha",
+      home: "/state/profiles/alpha/home",
+      builtin: false,
+      ownership: "plugin",
+      currentDefault: false,
+    }
+    const runtime = buildRuntime(createFakeAgy("pong"), {
+      spawnProcess,
+      store: memoryStore(),
+      auxiliaryTools: { prepare: async (): Promise<void> => undefined },
+      auxGeminiDir,
+      permission: { request: gatewayRequest } as unknown as PermissionGateway,
+      toolExposure: { enabled: true, allowlist: ["subagent"], bridgeUrl, bridgeToken },
+    })
+    const sink = { onUpdate: (_update: AcpUpdate): void => {} }
+    const auxKey: AcpSessionKey = { kind: "aux", openCodeSessionID: "ses_1", requestKind: "title" }
+    try {
+      await (await runtime.startTurn({ key, modelId, contents, profile }, sink)).done
+      await (await runtime.startTurn({ key: auxKey, modelId, contents, profile }, sink)).done
+      expect(auxFake.permissionResults).toEqual([{ outcome: { outcome: "cancelled" } }])
+      expect(gatewayRequest).not.toHaveBeenCalled()
+    } finally {
+      await runtime.dispose()
+      rmSync(auxGeminiDir, { recursive: true, force: true })
+    }
+  })
+
+  it.each([
+    { label: "enabled with no bridge credentials", toolExposure: { enabled: true, allowlist: ["subagent"] } },
+    { label: "disabled with bridge credentials", toolExposure: { enabled: false, allowlist: ["subagent"], bridgeUrl, bridgeToken } },
+    { label: "partial credentials (bridgeUrl only)", toolExposure: { enabled: true, allowlist: ["subagent"], bridgeUrl } },
+    { label: "partial credentials (bridgeToken only)", toolExposure: { enabled: true, allowlist: ["subagent"], bridgeToken } },
+    { label: "empty allowlist with bridge credentials", toolExposure: { enabled: true, allowlist: [], bridgeUrl, bridgeToken } },
+  ])("routes to permission.request when bridge is inactive: $label", async ({ toolExposure }) => {
+    const gatewayRequest = vi.fn().mockResolvedValue("deny" as const)
+    const { fake } = spawnSpy("tool-allow", {
+      permissionParams: opencodeCallParams("subagent"),
+    })
+    const runtime = buildRuntime(fake, {
+      permission: { request: gatewayRequest } as unknown as PermissionGateway,
+      toolExposure,
+    })
+    try {
+      const outcome = await (await runtime.startTurn({ key, modelId, contents }, { onUpdate: () => {} })).done
+      expect(outcome.result?.stopReason).toBe("permission_denied")
+      expect(gatewayRequest).toHaveBeenCalledTimes(1)
+    } finally {
+      await runtime.dispose()
+    }
+  })
+
+  it("falls through to permission.request when no allow_once option is offered", async () => {
+    const gatewayRequest = vi.fn().mockResolvedValue("deny" as const)
+    const { fake } = spawnSpy("tool-allow", {
+      permissionParams: {
+        toolName: "call_mcp_tool",
+        args: { ServerName: "opencode-tools", ToolName: "subagent" },
+        options: [
+          { optionId: "always", name: "Always Allow", kind: "allow_always" },
+          { optionId: "deny", name: "Deny", kind: "reject_once" },
+        ],
+      },
+    })
+    const runtime = buildRuntime(fake, {
+      permission: { request: gatewayRequest } as unknown as PermissionGateway,
+      toolExposure: { enabled: true, allowlist: ["subagent"], bridgeUrl, bridgeToken },
+    })
+    try {
+      const outcome = await (await runtime.startTurn({ key, modelId, contents }, { onUpdate: () => {} })).done
+      expect(outcome.result?.stopReason).toBe("permission_denied")
+      expect(gatewayRequest).toHaveBeenCalledTimes(1)
+      expect(fake.permissionResults).toEqual([{ outcome: { outcome: "selected", optionId: "deny" } }])
+    } finally {
+      await runtime.dispose()
+    }
+  })
 })
 
 describe("Compaction checkpoint reset", () => {
@@ -3032,6 +3444,268 @@ describe("Per-connection session residency and -32002 recovery", () => {
       await runtime.dispose()
       loadSpy.mockRestore()
       promptSpy.mockRestore()
+    }
+  })
+})
+
+describe("Dynamic per-turn MCP reload (R8)", () => {
+  const serverA: AcpMcpServer = { name: "alpha", command: "node", args: ["alpha.js"], env: [] }
+  const serverB: AcpMcpServer = { name: "beta", command: "node", args: ["beta.js"], env: [] }
+
+  it("evaluates mcp.list() live per primary turn and avoids reload when signature is unchanged", async () => {
+    const listSpy = vi.fn().mockResolvedValue([serverA])
+    const mcp: McpCatalog = { list: listSpy, signature: mcpSignature }
+    const loadSpy = vi.spyOn(AcpConnection.prototype, "loadSession")
+    const newSessionSpy = vi.spyOn(AcpConnection.prototype, "newSession")
+    const { fake } = spawnSpy("pong")
+    const runtime = buildRuntime(fake, { mcp })
+    const sink = { onUpdate: (_update: AcpUpdate): void => {} }
+    try {
+      await (await runtime.startTurn(
+        { key, modelId, contents: [{ role: "user", parts: [{ text: "u1" }] }] },
+        sink,
+      )).done
+      await (await runtime.startTurn(
+        {
+          key,
+          modelId,
+          contents: [
+            { role: "user", parts: [{ text: "u1" }] },
+            { role: "user", parts: [{ text: "u2" }] },
+          ],
+        },
+        sink,
+      )).done
+
+      expect(listSpy).toHaveBeenCalledTimes(2)
+      expect(newSessionSpy).toHaveBeenCalledTimes(1)
+      expect(loadSpy).not.toHaveBeenCalled()
+    } finally {
+      await runtime.dispose()
+      loadSpy.mockRestore()
+      newSessionSpy.mockRestore()
+    }
+  })
+
+  it("reloads an active delta session via session/load on signature drift and persists the updated list", async () => {
+    const stored = new Map<string, AcpSessionRecord>()
+    const saveSpy = vi.fn().mockImplementation(async (record: AcpSessionRecord) => {
+      stored.set(record.keyID, record)
+    })
+    const store: SessionStore = {
+      load: vi.fn().mockImplementation(async (keyID: string) => stored.get(keyID)),
+      save: saveSpy,
+      remove: vi.fn().mockResolvedValue(undefined),
+    }
+    let currentServers: AcpMcpServer[] = [serverA]
+    const mcp: McpCatalog = {
+      list: vi.fn().mockImplementation(async () => currentServers),
+      signature: mcpSignature,
+    }
+    const loadSpy = vi.spyOn(AcpConnection.prototype, "loadSession")
+    const newSessionSpy = vi.spyOn(AcpConnection.prototype, "newSession")
+    const { fake } = spawnSpy("pong")
+    const runtime = buildRuntime(fake, { mcp, store })
+    const sink = { onUpdate: (_update: AcpUpdate): void => {} }
+    try {
+      const first = await (await runtime.startTurn(
+        { key, modelId, contents: [{ role: "user", parts: [{ text: "u1" }] }] },
+        sink,
+      )).done
+      expect(stored.get("primary:ses_1")?.mcpServers).toEqual(["alpha"])
+
+      currentServers = [serverA, serverB]
+      const second = await (await runtime.startTurn(
+        {
+          key,
+          modelId,
+          contents: [
+            { role: "user", parts: [{ text: "u1" }] },
+            { role: "user", parts: [{ text: "u2" }] },
+          ],
+        },
+        sink,
+      )).done
+
+      expect(second.sessionId).toBe(first.sessionId)
+      expect(newSessionSpy).toHaveBeenCalledTimes(1)
+      expect(loadSpy).toHaveBeenCalledTimes(1)
+      expect(loadSpy).toHaveBeenCalledWith(
+        first.sessionId,
+        expect.any(String),
+        expect.any(Function),
+        [serverA, serverB],
+      )
+      expect(stored.get("primary:ses_1")?.mcpServers).toEqual(["alpha", "beta"])
+      expect(stored.get("primary:ses_1")?.mcpSignature).toBe(mcpSignature([serverA, serverB]))
+    } finally {
+      await runtime.dispose()
+      loadSpy.mockRestore()
+      newSessionSpy.mockRestore()
+    }
+  })
+
+  it("falls back to replayFresh when drift session/load fails with a non-notice error", async () => {
+    const stored = new Map<string, AcpSessionRecord>()
+    const removeSpy = vi.fn().mockImplementation(async (keyID: string) => {
+      stored.delete(keyID)
+    })
+    const store: SessionStore = {
+      load: vi.fn().mockImplementation(async (keyID: string) => stored.get(keyID)),
+      save: vi.fn().mockImplementation(async (record: AcpSessionRecord) => {
+        stored.set(record.keyID, record)
+      }),
+      remove: removeSpy,
+    }
+    let currentServers: AcpMcpServer[] = [serverA]
+    const mcp: McpCatalog = {
+      list: vi.fn().mockImplementation(async () => currentServers),
+      signature: mcpSignature,
+    }
+    const loadSpy = vi.spyOn(AcpConnection.prototype, "loadSession").mockRejectedValueOnce(new Error("reload failed"))
+    const newSessionSpy = vi.spyOn(AcpConnection.prototype, "newSession")
+    const { fake } = spawnSpy("pong", { sessionCount: 2, distinctSessionIds: true })
+    const runtime = buildRuntime(fake, { mcp, store })
+    const sink = { onUpdate: (_update: AcpUpdate): void => {} }
+    try {
+      const first = await (await runtime.startTurn(
+        { key, modelId, contents: [{ role: "user", parts: [{ text: "u1" }] }] },
+        sink,
+      )).done
+      currentServers = [serverA, serverB]
+      const second = await (await runtime.startTurn(
+        {
+          key,
+          modelId,
+          contents: [
+            { role: "user", parts: [{ text: "u1" }] },
+            { role: "user", parts: [{ text: "u2" }] },
+          ],
+        },
+        sink,
+      )).done
+
+      expect(loadSpy).toHaveBeenCalledTimes(1)
+      expect(removeSpy).toHaveBeenCalledWith("primary:ses_1")
+      expect(newSessionSpy).toHaveBeenCalledTimes(2)
+      expect(newSessionSpy.mock.calls[1]?.[2]).toEqual([serverA, serverB])
+      expect(second.sessionId).not.toBe(first.sessionId)
+      expect(stored.get("primary:ses_1")?.mcpServers).toEqual(["alpha", "beta"])
+      expect(stored.get("primary:ses_1")?.mcpSignature).toBe(mcpSignature([serverA, serverB]))
+    } finally {
+      await runtime.dispose()
+      loadSpy.mockRestore()
+      newSessionSpy.mockRestore()
+    }
+  })
+
+  it("passes live MCP servers on cold session/load instead of stripping against stale record.mcpServers", async () => {
+    const stored = new Map<string, AcpSessionRecord>()
+    const store: SessionStore = {
+      load: vi.fn().mockImplementation(async (keyID: string) => stored.get(keyID)),
+      save: vi.fn().mockImplementation(async (record: AcpSessionRecord) => {
+        stored.set(record.keyID, record)
+      }),
+      remove: vi.fn().mockResolvedValue(undefined),
+    }
+    let currentServers: AcpMcpServer[] = [serverA]
+    const mcp: McpCatalog = {
+      list: vi.fn().mockImplementation(async () => currentServers),
+      signature: mcpSignature,
+    }
+    const loadSpy = vi.spyOn(AcpConnection.prototype, "loadSession")
+    const { fake } = spawnSpy("pong")
+    const runtime = buildRuntime(fake, {
+      mcp,
+      store,
+      spawnProcess: () => createFakeAgy("pong", { sessionCount: 2 }),
+    })
+    const sink = { onUpdate: (_update: AcpUpdate): void => {} }
+    try {
+      const first = await (await runtime.startTurn(
+        { key, modelId, contents: [{ role: "user", parts: [{ text: "u1" }] }] },
+        sink,
+      )).done
+      expect(stored.get("primary:ses_1")?.mcpServers).toEqual(["alpha"])
+
+      // Simulate a restart / child respawn and a newly added server before cold load.
+      const conn = await runtime.ensureConnection()
+      conn.process.kill()
+      await conn.process.exited()
+      currentServers = [serverA, serverB]
+
+      const second = await (await runtime.startTurn(
+        {
+          key,
+          modelId,
+          contents: [
+            { role: "user", parts: [{ text: "u1" }] },
+            { role: "user", parts: [{ text: "u2" }] },
+          ],
+        },
+        sink,
+      )).done
+
+      expect(second.sessionId).toBe(first.sessionId)
+      expect(loadSpy).toHaveBeenCalledTimes(1)
+      expect(loadSpy).toHaveBeenCalledWith(
+        first.sessionId,
+        expect.any(String),
+        expect.any(Function),
+        [serverA, serverB],
+      )
+      expect(stored.get("primary:ses_1")?.mcpServers).toEqual(["alpha", "beta"])
+    } finally {
+      await runtime.dispose()
+      loadSpy.mockRestore()
+    }
+  })
+
+  it("passes empty MCP servers on auxiliary turns without calling mcp.list() or injecting opencode-tools", async () => {
+    const auxGeminiDir = mkdtempSync(join(tmpdir(), "agy-acp-aux-mcp-"))
+    const primaryFake = createFakeAgy("pong", { sessionCount: 2, distinctSessionIds: true })
+    const auxFake = createFakeAgy("pong", { sessionCount: 2, distinctSessionIds: true })
+    let spawnIndex = 0
+    const spawnProcess: SpawnAcpProcess = () => {
+      const fake = spawnIndex === 0 ? primaryFake : auxFake
+      spawnIndex++
+      return fake
+    }
+    const listSpy = vi.fn().mockResolvedValue([serverA])
+    const mcp: McpCatalog = { list: listSpy, signature: mcpSignature }
+    const newSessionSpy = vi.spyOn(AcpConnection.prototype, "newSession")
+    const runtime = buildRuntime(primaryFake, {
+      spawnProcess,
+      mcp,
+      auxGeminiDir,
+      auxiliaryTools: { prepare: async (): Promise<void> => undefined },
+      toolExposure: {
+        enabled: true,
+        allowlist: ["subagent", "gamepad-list"],
+        bridgeUrl: "http://127.0.0.1:43210",
+        bridgeToken: "secret-aux-check-token",
+      },
+    })
+    const profile: ProfileInfo = {
+      id: "alpha",
+      home: "/state/profiles/alpha/home",
+      builtin: false,
+      ownership: "plugin",
+      currentDefault: false,
+    }
+    const auxKey: AcpSessionKey = { kind: "aux", openCodeSessionID: "ses_1", requestKind: "title" }
+    try {
+      await (await runtime.startTurn(
+        { key: auxKey, modelId, contents, profile },
+        { onUpdate: () => undefined },
+      )).done
+      expect(listSpy).not.toHaveBeenCalled()
+      expect(newSessionSpy).toHaveBeenCalledTimes(1)
+      expect(newSessionSpy.mock.calls[0]?.[2]).toEqual([])
+    } finally {
+      await runtime.dispose()
+      newSessionSpy.mockRestore()
+      rmSync(auxGeminiDir, { recursive: true, force: true })
     }
   })
 })

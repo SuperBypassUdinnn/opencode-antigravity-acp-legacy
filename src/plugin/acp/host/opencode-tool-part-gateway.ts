@@ -29,6 +29,8 @@
 //     (runtime feature detection), outputText/displayName helpers.
 //
 //
+import { CAPABILITIES } from "../../expose/capabilities/gamepad-list"
+import type { BridgedCallTracker } from "../../expose/host-server"
 import type { AcpToolCallObservation, ToolPartGateway } from "../ports"
 import type { QuestionStateProvider } from "./opencode-form-gateway"
 import {
@@ -68,12 +70,73 @@ const FAILURE_STATUSES = new Set(["failed", "error", "cancelled", "canceled"])
 /** The ACP tool-call status that maps to a completed tool part. */
 const COMPLETED_STATUS = "completed"
 
+/** MCP server name used by the local opencode-tools bridge. */
+const BRIDGED_MCP_SERVER_NAME = "opencode-tools"
+
+function readStringField(
+  input: Record<string, unknown> | undefined,
+  ...keys: readonly string[]
+): string {
+  if (!input) return ""
+  for (const key of keys) {
+    if (!Object.prototype.hasOwnProperty.call(input, key)) continue
+    const value = input[key]
+    if (typeof value === "string" && value.length > 0) return value
+  }
+  return ""
+}
+
 /**
  * Joins the text chunks of a tool call's content; undefined when there is
  * none. Handles both flat text blocks and agy's nested content block shape.
  * Image and resource chunks are not representable in the gateway's text-only
  * output for now and are skipped.
  */
+const MAX_RAW_OUTPUT_CHARS = 8192
+
+function truncateOutput(text: string): string {
+  return text.length > MAX_RAW_OUTPUT_CHARS
+    ? `${text.slice(0, MAX_RAW_OUTPUT_CHARS - 1)}…`
+    : text
+}
+
+/**
+ * Extract readable fallback output text when `content` chunks are absent,
+ * supporting string payloads, `{ text | output | content }` objects, and
+ * bounded JSON serialization for other structured values.
+ */
+function formatRawOutput(value: unknown): string | undefined {
+  if (value === undefined || value === null) return undefined
+  if (typeof value === "string") {
+    return value.trim().length > 0 ? truncateOutput(value) : undefined
+  }
+  if (typeof value === "object" && !Array.isArray(value)) {
+    const record = value as Record<string, unknown>
+    if (typeof record.text === "string" && record.text.trim().length > 0) {
+      return truncateOutput(record.text)
+    }
+    if (typeof record.output === "string" && record.output.trim().length > 0) {
+      return truncateOutput(record.output)
+    }
+    if (Array.isArray(record.content)) {
+      const texts = extractTextContent(record.content as AcpToolCallObservation["content"])
+      if (texts.length > 0) return truncateOutput(texts.join("\n"))
+    }
+  }
+  if (Array.isArray(value)) {
+    const texts = extractTextContent(value as AcpToolCallObservation["content"])
+    if (texts.length > 0) return truncateOutput(texts.join("\n"))
+  }
+  try {
+    const serialized = JSON.stringify(value)
+    if (serialized === undefined || serialized === "{}" || serialized === "[]") return undefined
+    return truncateOutput(serialized)
+  } catch {
+    // Non-serializable fallback values (circular references, BigInt) have no text representation.
+    return undefined
+  }
+}
+
 function outputText(observation: AcpToolCallObservation): string | undefined {
   const texts = extractTextContent(observation.content)
   if (texts.length === 0) return undefined
@@ -97,13 +160,31 @@ function displayName(observation: AcpToolCallObservation): string {
  * `false`; the synthesizer then keeps the F-004 text narration for that call
  * so the transcript still shows the tool. The gateway never throws.
  */
+/** Maximum number of tracked bridged call ids per gateway (FIFO eviction). */
+const BRIDGED_CALL_MAP_CAP = 256
+
 export function createOpencodeToolPartGateway(options: {
   toolPart: AcpToolPartAPI
   onDiagnostic: (level: "warn" | "debug", message: string, fields?: Record<string, unknown>) => void
   workspaceRoot?: string
   questionState?: QuestionStateProvider
+  bridgedTools?: { enabled: boolean; tracker?: BridgedCallTracker }
 }): ToolPartGateway {
-  const { toolPart, onDiagnostic, workspaceRoot, questionState } = options
+  const { toolPart, onDiagnostic, workspaceRoot, questionState, bridgedTools } = options
+  // Bounded per-gateway map: toolCallId -> inner tool name for bridged
+  // opencode-tools calls. agy may split a call across a full `tool_call` frame
+  // (name + rawInput) and sparse `tool_call_update` frames (only toolCallId +
+  // status), so sparse updates are matched against this map and handled as the
+  // same bridged call. FIFO-evicted when the cap is reached so abandoned calls
+  // cannot leak memory.
+  const bridgedCallNames = new Map<string, string>()
+  function trackBridgedCall(toolCallId: string, innerToolName: string): void {
+    if (bridgedCallNames.size >= BRIDGED_CALL_MAP_CAP) {
+      const oldest = bridgedCallNames.keys().next().value
+      if (oldest !== undefined) bridgedCallNames.delete(oldest)
+    }
+    bridgedCallNames.set(toolCallId, innerToolName)
+  }
 
   async function reflect(
     observation: AcpToolCallObservation,
@@ -118,6 +199,48 @@ export function createOpencodeToolPartGateway(options: {
       return false
     }
     const status = (observation.status ?? "in_progress").toLowerCase()
+    // Bridged opencode-tools calls are already rendered as native tool parts
+    // by ctx.session.tool.execute; suppress duplicate cards unless a terminal
+    // failure was never handed to the host bridge. A call is bridged either
+    // because this frame carries name + rawInput, or because it is a sparse
+    // update for a previously tracked toolCallId.
+    const rawInnerToolName = readStringField(observation.rawInput, "ToolName", "tool")
+    const isLocalCapability = rawInnerToolName.length > 0 && Object.hasOwn(CAPABILITIES, rawInnerToolName)
+    const frameIsBridged =
+      bridgedTools?.enabled === true &&
+      observation.name === "call_mcp_tool" &&
+      readStringField(observation.rawInput, "ServerName", "server") === BRIDGED_MCP_SERVER_NAME &&
+      !isLocalCapability
+    const sparseBridged = !frameIsBridged && bridgedTools?.enabled === true && bridgedCallNames.has(id)
+    const isBridgedCall = frameIsBridged || sparseBridged
+    let innerToolName = ""
+    if (frameIsBridged) {
+      innerToolName = rawInnerToolName
+      if (innerToolName.length > 0) trackBridgedCall(id, innerToolName)
+    } else if (sparseBridged) {
+      innerToolName = bridgedCallNames.get(id) ?? ""
+    }
+    if (isBridgedCall) {
+      if (!FAILURE_STATUSES.has(status)) {
+        // Non-failure statuses suppress the duplicate card. On terminal
+        // completion, consume the tracker entry so a later pre-bridge failure
+        // for the same tool name cannot match a stale entry, then clear the id.
+        if (status === COMPLETED_STATUS) {
+          if (innerToolName.length > 0) bridgedTools.tracker?.consumeHandled(sessionID, innerToolName)
+          bridgedCallNames.delete(id)
+        }
+        return true
+      }
+      // Terminal failure: suppress only when the host bridge confirmed the
+      // call via the tracker (non-empty inner name required).
+      if (innerToolName.length > 0 && bridgedTools.tracker?.consumeHandled(sessionID, innerToolName) === true) {
+        bridgedCallNames.delete(id)
+        return true
+      }
+      // Pre-bridge failure or unconfirmed tracker: surface it normally, then
+      // clear the entry so the id can be reused independently.
+      bridgedCallNames.delete(id)
+    }
     const fields = { openCodeSessionID: sessionID, toolCallId: id, status }
     // The L2 mapping table translates the agy tool name/kind into a native
     // display name and allowlisted input fields; everything else is redacted,
@@ -129,7 +252,10 @@ export function createOpencodeToolPartGateway(options: {
     const input = spec.todo ? normalizedTodos : redactedInput
     try {
       if (FAILURE_STATUSES.has(status)) {
-        const message = outputText(observation) ?? `Tool call ${observation.title ?? displayName} ${status}`
+        const message =
+          outputText(observation) ??
+          formatRawOutput(observation.rawOutput) ??
+          `Tool call ${observation.title ?? displayName} ${status}`
         return await toolPart.fail({ sessionID, id, message })
       }
       if (status === COMPLETED_STATUS) {
@@ -155,7 +281,8 @@ export function createOpencodeToolPartGateway(options: {
             : undefined
         const fallbackOutput =
           settledQuestion?.output ??
-          (normalizedTodos !== undefined ? formatTodoOutput(normalizedTodos.todos) : undefined)
+          (normalizedTodos !== undefined ? formatTodoOutput(normalizedTodos.todos) : undefined) ??
+          formatRawOutput(observation.rawOutput)
         return await toolPart.complete({
           sessionID,
           id,

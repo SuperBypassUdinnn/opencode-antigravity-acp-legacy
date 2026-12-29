@@ -79,6 +79,13 @@ import type { ProfileInfo } from "../profiles/service"
 import { managedGeminiDir } from "../config/schema"
 import { buildBridgeEntry } from "../expose/bridge"
 import { normalizeAllowlist } from "../expose/aggregator"
+import {
+  HARD_DENYLIST,
+  expandAllowlistTokens,
+  isHardDenylisted,
+  isToolAllowlisted,
+} from "../expose/allowlist"
+import { nonEmptyString } from "../expose/guards"
 
 /**
  * Maximum time the runtime waits for a permission decision before answering
@@ -156,9 +163,17 @@ export interface AcpRuntimeOptions {
   postTurn?: (sessionId: string, emitUpdate: (update: AcpUpdate) => void) => void
   // Tool exposure resolved from acp_tool_expose / acp_tool_expose_allowlist.
   // When enabled with a non-empty allowlist, a single opencode-tools bridge
-  // server is appended to every resolved MCP list (primary and auxiliary
-  // sessions alike). Undefined when off: zero behavior change.
-  toolExposure?: { enabled: boolean; allowlist: string[] }
+  // server is appended to every resolved MCP list. When bridgeUrl and
+  // bridgeToken are also non-empty, both are forwarded into buildBridgeEntry
+  // and primary allowlisted opencode-tools hops auto-select allow_once for
+  // single-gate OpenCode permission evaluation.
+  toolExposure?: {
+    enabled: boolean
+    allowlist: string[]
+    bridgeUrl?: string
+    bridgeToken?: string
+    isToolPermitted?: (toolName: string) => boolean
+  }
 }
 
 export interface AcpTurnInput {
@@ -251,6 +266,9 @@ export class AcpRuntime {
   // agy session id to OpenCode session id, filled when a session is created,
   // loaded, or forked, used to route permission requests to the right session.
   private readonly agyToOpenCodeSession = new Map<string, string>()
+  // Auxiliary agy session ids tracked separately so cross-profile tool-bridge
+  // lookups fail closed for non-primary sessions.
+  private readonly auxAgySessionIds = new Set<string>()
   private readonly spawnProcess: SpawnAcpProcess | undefined
   private readonly mcp: McpCatalog
   private readonly permission: PermissionGateway
@@ -274,9 +292,6 @@ export class AcpRuntime {
   // One wait bound timer per in-flight permission wait: concurrent permission
   // requests time out independently and none of them survives dispose().
   private readonly permissionTimers = new Set<ReturnType<typeof setTimeout>>()
-  // The MCP list resolved once per agy session (per connection). Reset when
-  // the child respawns so the new session re-resolves from the current catalog.
-  private mcpServersCache: AcpMcpServer[] | null = null
   private flags = {
     tosDisabled: false,
     verificationRequired: false,
@@ -291,6 +306,9 @@ export class AcpRuntime {
   // respawn or sibling session never suppresses session/load for another
   // persisted session.
   private readonly loadedSessions = new WeakMap<AcpConnection, Set<string>>()
+  // Last applied MCP server signature per connection and agy session id, used
+  // to detect drift on already-loaded primary sessions and trigger reload.
+  private readonly appliedMcpSignature = new WeakMap<AcpConnection, Map<string, string>>()
   private readonly systemPromptAppendCache = new Map<
     AcpConnection,
     { supported: boolean; shape: "session-new-param" | "prompt-param" | "unsupported" } | null
@@ -325,7 +343,13 @@ export class AcpRuntime {
   // Optional post-turn callback invoked once per dispatched turn completion.
   private readonly postTurn?: (sessionId: string, emitUpdate: (update: AcpUpdate) => void) => void
   // Tool exposure resolved from acp_tool_expose / acp_tool_expose_allowlist.
-  private readonly toolExposure?: { enabled: boolean; allowlist: string[] }
+  private readonly toolExposure?: {
+    enabled: boolean
+    allowlist: string[]
+    bridgeUrl?: string
+    bridgeToken?: string
+    isToolPermitted?: (toolName: string) => boolean
+  }
   // Permission requests currently awaiting a gateway decision, keyed by agy
   // session id and then by JSON-RPC request id so concurrent requests from
   // parallel tool calls stay independent. While a request is pending, a tool
@@ -523,6 +547,19 @@ export class AcpRuntime {
               : params?.rawInput,
       options: Array.isArray(params?.options) ? params.options : [],
     }
+    const autoAllowTool = this.shouldAutoAllowBridgedTool(agySessionID, request)
+    if (autoAllowTool !== undefined) {
+      const option = selectPermissionOption(request.options, "allow")
+      if (option !== undefined) {
+        this.onDiagnostic("debug", "ACP: auto-allowing primary allowlisted opencode-tools hop", {
+          agySessionID,
+          openCodeSessionID,
+          tool: autoAllowTool,
+        })
+        conn.respondPermissionSelected(req.id, option.optionId)
+        return
+      }
+    }
     const toolCallId =
       nonEmptyToolCallId(toolCall.toolCallId) ??
       nonEmptyToolCallId(toolCall.id) ??
@@ -619,9 +656,10 @@ export class AcpRuntime {
   /**
    * Answer an `elicitation/create` server request from the agy child through
    * the form gateway. Accept replies complete the question tool inside the
-   * same turn; a cancelled form answers `cancel` (tool skipped); any error
-   * (headless turn, denied permission, unsupported schema, timeout) answers a
-   * JSON-RPC error so agy falls back to the numbered text question.
+   * same turn; a cancelled form answers `cancel` and immediately sends
+   * `session/cancel` to stop the active agy turn; any error (headless turn,
+   * denied permission, unsupported schema, timeout) answers a JSON-RPC error
+   * without cancelling so agy falls back to the numbered text question.
    */
   private async handleElicitationRequest(req: AcpServerRequest): Promise<void> {
     const conn = this.connection
@@ -683,6 +721,7 @@ export class AcpRuntime {
     }
     if (result.action === "cancel") {
       conn.respondToServerRequest(req.id, { action: "cancel" })
+      conn.cancelSession(agySessionID)
       return
     }
     conn.failServerRequest(req.id, result.message)
@@ -887,9 +926,12 @@ export class AcpRuntime {
     // stays the host location and every fallback (missing or empty cwd) keeps
     // today's behavior.
     const sessionCwd = input.cwd !== undefined && input.cwd.length > 0 ? input.cwd : this.cwd
-    // Resolve the MCP list once per agy session; every session establishment
-    // path in this turn reuses the same resolved list.
-    const mcpServers = await this.resolvedMcpServers()
+    // Resolve live MCP servers per primary turn so toggles and config edits
+    // take effect without restarting agy. Auxiliary turns always receive []
+    // and never call mcp.list() or inject opencode-tools.
+    const primary = isPrimaryKey(input.key)
+    const mcpServers = primary ? await this.resolveLiveMcpServers() : []
+    const liveMcpSig = mcpSignature(mcpServers)
     attempt.mcpCount = mcpServers.length
 
     let sessionId: string
@@ -950,13 +992,43 @@ export class AcpRuntime {
         await this.applyTurnConfig(conn, sessionId, input)
       } else {
         const mapped = this.sessionMap.get(key)
-        if (mapped && this.loadedSet(conn).has(mapped.agySessionId)) {
+        const alreadyLoaded = mapped !== undefined && this.loadedSet(conn).has(mapped.agySessionId)
+        const appliedSig = mapped ? this.appliedMcpSignature.get(conn)?.get(mapped.agySessionId) : undefined
+        const mcpDrifted = primary && alreadyLoaded && appliedSig !== liveMcpSig
+        if (mapped && alreadyLoaded && !mcpDrifted) {
           sessionId = mapped.agySessionId
           await this.applyTurnConfig(conn, sessionId, input)
         } else if (mapped) {
-          // Rebuild the MCP list from the recorded server names against the
-          // current catalog so a reload never re-sends stale definitions.
-          const loadServers = await this.rebuiltMcpServers(persisted)
+          // Probe verdict (agy 1.6.4, isolated --gemini-dir, unbilled):
+          // in-process session/load on the same AcpConnection initializes
+          // newly added MCP servers without restarting agy (alpha stayed warm,
+          // beta ran server/discover -> initialize -> tools/list and appeared
+          // under antigravity-cli/mcp/). On drift we reload via
+          // conn.loadSession with live mcpServers and fall back to replayFresh
+          // on non-notice errors. Unverified without a billed turn: model
+          // tools/call against beta and whether removing a server detaches it
+          // from the active tool list.
+          if (mcpDrifted) {
+            this.onDiagnostic(
+              "debug",
+              "ACP: MCP signature drifted on active session; reloading via session/load",
+              {
+                agySessionID: mapped.agySessionId,
+                openCodeSessionID: input.key.openCodeSessionID,
+                mcpCount: mcpServers.length,
+              },
+            )
+          } else if (persisted && persisted.mcpSignature !== liveMcpSig) {
+            this.onDiagnostic(
+              "warn",
+              "ACP: live MCP server list differs from the persisted signature; loading with live list",
+              {
+                agySessionID: mapped.agySessionId,
+                openCodeSessionID: input.key.openCodeSessionID,
+                mcpCount: mcpServers.length,
+              },
+            )
+          }
           try {
             const info = await conn.loadSession(
               mapped.agySessionId,
@@ -975,10 +1047,11 @@ export class AcpRuntime {
                     : notice.message,
                 )
               },
-              loadServers,
+              mcpServers,
             )
             sessionId = info.sessionId
             this.markSessionLoaded(conn, sessionId)
+            this.recordAppliedMcpSignature(conn, sessionId, liveMcpSig)
             await conn.setModel(sessionId, input.modelId, info.models.availableModels)
             await this.applyTurnConfig(conn, sessionId, input)
             newDeltaModelId = info.models.currentModelId
@@ -991,6 +1064,7 @@ export class AcpRuntime {
             if (classifyNoticeText(String(err)).kind !== "none") {
               throw this.enrichTurnFailure(err)
             }
+            this.unmarkSessionLoaded(conn, mapped.agySessionId)
             await this.store.remove(key).catch((removeError) => {
               this.onDiagnostic(
                 "warn",
@@ -1060,10 +1134,13 @@ export class AcpRuntime {
     this.agyToOpenCodeSession.set(sessionId, input.key.openCodeSessionID)
 
     if (isPrimaryKey(input.key)) {
+      this.auxAgySessionIds.delete(sessionId)
       this.onDiagnostic("debug", "ACP session established", {
         agySessionID: sessionId,
         openCodeSessionID: input.key.openCodeSessionID,
       })
+    } else {
+      this.auxAgySessionIds.add(sessionId)
     }
 
     // Auxiliary turns enforce the S7 tool-free mechanism before any prompt is
@@ -1284,6 +1361,12 @@ export class AcpRuntime {
     }
   }
 
+  resolveSessionContext(agySessionId: string): { openCodeSessionID: string; isAux: boolean } | undefined {
+    const openCodeSessionID = this.agyToOpenCodeSession.get(agySessionId)
+    if (openCodeSessionID === undefined) return undefined
+    return { openCodeSessionID, isAux: this.auxAgySessionIds.has(agySessionId) }
+  }
+
   forgetSession(openCodeSessionID: string, scope: "all" | AcpRequestKind = "all"): void {
     const keys: string[] = []
     if (scope === "all") {
@@ -1337,6 +1420,8 @@ export class AcpRuntime {
       })
     }
     this.sessionOpenCodeIDs.clear()
+    this.agyToOpenCodeSession.clear()
+    this.auxAgySessionIds.clear()
     // Identity-level invalidation drops every agy session of both connections,
     // so no stale load or per-session config tracking may survive it.
     this.clearConnectionState(this.connection)
@@ -1344,13 +1429,13 @@ export class AcpRuntime {
   }
 
   /**
-   * Resolve the MCP server list once per agy session (per connection). The
-   * result is cached until the child respawns. A catalog failure must not
-   * fail the turn: a warning is logged and an empty list is used, so the turn
-   * proceeds without MCP servers.
+   * Resolve the live MCP server list for a primary turn. Never cached across
+   * turns so server toggles and config edits take effect on the next turn.
+   * Auxiliary turns must never call this (they always receive `[]`). A catalog
+   * failure logs a warning and falls back to an empty catalog list so the turn
+   * proceeds without catalog servers.
    */
-  private async resolvedMcpServers(): Promise<AcpMcpServer[]> {
-    if (this.mcpServersCache !== null) return this.mcpServersCache
+  private async resolveLiveMcpServers(): Promise<AcpMcpServer[]> {
     const start = Date.now()
     let servers: AcpMcpServer[]
     try {
@@ -1364,8 +1449,67 @@ export class AcpRuntime {
       })
       servers = []
     }
-    this.mcpServersCache = this.maybeAppendBridge(servers)
-    return this.mcpServersCache
+    return this.maybeAppendBridge(servers)
+  }
+
+  /**
+   * True when tool exposure is enabled with both non-empty loopback bridge
+   * credentials and a non-null resolved opencode-tools bridge entry.
+   */
+  private isBridgedBridgeActive(): boolean {
+    const exposure = this.toolExposure
+    if (!exposure?.enabled) return false
+    if (nonEmptyString(exposure.bridgeUrl) === undefined) return false
+    if (nonEmptyString(exposure.bridgeToken) === undefined) return false
+    return (
+      buildBridgeEntry({
+        allowlist: exposure.allowlist,
+        bridgeUrl: exposure.bridgeUrl,
+        bridgeToken: exposure.bridgeToken,
+      }) !== null
+    )
+  }
+
+  /**
+   * Return the inner opencode-tools tool name when a session/request_permission
+   * request satisfies the single-gate ACP-hop auto-allow contract (Spec 4.3):
+   * primary session only, exposure enabled with active bridge credentials and a
+   * non-null bridge entry, outer call_mcp_tool targeting opencode-tools, and
+   * an inner ToolName outside HARD_DENYLIST that passes isToolPermitted (or
+   * isToolAllowlisted by default). Returns undefined to fail closed to the
+   * normal permission gateway.
+   */
+  private shouldAutoAllowBridgedTool(
+    agySessionID: string,
+    request: AcpPermissionRequest,
+  ): string | undefined {
+    if (this.auxAgySessionIds.has(agySessionID)) return undefined
+    const exposure = this.toolExposure
+    if (!exposure || !this.isBridgedBridgeActive()) return undefined
+    if (request.toolName !== "call_mcp_tool") return undefined
+    const args = request.args
+    if (args === undefined || args === null || typeof args !== "object") return undefined
+    if (args["ServerName"] !== "opencode-tools") return undefined
+    const rawToolName = args["ToolName"]
+    if (typeof rawToolName !== "string") return undefined
+    const innerToolName = rawToolName.trim()
+    if (innerToolName.length === 0 || innerToolName !== rawToolName) return undefined
+    if (isHardDenylisted({ id: innerToolName, name: innerToolName })) return undefined
+    if (exposure.isToolPermitted !== undefined) {
+      try {
+        if (exposure.isToolPermitted(innerToolName) !== true) return undefined
+      } catch (error) {
+        this.onDiagnostic("warn", "ACP: isToolPermitted hook threw; falling back to permission gateway", {
+          agySessionID,
+          error: error instanceof Error ? error.message : String(error),
+        })
+        return undefined
+      }
+      return innerToolName
+    }
+    return isToolAllowlisted({ id: innerToolName, name: innerToolName }, exposure.allowlist)
+      ? innerToolName
+      : undefined
   }
 
   /**
@@ -1373,41 +1517,29 @@ export class AcpRuntime {
    * exposure is enabled with a non-empty allowlist, before the result is
    * cached. A null bridge (empty allowlist after normalization) appends
    * nothing and emits no diagnostic (I3 silence). The bridge is appended after
-   * whatever the catalog returned, so catalog servers are preserved.
+   * whatever the catalog returned, so catalog servers are preserved. Never logs
+   * bridge credentials, URLs, or allowlist entries beyond counts.
    */
   private maybeAppendBridge(servers: AcpMcpServer[]): AcpMcpServer[] {
     if (!this.toolExposure?.enabled) return servers
-    const bridge = buildBridgeEntry({ allowlist: this.toolExposure.allowlist })
+    const bridge = buildBridgeEntry({
+      allowlist: this.toolExposure.allowlist,
+      bridgeUrl: this.toolExposure.bridgeUrl,
+      bridgeToken: this.toolExposure.bridgeToken,
+    })
     if (bridge === null) return servers
+    const bridgeActive =
+      nonEmptyString(this.toolExposure.bridgeUrl) !== undefined &&
+      nonEmptyString(this.toolExposure.bridgeToken) !== undefined
+    const capabilityCount = bridgeActive
+      ? expandAllowlistTokens(this.toolExposure.allowlist).filter((token) => !HARD_DENYLIST.has(token)).length
+      : normalizeAllowlist(this.toolExposure.allowlist).length
     this.onDiagnostic("debug", "ACP: tool exposure bridge injected into resolved MCP servers", {
       allowlistSize: this.toolExposure.allowlist.length,
-      capabilityCount: normalizeAllowlist(this.toolExposure.allowlist).length,
+      capabilityCount,
+      bridgeActive,
     })
     return [...servers, bridge]
-  }
-
-  /**
-   * Rebuild the MCP list for `session/load` from the recorded server names
-   * against the current catalog. Logs a warning for a recorded name that no
-   * longer exists and when the rebuilt signature differs from the recorded
-   * one. Environment values, headers and URLs are never logged.
-   */
-  private async rebuiltMcpServers(record: AcpSessionRecord | undefined): Promise<AcpMcpServer[]> {
-    const all = await this.resolvedMcpServers()
-    const names = record?.mcpServers ?? []
-    const servers = all.filter((server) => names.includes(server.name))
-    for (const name of names) {
-      if (!servers.some((server) => server.name === name)) {
-        this.onDiagnostic(
-          "warn",
-          `ACP: recorded MCP server "${name}" is no longer in the catalog; omitting it`,
-        )
-      }
-    }
-    if (record && mcpSignature(servers) !== record.mcpSignature) {
-      this.onDiagnostic("warn", "ACP: rebuilt MCP server list differs from the persisted signature")
-    }
-    return servers
   }
 
   /**
@@ -1486,6 +1618,8 @@ export class AcpRuntime {
     }
     this.releaseSlot()
     this.releaseAuxiliarySlot()
+    this.agyToOpenCodeSession.clear()
+    this.auxAgySessionIds.clear()
     // The connections (and every agy session they held) are disposed, so drop
     // all per-connection load and config tracking.
     this.clearConnectionState(this.connection)
@@ -1610,7 +1744,6 @@ export class AcpRuntime {
         throw new Error("runtime disposed")
       }
       this.connection = connection
-      this.mcpServersCache = null
       this.activityCount = 0
       this.armIdleTimer()
       connection.process.exited().then(() => {
@@ -1807,6 +1940,20 @@ export class AcpRuntime {
   private unmarkSessionLoaded(conn: AcpConnection, sessionId: string): void {
     this.loadedSessions.get(conn)?.delete(sessionId)
     this.appliedConfig.get(conn)?.delete(sessionId)
+    this.appliedMcpSignature.get(conn)?.delete(sessionId)
+  }
+
+  private mcpSignatureMap(conn: AcpConnection): Map<string, string> {
+    let map = this.appliedMcpSignature.get(conn)
+    if (!map) {
+      map = new Map()
+      this.appliedMcpSignature.set(conn, map)
+    }
+    return map
+  }
+
+  private recordAppliedMcpSignature(conn: AcpConnection, sessionId: string, signature: string): void {
+    this.mcpSignatureMap(conn).set(sessionId, signature)
   }
 
   private unmarkSessionLoadedEverywhere(sessionId: string): void {
@@ -1827,6 +1974,7 @@ export class AcpRuntime {
     if (!conn) return
     this.loadedSessions.delete(conn)
     this.appliedConfig.delete(conn)
+    this.appliedMcpSignature.delete(conn)
   }
 
   /**
@@ -1909,6 +2057,7 @@ export class AcpRuntime {
     try {
       const info = await conn.newSession(cwd, meta, mcpServers)
       this.markSessionLoaded(conn, info.sessionId)
+      this.recordAppliedMcpSignature(conn, info.sessionId, mcpSignature(mcpServers))
       return info
     } catch (err) {
       if (meta !== undefined && !this.systemPromptDegraded) {
@@ -1918,6 +2067,7 @@ export class AcpRuntime {
         )
         const info = await conn.newSession(cwd, undefined, mcpServers)
         this.markSessionLoaded(conn, info.sessionId)
+        this.recordAppliedMcpSignature(conn, info.sessionId, mcpSignature(mcpServers))
         return info
       }
       throw err

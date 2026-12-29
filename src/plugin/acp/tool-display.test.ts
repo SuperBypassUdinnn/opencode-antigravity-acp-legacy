@@ -165,8 +165,102 @@ describe("mapToolForDisplay", () => {
       inputFields: [
         { key: "action", aliases: ["Action"] },
         { key: "agent_name", aliases: ["AgentName"] },
+        { key: "conversation_ids", aliases: ["ConversationIds"] },
         { key: "prompt", aliases: ["Prompt"] },
       ],
+    })
+  })
+
+  it("maps additional agy native aliases (search_web, read_url_content, view_file, write_to_file, replace_file_content)", () => {
+    expect(mapToolForDisplay("search_web")).toEqual(mapToolForDisplay("web_search"))
+    expect(mapToolForDisplay("read_url_content")).toEqual(mapToolForDisplay("webfetch"))
+    expect(mapToolForDisplay("view_file")).toEqual(mapToolForDisplay("read_file"))
+    expect(mapToolForDisplay("write_to_file")).toEqual(mapToolForDisplay("write_file"))
+    expect(mapToolForDisplay("replace_file_content")).toEqual(mapToolForDisplay("edit_file"))
+  })
+
+  it("keeps agy-specific tools under their own names with only safe redacted fields", () => {
+    expect(mapToolForDisplay("manage_task")).toEqual({
+      name: "manage_task",
+      inputFields: [
+        { key: "action", aliases: ["Action"] },
+        { key: "task_id", aliases: ["TaskId"] },
+      ],
+    })
+    expect(redactInput({ Action: "send_input", TaskId: "t1", Input: "secret-stdin" }, mapToolForDisplay("manage_task").inputFields)).toEqual({
+      action: "send_input",
+      task_id: "t1",
+    })
+
+    expect(mapToolForDisplay("schedule")).toEqual({
+      name: "schedule",
+      inputFields: [
+        { key: "duration_seconds", aliases: ["DurationSeconds"] },
+        { key: "cron_expression", aliases: ["CronExpression"] },
+        { key: "max_iterations", aliases: ["MaxIterations"] },
+        { key: "timer_condition", aliases: ["TimerCondition"] },
+        { key: "is_daemon", aliases: ["IsDaemon"] },
+      ],
+    })
+    expect(redactInput({ DurationSeconds: 60, Prompt: "secret prompt" }, mapToolForDisplay("schedule").inputFields)).toEqual({
+      duration_seconds: 60,
+    })
+
+    expect(mapToolForDisplay("define_subagent")).toEqual({
+      name: "define_subagent",
+      inputFields: [
+        { key: "name", aliases: ["Name"] },
+        { key: "description", aliases: ["Description"] },
+      ],
+    })
+    expect(redactInput({ Name: "helper", Description: "Helper", SystemPrompt: "hidden" }, mapToolForDisplay("define_subagent").inputFields)).toEqual({
+      name: "helper",
+      description: "Helper",
+    })
+
+    expect(mapToolForDisplay("send_message")).toEqual({
+      name: "send_message",
+      inputFields: [{ key: "recipient", aliases: ["Recipient"] }],
+    })
+    expect(redactInput({ Recipient: "ses_1", Message: "private body" }, mapToolForDisplay("send_message").inputFields)).toEqual({
+      recipient: "ses_1",
+    })
+
+    expect(mapToolForDisplay("list_resources")).toEqual({
+      name: "list_resources",
+      inputFields: [{ key: "server", aliases: ["ServerName"] }],
+    })
+    expect(mapToolForDisplay("read_resource")).toEqual({
+      name: "read_resource",
+      inputFields: [
+        { key: "server", aliases: ["ServerName"] },
+        { key: "uri", aliases: ["Uri"] },
+      ],
+    })
+    expect(mapToolForDisplay("run_workflow")).toEqual({
+      name: "run_workflow",
+      inputFields: [
+        { key: "description", aliases: ["Description"] },
+        { key: "script_path", aliases: ["ScriptPath"] },
+        { key: "cwd", aliases: ["Cwd"] },
+      ],
+    })
+    expect(redactInput({ Description: "fan out", Script: "print(1)", Args: { secret: 1 } }, mapToolForDisplay("run_workflow").inputFields)).toEqual({
+      description: "fan out",
+    })
+    expect(mapToolForDisplay("swarm")).toEqual({
+      name: "swarm",
+      inputFields: [
+        { key: "action", aliases: ["Action"] },
+        { key: "name", aliases: ["Name"] },
+        { key: "model", aliases: ["Model"] },
+        { key: "workspace", aliases: ["Workspace"] },
+        { key: "title", aliases: ["Title"] },
+      ],
+    })
+    expect(redactInput({ Action: "add", Name: "worker", Brief: "hidden brief" }, mapToolForDisplay("swarm").inputFields)).toEqual({
+      action: "add",
+      name: "worker",
     })
   })
 
@@ -175,6 +269,17 @@ describe("mapToolForDisplay", () => {
       name: "todowrite",
       inputFields: [{ key: "todos", aliases: ["steps", "Steps", "Todos"] }],
       todo: true,
+    })
+  })
+
+  it("maps call_mcp_tool to canonical server, tool, and arguments fields", () => {
+    expect(mapToolForDisplay("call_mcp_tool")).toEqual({
+      name: "call_mcp_tool",
+      inputFields: [
+        { key: "server", aliases: ["ServerName"] },
+        { key: "tool", aliases: ["ToolName"] },
+        { key: "arguments", aliases: ["Arguments"] },
+      ],
     })
   })
 
@@ -260,6 +365,66 @@ describe("redactInput", () => {
 
   it("returns undefined for undefined input", () => {
     expect(redactInput(undefined, [{ key: "command", aliases: ["CommandLine"] }])).toBeUndefined()
+  })
+
+  it("preserves server, tool, and small arguments for call_mcp_tool while redacting unknown fields", () => {
+    const spec = mapToolForDisplay("call_mcp_tool")
+    expect(
+      redactInput(
+        {
+          ServerName: "codegraph",
+          ToolName: "codegraph_explore",
+          Arguments: { query: "find foo" },
+          Secret: "shh",
+          Extra: 42,
+        },
+        spec.inputFields,
+      ),
+    ).toEqual({
+      server: "codegraph",
+      tool: "codegraph_explore",
+      arguments: { query: "find foo" },
+    })
+  })
+
+  it("bounds oversized call_mcp_tool arguments with an ellipsis and handles unserializable values", () => {
+    const spec = mapToolForDisplay("call_mcp_tool")
+    const large = redactInput(
+      {
+        ServerName: "codegraph",
+        ToolName: "codegraph_explore",
+        Arguments: { query: "a".repeat(4000) },
+      },
+      spec.inputFields,
+    )
+    expect(large?.server).toBe("codegraph")
+    expect(large?.tool).toBe("codegraph_explore")
+    expect(typeof large?.arguments).toBe("string")
+    const truncated = large?.arguments as string
+    expect(truncated.length).toBeLessThanOrEqual(2048)
+    expect(truncated.endsWith("…")).toBe(true)
+
+    const circular: Record<string, unknown> = {}
+    circular.self = circular
+    const circularResult = redactInput(
+      {
+        ServerName: "codegraph",
+        ToolName: "codegraph_explore",
+        Arguments: circular,
+      },
+      spec.inputFields,
+    )
+    expect(circularResult?.arguments).toBe("[unserializable arguments]")
+
+    const bigintResult = redactInput(
+      {
+        ServerName: "codegraph",
+        ToolName: "codegraph_explore",
+        Arguments: { value: BigInt(123) },
+      },
+      spec.inputFields,
+    )
+    expect(bigintResult?.arguments).toBe("[unserializable arguments]")
   })
 })
 

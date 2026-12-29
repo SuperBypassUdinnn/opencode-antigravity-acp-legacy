@@ -115,6 +115,8 @@ export interface AcpToolCallObservation {
   status?: string
   rawInput?: Record<string, unknown>
   content?: Array<AcpToolContentChunk>
+  /** Fallback terminal output when agy sends rawOutput or output without content chunks. */
+  rawOutput?: unknown
 }
 
 /**

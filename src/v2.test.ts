@@ -33,7 +33,11 @@ const state = vi.hoisted(() => ({
   integrationAccessed: false as boolean,
   toolTransformCalled: false as boolean,
   sessionToolPart: undefined as { start: unknown; complete: unknown; fail: unknown } | undefined,
+  sessionTool: undefined as { execute: unknown; definitions: unknown } | undefined,
   sessionForm: undefined as { create: unknown; get: unknown; cancel: unknown } | undefined,
+  agentList: [] as Array<{ id: string; mode?: string; hidden?: boolean; description?: string }>,
+  mcpEntries: [] as Array<[string, unknown]>,
+  mcpTransformCalls: 0 as number,
   appVersion: undefined as string | undefined,
   presence: { available: true, version: "1.5.30", minimum: "1.5.22" } as AgentPresence,
 }))
@@ -52,6 +56,8 @@ const acpConfigMock = {
   acp_auto_approve: false,
   acp_gemini_dir: "",
   acp_tool_narration: "summary",
+  acp_tool_expose: false,
+  acp_tool_expose_allowlist: [] as string[],
   acp_thought_level: undefined,
   default_profile: "default",
   profiles: {},
@@ -221,6 +227,7 @@ async function host() {
     },
     session: {
       ...(state.sessionToolPart !== undefined ? { toolPart: state.sessionToolPart } : {}),
+      ...(state.sessionTool !== undefined ? { tool: state.sessionTool } : {}),
       ...(state.sessionForm !== undefined ? { form: state.sessionForm } : {}),
       hook: vi.fn(
         async (_name: string, _callback: unknown, _options?: { providerID?: string }) => {
@@ -229,6 +236,9 @@ async function host() {
         },
       ),
     },
+    agent: {
+      list: vi.fn(async () => ({ data: state.agentList })),
+    },
     permission: {
       assert: vi.fn(async () => undefined),
     },
@@ -236,9 +246,11 @@ async function host() {
       register: rpcRegister,
     },
     mcp: {
-      transform: {
-        list: vi.fn((): [string, unknown][] => []),
-      },
+      transform: vi.fn(async (callback: (editor: { list(): readonly [string, unknown][] }) => void) => {
+        state.mcpTransformCalls += 1
+        callback({ list: () => state.mcpEntries })
+        return registration()
+      }),
       list: vi.fn(async () => ({ data: [] })),
     },
     get integration() {
@@ -263,7 +275,11 @@ beforeEach(() => {
   state.integrationAccessed = false
   state.toolTransformCalled = false
   state.sessionToolPart = undefined
+  state.sessionTool = undefined
   state.sessionForm = undefined
+  state.agentList = []
+  state.mcpEntries = []
+  state.mcpTransformCalls = 0
   state.appVersion = undefined
   state.presence = { available: true, version: "1.5.30", minimum: "1.5.22" }
   settingsServiceDeps.length = 0
@@ -525,5 +541,171 @@ describe("AntigravityV2Plugin ACP-only setup", () => {
     expect(state.integrationAccessed).toBe(false)
     expect(state.toolTransformCalled).toBe(false)
     expect(state.aisdkHookCalls.find(([, , scope]) => scope.providerID === "google")).toBeUndefined()
+  })
+
+  it("registers ctx.mcp.transform exactly once during setup across repeated mcp.list() calls", async () => {
+    state.mcpEntries = [["alpha", { type: "local", command: ["node", "alpha.js"] }]]
+    await host()
+    expect(state.mcpTransformCalls).toBe(1)
+    const managerArgs = vi.mocked(ProfileRuntimeManager).mock.calls[0]?.[0] as {
+      mcp: { list: () => Promise<Array<{ name: string }>> }
+    }
+    const first = await managerArgs.mcp.list()
+    const second = await managerArgs.mcp.list()
+    expect(first.map((server) => server.name)).toEqual(["alpha"])
+    expect(second.map((server) => server.name)).toEqual(["alpha"])
+    expect(state.mcpTransformCalls).toBe(1)
+  })
+
+  it("starts LocalToolBridgeServer, passes credentials and hybrid overlay, and closes it on cleanup when ctx.session.tool is present", async () => {
+    const prevExpose = acpConfigMock.acp_tool_expose
+    const prevAllowlist = acpConfigMock.acp_tool_expose_allowlist
+    acpConfigMock.acp_tool_expose = true
+    acpConfigMock.acp_tool_expose_allowlist = ["preset:v1"]
+    try {
+      state.sessionToolPart = {
+        start: vi.fn(async () => true),
+        complete: vi.fn(async () => true),
+        fail: vi.fn(async () => true),
+      }
+      state.sessionTool = {
+        execute: vi.fn(async () => ({
+          status: "completed",
+          callID: "c1",
+          content: [{ type: "text", text: "ok" }],
+        })),
+        definitions: vi.fn(async () => [
+          {
+            id: "subagent",
+            name: "subagent",
+            description: "Run subagent",
+            inputSchema: { type: "object", properties: {} },
+          },
+          {
+            id: "worktree_status",
+            name: "status",
+            namespace: "worktree",
+            description: "List worktrees",
+            inputSchema: { type: "object", properties: {} },
+          },
+          {
+            id: "shell",
+            name: "shell",
+            description: "Run shell",
+            inputSchema: { type: "object", properties: {} },
+          },
+        ]),
+      }
+      state.agentList = [
+        { id: "research", mode: "subagent", description: "Read-only research" },
+        { id: "build", mode: "primary", description: "Primary agent" },
+      ]
+
+      const adapter = await host()
+      const opts = (vi.mocked(ProfileRuntimeManager).mock.calls[0]?.[0] as {
+        transportConfig?: {
+          toolExposure?: {
+            enabled: boolean
+            allowlist: string[]
+            bridgeUrl?: string
+            bridgeToken?: string
+            isToolPermitted?: (toolName: string) => boolean
+          }
+          toolParts?: unknown
+        }
+      })?.transportConfig
+
+      const exposure = opts?.toolExposure
+      expect(exposure?.enabled).toBe(true)
+      expect(exposure?.bridgeUrl).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/)
+      expect(typeof exposure?.bridgeToken).toBe("string")
+      expect(exposure?.bridgeToken?.length).toBeGreaterThan(0)
+      expect(exposure?.isToolPermitted?.("subagent")).toBe(true)
+      expect(exposure?.isToolPermitted?.("worktree_status")).toBe(true)
+      expect(exposure?.isToolPermitted?.("shell")).toBe(false)
+      expect(exposure?.isToolPermitted?.("lsp")).toBe(false)
+
+      const listRes = await fetch(`${exposure!.bridgeUrl}/tools/list`, {
+        headers: { Authorization: `Bearer ${exposure!.bridgeToken}` },
+      })
+      expect(listRes.status).toBe(200)
+      const listBody = (await listRes.json()) as { tools: Array<{ name: string; description: string }> }
+      expect(listBody.tools.map((tool) => tool.name)).toEqual(["subagent", "worktree_status"])
+      expect(listBody.tools[0]?.description).toContain("- research: Read-only research")
+      expect(listBody.tools[0]?.description).not.toContain("- build:")
+
+      // Verify Mode A hybrid overlay is emitted in the context hook.
+      const contextHook = state.sessionHookCalls.find(([name]) => name === "context")?.[1] as (
+        event: { system: Array<{ type: string; text?: string }> },
+      ) => Promise<void>
+      const event = { system: [] as Array<{ type: string; text?: string }> }
+      await contextHook(event)
+      const overlayText = event.system.map((part) => part.text ?? "").join("\n")
+      expect(overlayText).toContain('ServerName="opencode-tools"')
+      expect(overlayText).toContain("Exposed opencode-tools: subagent, worktree_status.")
+
+      // Verify duplicate-card suppression is wired via bridgedTools on toolParts.
+      const toolParts = opts?.toolParts as {
+        reflect: (obs: Record<string, unknown>, meta: { openCodeSessionID: string }) => Promise<boolean>
+      }
+      const suppressed = await toolParts.reflect(
+        {
+          toolCallId: "tc-bridge-1",
+          name: "call_mcp_tool",
+          status: "completed",
+          rawInput: { ServerName: "opencode-tools", ToolName: "subagent" },
+        },
+        { openCodeSessionID: "ses_1" },
+      )
+      expect(suppressed).toBe(true)
+      expect(state.sessionToolPart.start).not.toHaveBeenCalled()
+
+      await adapter.cleanup()
+      await expect(
+        fetch(`${exposure!.bridgeUrl}/tools/list`, {
+          headers: { Authorization: `Bearer ${exposure!.bridgeToken}` },
+        }),
+      ).rejects.toThrow()
+    } finally {
+      acpConfigMock.acp_tool_expose = prevExpose
+      acpConfigMock.acp_tool_expose_allowlist = prevAllowlist
+    }
+  })
+
+  it("starts no HTTP bridge server and falls back to Mode B overlay on stock OpenCode hosts without ctx.session.tool", async () => {
+    const prevExpose = acpConfigMock.acp_tool_expose
+    const prevAllowlist = acpConfigMock.acp_tool_expose_allowlist
+    acpConfigMock.acp_tool_expose = true
+    acpConfigMock.acp_tool_expose_allowlist = ["preset:v1"]
+    try {
+      await host()
+      const opts = (vi.mocked(ProfileRuntimeManager).mock.calls[0]?.[0] as {
+        transportConfig?: {
+          toolExposure?: {
+            enabled: boolean
+            allowlist: string[]
+            bridgeUrl?: string
+            bridgeToken?: string
+            isToolPermitted?: (toolName: string) => boolean
+          }
+        }
+      })?.transportConfig
+
+      expect(opts?.toolExposure?.bridgeUrl).toBeUndefined()
+      expect(opts?.toolExposure?.bridgeToken).toBeUndefined()
+      expect(opts?.toolExposure?.isToolPermitted).toBeUndefined()
+
+      const contextHook = state.sessionHookCalls.find(([name]) => name === "context")?.[1] as (
+        event: { system: Array<{ type: string; text?: string }> },
+      ) => Promise<void>
+      const event = { system: [] as Array<{ type: string; text?: string }> }
+      await contextHook(event)
+      const overlayText = event.system.map((part) => part.text ?? "").join("\n")
+      expect(overlayText).toContain("You are a worker, not an SDD controller")
+      expect(overlayText).not.toContain("opencode-tools")
+    } finally {
+      acpConfigMock.acp_tool_expose = prevExpose
+      acpConfigMock.acp_tool_expose_allowlist = prevAllowlist
+    }
   })
 })

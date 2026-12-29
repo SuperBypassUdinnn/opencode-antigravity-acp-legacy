@@ -4,7 +4,7 @@
 
 import { describe, expect, it } from "vitest"
 import type { SystemPart } from "@opencode/ai"
-import { AGY_OVERLAY_TEXT } from "../agy-overlay"
+import { AGY_OVERLAY_TEXT, buildAgyOverlay } from "../agy-overlay"
 import { createPromptPolicy } from "../prompt-policy"
 import { applyPromptPolicy, toAcpSystemParts } from "./opencode-prompt-policy"
 
@@ -43,5 +43,45 @@ describe("applyPromptPolicy", () => {
     const system = [part("user/custom", "user/custom"), part("base")]
     applyPromptPolicy(system, policy)
     expect(system.map((p) => p.text)).toEqual(["user/custom", "base", AGY_OVERLAY_TEXT])
+  })
+
+  it("appends dynamic Mode A overlay from buildAgyOverlay without disturbing kept parts", () => {
+    const modeA = buildAgyOverlay({
+      bridgeActive: true,
+      subagentBridged: true,
+      exposedToolSummary: ["subagent", "worktree:*", "mcp-profiles:*"],
+    })
+    const policy = createPromptPolicy({ overlay: modeA })
+    const kept = part("base prompt", "workspace")
+    const dropped = part("codemode", "core/codemode")
+    const system = [dropped, kept]
+    applyPromptPolicy(system, policy)
+
+    expect(system).toHaveLength(2)
+    expect(system[0]!).toBe(kept)
+    expect(system[1]!.text).toBe(modeA)
+    expect(system[1]!.text).toContain('ServerName="opencode-tools"')
+    expect(system[1]!.text).toContain('ToolName="subagent"')
+    expect(system[1]!.text).toContain('<background-result kind="subagent">')
+    expect(system[1]!.text).toContain("worktree:*")
+    expect(system[1]!.text).toContain("mcp-profiles:*")
+    expect(system[1]!.text).not.toContain("desktop:*")
+    expect(system[1]!.text.length / 3.5).toBeLessThan(1200)
+  })
+
+  it("appends Mode B overlay matching AGY_OVERLAY_TEXT when subagent is not bridged", () => {
+    const modeB = buildAgyOverlay({ bridgeActive: false, subagentBridged: false })
+    expect(modeB).toBe(AGY_OVERLAY_TEXT)
+    const policy = createPromptPolicy({ overlay: modeB })
+    const system = [part("base")]
+    applyPromptPolicy(system, policy)
+
+    expect(system.map((p) => p.text)).toEqual(["base", AGY_OVERLAY_TEXT])
+    expect(system[1]!.text).not.toContain("opencode-tools")
+    expect(system[1]!.text).not.toMatch(/\bsubagent\b/)
+    expect(system[1]!.text).toContain("invoke_subagent")
+    expect(system[1]!.text).toContain("research")
+    expect(system[1]!.text).toContain("code-review")
+    expect(system[1]!.text.length / 3.5).toBeLessThan(1200)
   })
 })

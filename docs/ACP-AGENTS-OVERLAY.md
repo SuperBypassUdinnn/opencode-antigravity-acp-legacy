@@ -1,18 +1,20 @@
 # ACP Agents Overlay (agy)
 
-This document publishes the agy overlay text shipped to every `antigravity-acp` turn, the tool differences versus the native Antigravity provider, the question behaviour, the headless behaviour, and the SDD routing rule. The overlay text itself lives in `src/plugin/acp/agy-overlay.ts` (`AGY_OVERLAY_TEXT`) and is appended to the trimmed OpenCode system prompt on each new agy session.
+This document publishes the agy overlay text shipped to every `antigravity-acp` turn, the dynamic hybrid subagent modes, the tool differences versus the native Antigravity provider, the question behaviour, the headless behaviour, and the SDD routing rule. The overlay builder lives in `src/plugin/acp/agy-overlay.ts` (`buildAgyOverlay`) and its Mode B default is exported as `AGY_OVERLAY_TEXT` for compatibility with the `createPromptPolicy({ overlay })` context hook.
 
-## Overlay text
+## Overlay text (Mode B default)
+
+`buildAgyOverlay({ bridgeActive: false, subagentBridged: false })` (and bare `buildAgyOverlay()`) returns `AGY_OVERLAY_TEXT`:
 
 ```
 You are an ACP model hosted by OpenCode through the antigravity-acp provider.
-You are a worker, not an SDD controller: OpenCode drives the session. Do not
-attempt to switch modes, spawn subagents, or control the OpenCode conversation.
+You are a worker, not an SDD controller: OpenCode drives the session. Do not attempt SDD controller orchestration, do not spawn writer or implementer subagents, and do not switch OpenCode modes or directly control the OpenCode conversation flow.
+Permit invoke_subagent only for bounded read-only work: broad codebase research and parallel two-axis code-review (Standards + Spec).
 
 Available tools:
-- read_file: read a file from the workspace.
+- read_file: read a file from the workspace (always pass StartLine/EndLine when reading logs or large files).
 - write_file: write or edit a file in the workspace.
-- run_command: run a shell command in the workspace.
+- run_command: run a shell command in the workspace (wrap tests with test-gate; redirect verbose checks/builds to /tmp/opencode/<name>.log and print only exit code, line count, and compact error/summary lines).
 - call_mcp_tool: call an OpenCode MCP server. Pass ServerName (the MCP
   server name) and ToolName (the MCP tool name) in the call arguments.
 - ask_question: ask the user a question.
@@ -21,7 +23,14 @@ Questions arrive either as an OpenCode form presented by the host or as
 numbered text questions. Answer each question in the form it is given.
 ```
 
-The overlay is under 1,200 tokens so per-turn prompt overhead stays small. It is added by `createPromptPolicy({ overlay: AGY_OVERLAY_TEXT })` via the `context` hook registered with `providerID: "antigravity-acp"`. Unknown or user-authored OpenCode instruction parts are kept (fail-open trimming); only the observed OpenCode-only keys (`core/codemode`, `core/skill-guidance`, `core/reference-guidance`, `core/mcp-instructions`) are dropped.
+Every generated variant is well under 1,200 tokens so per-turn prompt overhead stays small. Unknown or user-authored OpenCode instruction parts are kept (fail-open trimming); only the observed OpenCode-only keys (`core/codemode`, `core/skill-guidance`, `core/reference-guidance`, `core/mcp-instructions`) are dropped.
+
+## Dynamic hybrid modes
+
+`buildAgyOverlay(options)` is evaluated dynamically in the `context` hook of `src/v2.ts` using live `sessionToolAPI.definitions()` filtered through `filterExposedTools` (failing closed to `AGY_OVERLAY_TEXT` when the bridge is inactive, on stock hosts, or on definition read errors). It accepts `{ bridgeActive?, subagentBridged?, exposedToolSummary? }`:
+
+- **Mode A (`subagentBridged: true`)**: directs agy to delegate subagent work (SDD implementation, code review, research) by default through `call_mcp_tool` with `ServerName="opencode-tools"`, `ToolName="subagent"`, and `Arguments { agent, description, prompt, sessionID? }`. The call returns immediately with status `running` and `sessionID`; completion arrives as `<background-result kind="subagent">` on a subsequent turn, and agy must never sleep, poll, or duplicate the child's work. `invoke_subagent` is permitted only when explicitly requested by the user. The overlay lists the deduplicated non-empty entries of `exposedToolSummary` on an `Exposed opencode-tools: ...` line, capped at 8 entries and 80 characters per entry with a `(+N more)` suffix so oversized summaries stay within the token budget.
+- **Mode B (default; `subagentBridged: false` or omitted, including when the bridge is active but `subagent` is not exposed)**: forbids SDD controller orchestration, writer or implementer subagents, mode switching, and direct control of the OpenCode conversation flow, while permitting `invoke_subagent` narrowly for bounded read-only work (`research` and parallel two-axis `code-review` with Standards + Spec). It never mentions `opencode-tools` or the bridged tool.
 
 ## Tool differences
 
@@ -33,7 +42,7 @@ The `antigravity-acp` model runs inside `agy`, not inside OpenCode. OpenCode-sid
 | OpenCode MCP servers | `call_mcp_tool` with `ServerName` and `ToolName` arguments |
 | Asking the user | `ask_question`, answered through an OpenCode form or numbered text |
 
-Only `question` is bridged to OpenCode; no other OpenCode tools are exposed to agy. On hosts exposing `ctx.session.toolPart`, completed edit-family calls carry `metadata.files[]` built from agy's ACP diff blocks as whole-file unified diffs so the TUI edit card renders inline; calls without usable diff blocks omit `metadata`. The model chosen in OpenCode is applied to the agy session via `session/set_model`; agy canonicalizes the echoed id (for example `gemini-4-hydrogen-high` is echoed as `gemini-4-hydrogen`).
+In Mode B (default), only `question` is bridged to OpenCode; no other OpenCode tools are exposed to agy. When `acp_tool_expose` is enabled with a non-empty allowlist on a host exposing `ctx.session.tool.{execute,definitions}`, allowlisted OpenCode tools and local capabilities are bridged through the loopback `opencode-tools` MCP proxy under the single-gate permission contract (Mode A). On hosts exposing `ctx.session.toolPart`, completed edit-family calls carry `metadata.files[]` built from agy's ACP diff blocks as whole-file unified diffs so the TUI edit card renders inline; calls without usable diff blocks omit `metadata`. The model chosen in OpenCode is applied to the agy session via `session/set_model`; agy canonicalizes the echoed id (for example `gemini-4-hydrogen-high` is echoed as `gemini-4-hydrogen`).
 
 ## Question behaviour
 
@@ -49,4 +58,4 @@ A non-interactive `opencode run` client cancels a pending question form instead 
 
 ## SDD routing rule
 
-An `antigravity-acp` model is a worker, not an SDD controller. SDD controller sessions stay on native models; implementer and reviewer subagents may use `antigravity-acp/*`. The overlay states this explicitly: "You are a worker, not an SDD controller: OpenCode drives the session. Do not attempt to switch modes, spawn subagents, or control the OpenCode conversation." The agy session stays in `default` mode; `session/set_mode` and `set_config_option` are never called, so every tool asks unless `acp_auto_approve: true` is explicitly enabled.
+An `antigravity-acp` model is a worker, not an SDD controller. SDD controller sessions stay on native models; implementer and reviewer subagents may use `antigravity-acp/*`. The Mode B overlay states this explicitly: "You are a worker, not an SDD controller: OpenCode drives the session. Do not attempt SDD controller orchestration, do not spawn writer or implementer subagents, and do not switch OpenCode modes or directly control the OpenCode conversation flow." When `subagent` is exposed through the host bridge, Mode A instead delegates subagent work to OpenCode's `subagent` tool over `opencode-tools` with the async `<background-result kind="subagent">` lifecycle. The agy session stays in `default` mode; `session/set_mode` and `set_config_option` are never called, so every tool asks unless `acp_auto_approve: true` is explicitly enabled.

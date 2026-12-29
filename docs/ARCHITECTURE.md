@@ -23,9 +23,10 @@ Every model request flows through `ProfileRequestRouter`, which reads the
 `x-opencode-session-id` header, binds an unmapped session to the current default
 profile, and dispatches to that profile's lazy ACP stack (`AcpTransport` +
 `AcpRuntime`). When `acp_tool_expose` is on with a non-empty allowlist,
-`resolvedMcpServers` appends a single `opencode-tools` bridge MCP server (the
-allowlist baked into its environment) to the resolved list before caching, so
-agy sessions see the bridged capabilities. Each profile runs `agy acp` with its
+`resolveLiveMcpServers` appends a single `opencode-tools` bridge MCP server (the
+allowlist baked into its environment) to each primary turn's live resolved list
+(auxiliary turns always receive `[]`), so agy sessions see current bridged
+capabilities. Each profile runs `agy acp` with its
 own `$HOME`, so two profiles never share credential state, runtime children,
 conversation mapping, health state, or auxiliary sessions.
 
@@ -43,7 +44,7 @@ src/
 └── plugin/
     ├── acp/
     │   ├── agent-presence.ts        # agy CLI presence/version probe
-    │   ├── agy-overlay.ts           # system prompt overlay text
+    │   ├── agy-overlay.ts           # dynamic hybrid subagent overlay builder (Modes A/B)
     │   ├── aux-guard.ts             # S7 auxiliary tool execution guard
     │   ├── catalog.ts               # static ACP model catalog (agy 1.6.0 verified)
     │   ├── child-registry.ts        # process-global cap on agy acp children
@@ -123,10 +124,12 @@ src/
     │   ├── strict-watch.ts    # Counter-only shim heartbeat watcher for strict mid-session failure diagnostics
     │   ├── shim-core.ts       # Pure PreToolUse/PostToolUse decisions plus heartbeat records
     │   └── shim.ts            # Executable shim entry: stdin JSON in, decision JSON out
-    ├── expose/                    # tool-exposure phase A: capability adapters, stdio MCP aggregator (entry-guarded, allowlist from env), bridge entry builder
+    ├── expose/                    # tool-exposure bridge: capability adapters, V1 allowlist matcher/presets/hard denylist, loopback LocalToolBridgeServer, stdio MCP aggregator (entry-guarded, allowlist from env), bridge entry builder
     │   ├── capabilities/          # CapabilityAdapter contract + gamepad-list JSONL client over the gamepadd socket; socket errors report "connect" pre-connect and "call" once connected
-    │   ├── aggregator.ts          # runAggregator: expose allowlisted capabilities as MCP tools over stdio
-    │   └── bridge.ts              # buildBridgeEntry: opencode-tools stdio descriptor with the allowlist baked into env
+    │   ├── allowlist.ts           # HARD_DENYLIST, ALLOWLIST_PRESETS (preset:coding, preset:gui, preset:v1), expandAllowlistTokens, isHardDenylisted, isToolAllowlisted, filterExposedTools
+    │   ├── host-server.ts         # LocalToolBridgeServer (127.0.0.1:0, bearer token), detectSessionToolAPI, createBridgedCallTracker
+    │   ├── aggregator.ts          # runAggregator: thin stdio proxy to LocalToolBridgeServer when ACP_TOOL_BRIDGE_URL/TOKEN are set, else local CAPABILITIES server
+    │   └── bridge.ts              # buildBridgeEntry: opencode-tools stdio descriptor injecting expanded non-denylisted allowlist and optional bridge env vars
     ├── settings-service.ts          # SettingsService (list/save/migrate)
     └── startup.ts                   # runStartup
 ```
@@ -221,16 +224,20 @@ includes serialized tool parts): restored legacy records without
 fingerprints without spurious forks, while fresh sessions commit `2`.
 
 Session residency is tracked per `AcpConnection` via `WeakMap` sets
-(`loadedSessions`, plus per-connection `appliedConfig`), rather than a single
-runtime-wide respawn boolean. Primary and auxiliary connections never share or
-clear each other's load or config state. On a respawned connection (or whenever
-another session ran first), every persisted session missing from that
-connection's `loadedSessions` runs `session/load` before `session/prompt`; a
-failed `session/load` removes the record under its namespaced `keyID` (not the
-bare OpenCode session id) before replaying fresh, and a `-32002` /
-`Session not found` rejection from `session/prompt` evicts that session id from
-the active connection's `loadedSessions` so the next turn reloads it instead of
-repeating a bare prompt.
+(`loadedSessions`, plus per-connection `appliedConfig` and
+`appliedMcpSignature`), rather than a single runtime-wide respawn boolean.
+Primary and auxiliary connections never share or clear each other's load,
+config, or MCP signature state. On a respawned connection (or whenever another
+session ran first), every persisted session missing from that connection's
+`loadedSessions` runs `session/load` with the live MCP server list before
+`session/prompt`; when a primary session is already loaded and its live MCP
+signature drifts from `appliedMcpSignature`, the runtime reloads it via
+in-process `session/load` with the live list (falling back to `replayFresh` on
+non-notice errors). A failed `session/load` removes the record under its
+namespaced `keyID` (not the bare OpenCode session id) before replaying fresh,
+and a `-32002` / `Session not found` rejection from `session/prompt` evicts
+that session id from the active connection's `loadedSessions` so the next turn
+reloads it instead of repeating a bare prompt.
 
 ### 7. Single-use permission replies
 
@@ -264,13 +271,57 @@ barrier timers and drains queued frames immediately.
 
 The mapping table emits the canonical TUI display names (`shell`, `read`,
 `write`, `edit`, `grep`, `glob`, `webfetch`, `websearch`, `subagent`,
-`todowrite`) and maps agy's PascalCase `rawInput` keys (`CommandLine`, `Path`,
-`Content`, `Pattern`, `Query`, `Url`, `Role`, `TypeName`, `Model`, `Action`)
-onto the canonical input keys each renderer reads, so specialized cards render
-instead of the generic fallback. Tool output joins both flat
-`{ type: "text", text }` chunks and agy's nested
-`{ type: "content", content: { type: "text", text } }` blocks; unmapped tools
-keep their own name with all input redacted.
+`todowrite`, `call_mcp_tool`, including agy aliases `view_file`,
+`write_to_file`, `replace_file_content`, `search_web`, and `read_url_content`),
+keeps agy-specific tools under their own names with only safe allowlisted
+fields (`manage_subagents`, `manage_task`, `schedule`, `define_subagent`,
+`send_message`, `list_resources`, `read_resource`, `run_workflow`, `swarm`;
+omitting raw `Input`, `Prompt`, `SystemPrompt`, `Message`, `Script`, `Args`,
+and `brief`), and maps agy's PascalCase `rawInput` keys (`CommandLine`, `Path`,
+`Content`, `Pattern`, `Query`, `Url`, `Role`, `TypeName`, `Model`, `Action`,
+`TaskId`, `ConversationIds`, `ServerName`, `ToolName`, `Arguments`) onto the
+canonical input keys each renderer reads, so specialized cards render instead
+of the generic fallback. For `call_mcp_tool`, `redactInput` preserves `server`,
+`tool`, and `arguments` while bounding oversized serialized `arguments` to
+2048 characters with an ellipsis and replacing unserializable values with a
+placeholder, so non-bridged MCP calls (such as `codegraph` or `memory`) keep
+meaningful display input without risking unbounded payloads. Tool output joins both flat `{ type: "text", text }` chunks and agy's nested
+`{ type: "content", content: { type: "text", text } }` blocks; when `content`
+is absent, `SseSynthesizer` forwards `rawOutput` (falling back to `output`) on
+`AcpToolCallObservation` and the tool-part gateway extracts text/content or
+bounded JSON (capped at 8192 characters) so tools that send `rawOutput` or
+`output` without `content` still render readable output. Live wire capture on
+`agy` 1.6.4 (2026-12-29) confirmed an upstream limitation where completed
+`tool_call_update` frames for `manage_task` and `search_web` arrive once with
+only `["sessionUpdate","toolCallId","name","args","status","kind","title","rawInput"]`
+(`content`, `rawOutput`, and `output` all absent), and `edit_file` arrives with
+a `{ type: "diff", path, newText, oldText }` content block plus `rawOutput: {}`
+and no text block; those cards therefore legitimately render `(no output)` in
+the text slot (while `edit_file` diffs still render through `metadata.files[]`).
+Unmapped tools keep their own name with all input redacted.
+
+When `createOpencodeToolPartGateway` is given `bridgedTools: { enabled: true,
+tracker? }`, `call_mcp_tool` observations targeting `opencode-tools`
+(`ServerName` or canonical `server`) for host tools (excluding direct local
+capabilities such as `gamepad-list`, which never publish a native OpenCode
+tool part) suppress duplicate cards because `ctx.session.tool.execute`
+publishes the native tool part: non-failure statuses (`in_progress`, `pending`,
+unknown, `completed`) return `true` with no `toolPart.start`/`complete` calls
+and no narration fallback, terminal `completed` consumes the corresponding
+`tracker` entry so later pre-bridge failures for the same tool name cannot
+match a stale record, and terminal failures (`failed`, `error`,
+`cancelled`/`canceled`) return `true` only when
+`tracker.consumeHandled(sessionID, toolName)` confirms the host bridge already
+received the call (pre-bridge failures with a missing tracker, empty inner tool
+name, or unmatched tracker entry still call `toolPart.fail`). Because agy may
+split a call across a full `tool_call` frame (name + rawInput) and sparse
+`tool_call_update` frames (only `toolCallId` + status), the gateway tracks
+bridged `toolCallId` -> inner tool name in a bounded per-gateway map (FIFO
+evicted at 256 entries) so sparse updates match the same call; terminal statuses
+clear the entry. When `bridgedTools` is absent or disabled, `opencode-tools`
+calls render normally; local capabilities, non-bridged MCP calls, and
+`read_file` observations for `<gemini-dir>/antigravity-cli/mcp/opencode-tools/*.json`
+always render normally.
 
 For completed edit-family tool calls (`diff: true` in `AGY_TO_NATIVE`), the
 tool-part gateway calls `buildDiffMetadata` to construct `metadata.files[]`
@@ -369,12 +420,17 @@ hosts exposing `ctx.session.toolPart` or a `-fork.<N>` version at or after
 without a timeout until the user replies or cancels, the event stream ends,
 `cancelAll` runs, or the plugin disposes. Stock OpenCode hosts without form
 event support report `formsAvailable: false` and fall back immediately to agy's
-numbered text question. `formWaitTimeoutMs` remains optional for tests. An
-ordinary user cancellation still answers `cancel` so agy skips the question
-tool. `ask_question` maps to the native `question` tool card in
+numbered text question. `formWaitTimeoutMs` remains optional for tests. An ordinary interactive user cancellation answers `cancel` and immediately
+sends a `session/cancel` JSON-RPC notification (`AcpConnection.cancelSession`)
+so agy stops the active turn; headless auto-cancels and other errors respond
+with a JSON-RPC error without sending `session/cancel`, so agy falls back to
+its numbered text question. `ask_question` maps to the native `question` tool card in
 `src/plugin/acp/tool-display.ts`, and accepted form replies pass
 `input.questions`, `metadata.answers`, and formatted `Q:/A:` fallback `output`
-from `opencode-form-gateway.ts` into `opencode-tool-part-gateway.ts`.
+from `opencode-form-gateway.ts` into `opencode-tool-part-gateway.ts`, using
+`field.description ?? field.title ?? field.key` for both pending `peekQuestions`
+and settled `consumeAnswer` cards so full question text is shown instead of
+short tab headers.
 `update_steps` maps to the native `todowrite` card, normalizing `steps`
 (array or JSON string) to `{ todos: [{ content, status }] }` with ASCII
 checklist fallback output.
@@ -384,6 +440,12 @@ Interactive questions map agy's `requestedSchema` to OpenCode form fields in
 become option fields, and a plain string companion property keyed
 `<question>_other` is folded into its options field as the inline custom row
 (`custom: true`) so the write-in answer stays on the same question screen.
+Schema `description` values are preserved on mapped fields. Short non-question
+titles (non-empty, at most 24 characters, no `?`) stay unchanged (preserving
+any separate `description`); otherwise, when a title or description is present,
+the full question text (original title if present, else description) is placed
+in `field.description` and the visible field receives a sequential short tab
+header (`Q1`, `Q2`, ...) without counting folded `<question>_other` companions.
 `mapFormAnswer` routes an option selection back under the question key and
 custom text back to `<question>_other`, matching agy's requested schema.
 
@@ -445,7 +507,17 @@ throws, and a failed append or an unusable directory is dropped silently.
 
 ### 16. Invariant guardrails (tool exposure)
 
-`src/plugin/expose/**` performs no permission handling and registers no native inference surface (`ctx.tool.transform`, `ctx.aisdk`, provider-stream hooks); `session/request_permission` is handled only through the gateway in `src/plugin/acp/runtime.ts`, `AUX_PERMISSIONS_DENY` covers `mcp(*)` for auxiliary sessions, and the aggregator error path fails with a bounded CapabilityError instead of hanging (the I6 guardrail asserts a 9-14 s window under a 15 s vitest timeout).
+`src/plugin/expose/**` performs no permission handling and registers no native inference surface (`ctx.tool.transform`, `ctx.aisdk`, provider-stream hooks); `session/request_permission` is handled only through the gateway in `src/plugin/acp/runtime.ts`, `AUX_PERMISSIONS_DENY` covers `mcp(*)` for auxiliary sessions, and the aggregator error path fails with a bounded CapabilityError instead of hanging (the I6 guardrail asserts a 9-14 s window under a 15 s vitest timeout). V1 allowlist matching (`src/plugin/expose/allowlist.ts`) enforces empty-list fail-closed exposure (I3), supports exact ids/unambiguous names, `<namespace>:*` wildcards, and presets (`preset:coding`, `preset:gui`, `preset:v1`), ignores uninstalled entries silently, and applies a non-overridable hard denylist (`read`, `write`, `edit`, `patch`, `shell`, `grep`, `glob`, `question`, `todowrite`, `execute`, `file_diff`, `cancel`) blocking core built-in and loop tools even when explicitly listed or matched by wildcard/preset (I1/I2).
+
+Loopback host bridge (`src/plugin/expose/host-server.ts`): `detectSessionToolAPI(session)` fails closed unless `session.tool.execute` and `session.tool.definitions` are both functions. `startLocalToolBridgeServer` binds `127.0.0.1:0` with a 256-bit random hex bearer token verified via `timingSafeEqual` (401 on missing/wrong/wrong-length tokens, 404 on unknown paths, 405 on wrong methods) and never logs tokens, tool arguments, or payloads. `GET /tools/list` returns `{ tools }` filtered by `filterExposedTools`, enriches `subagent` with non-primary/non-hidden entries from `listAgents`, and appends explicitly allowlisted `CAPABILITIES` entries. `POST /tools/call` enforces a 2 MiB JSON body cap (413/400), resolves `meta["antigravity.google/conversation_id"]` across live profile stacks via `ProfileRuntimeManager.resolveSessionContext` and `AcpRuntime.resolveSessionContext` (tracking auxiliary sessions in `auxAgySessionIds`, cleared with `agyToOpenCodeSession` on invalidation/disposal), rejects missing/unknown/auxiliary sessions and non-allowlisted/denylisted tools with 403, executes local capabilities directly, or marks the bounded per-session FIFO `BridgedCallTracker` (cap 64) before calling `sessionTool.execute` and mapping completed/error/thrown outcomes to MCP `{ content, isError }`.
+
+Stdio thin proxy (`src/plugin/expose/aggregator.ts` and `src/plugin/expose/bridge.ts`): when both `bridgeUrl` and `bridgeToken` are non-empty, `buildBridgeEntry({ allowlist, bridgeUrl?, bridgeToken? })` expands allowlist tokens via `expandAllowlistTokens`, strips `HARD_DENYLIST` entries, returns `null` if nothing remains, and otherwise emits `opencode-tools` with `ACP_TOOL_EXPOSE_ALLOWLIST`, `ACP_TOOL_BRIDGE_URL`, and `ACP_TOOL_BRIDGE_TOKEN`. When either credential is absent or empty (stock host or partial config), `buildBridgeEntry` fails closed to local-only `normalizeAllowlist` (so presets and OpenCode tool tokens return `null`, while explicit `gamepad-list` still builds a standalone descriptor). In proxy mode (`ACP_TOOL_BRIDGE_URL` and `ACP_TOOL_BRIDGE_TOKEN` both non-empty in `runAggregator` or passed to `createAggregator`), `tools/list` sends `GET <bridgeUrl>/tools/list` with `Authorization: Bearer <token>` (normalizing trailing slashes and failing closed to `{ tools: [] }` on HTTP/network/parse errors) and `tools/call` forwards `{ name, arguments, meta: params._meta }` to `POST <bridgeUrl>/tools/call` (returning `{ content: [{ type: "text", text }], isError: true }` on HTTP/network/parse errors without crashing the stdio loop or logging tokens/URLs/payloads). `server/discover` continues returning JSON-RPC `-32601` and `initialize` reports `2025-11-25`.
+
+Single-gate ACP-hop auto-allow (`src/plugin/acp/runtime.ts` and `src/plugin/acp/transport.ts`): `toolExposure` on `AcpTransportConfig` and `AcpRuntimeOptions` accepts `{ enabled, allowlist, bridgeUrl?, bridgeToken?, isToolPermitted? }`. `maybeAppendBridge` forwards `bridgeUrl` and `bridgeToken` into `buildBridgeEntry` and logs only counts and `bridgeActive` (never tokens, URLs, or allowlist entries). In `handleServerRequest` (`session/request_permission`), the runtime immediately selects `allow_once` via `selectPermissionOption(request.options, "allow")` without calling `permission.request` or recording an entry in `pendingPermissions` only when all five conditions hold: (1) the session is primary (not in `auxAgySessionIds`; auxiliary connections cancel unconditionally), (2) `toolExposure.enabled === true` with non-empty trimmed `bridgeUrl` and `bridgeToken` and a non-null `buildBridgeEntry`, (3) `request.toolName === "call_mcp_tool"` with `args.ServerName === "opencode-tools"` and a non-empty unpadded string `args.ToolName`, (4) the inner `ToolName` is outside `HARD_DENYLIST` (defense-in-depth regardless of allowlist or hook) and passes `isToolPermitted(toolName)` when provided (throwing fails closed) or `isToolAllowlisted({ id, name }, allowlist)` by default, and (5) a selectable `allow_once` option is offered (otherwise failing closed to `permission.request`). All other MCP servers, built-in tools, inactive or partial bridge configs, and non-permitted/denylisted calls remain gated through `permission.request`, preserving target-binding mutation cancellation.
+
+Live MCP catalog and dynamic per-turn reload (`src/plugin/acp/host/opencode-mcp-catalog.ts` and `src/plugin/acp/runtime.ts`): `createOpencodeMcpCatalog` matches OpenCode v2 status entries (`{ name, status: { status } }`) by `name` (never bleeding a named entry onto an omitted server at the same index), honors `config.disabled === true` even when status is unavailable, and retains compatibility with legacy flat positional status shapes. `AcpRuntime` resolves live MCP servers per primary turn via `resolveLiveMcpServers` instead of caching per connection, passes `[]` on every auxiliary turn without calling `mcp.list()` or injecting `opencode-tools`, tracks `appliedMcpSignature` per `(AcpConnection, agySessionId)`, passes live servers on cold `session/load`, and reloads already-loaded primary sessions via in-process `session/load` on signature drift (falling back to `replayFresh` on non-notice errors; probed on `agy` 1.6.4 with an isolated `--gemini-dir`: server addition initializes in-place without restarting `agy`, while billed `tools/call` and server removal detachment remain unverified).
+
+Plugin setup wiring (`src/v2.ts` and `src/plugin/doctor.ts`): `setup(ctx)` registers `ctx.mcp.transform` once and caches the latest editor entries across repeated `acpMcp.list()` calls (disposing all registrations on `cleanup()`). It feature-detects `ctx.session.tool.{execute,definitions}` via `detectSessionToolAPI(ctx.session)`, creates one `BridgedCallTracker`, and starts a single loopback `LocalToolBridgeServer` per setup when `acp_tool_expose` is true, the allowlist is non-empty, and `sessionToolAPI` is present (`bridgeServer.close()` runs during `cleanup()`). The bridge credentials and a synchronous `isToolPermitted` callback (backed by cached exposed ids plus `isToolAllowlisted` and non-overridable `isHardDenylisted`) are forwarded into `acpTransportConfig.toolExposure` and passed through `ProfileRuntimeManager.createStack` into each stack's `AcpRuntime`; `bridgedTools: { enabled: bridgeServer !== undefined, tracker: bridgedCalls }` is passed into `createOpencodeToolPartGateway` to suppress duplicate `call_mcp_tool` cards; and the `context` hook refreshes exposed tool ids and selects Mode A or Mode B dynamically via `buildAgyOverlay` (failing closed to `AGY_OVERLAY_TEXT` on stock hosts or definition read errors). `collectDoctorReport` exposes `hostToolExecuteSupported`, active `presets`, and a stock-host diagnostic notice when OpenCode tool allowlist entries are configured without `ctx.session.tool`.
 
 ### 17. Shadow subagent sessions (option 3b)
 
