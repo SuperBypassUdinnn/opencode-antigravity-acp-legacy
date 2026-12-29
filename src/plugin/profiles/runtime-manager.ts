@@ -320,6 +320,7 @@ export class ProfileRuntimeManager {
       deid: activation?.transformOutbound,
       inboundTransform: activation?.transformInbound,
       postTurn: activation?.postTurn,
+      toolExposure: config.toolExposure,
       // Bench this profile when the runtime surfaces a benching notice. The
       // health store persists it so the bench survives restarts and disposal.
       onNotice: (notice: AcpNotice): void => {

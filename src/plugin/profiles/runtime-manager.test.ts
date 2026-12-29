@@ -10,7 +10,7 @@ import type { AcpTransportConfig } from "../acp/transport"
 import { AcpTransport } from "../acp/transport"
 import type { AcpRuntime } from "../acp/runtime"
 import { createFakeAgy } from "../acp/testing/fake-agy"
-import type { SpawnAcpProcess } from "../acp/connection"
+import { AcpConnection, type SpawnAcpProcess } from "../acp/connection"
 import { ChildRegistry } from "../acp/child-registry"
 import { createOpencodeSessionStore } from "../acp/host/opencode-session-store"
 import { buildProfileEnvironment, S1_BLOCKED_ENV_VARIABLES } from "./dotfiles"
@@ -498,6 +498,50 @@ describe("ProfileRuntimeManager resolveSessionContext", () => {
 
     await manager.dispose()
     expect(manager.resolveSessionContext("agy_primary")).toBeUndefined()
+  })
+
+  it("forwards toolExposure credentials into the stack AcpRuntime so opencode-tools is injected on session/new", async () => {
+    const bridgeUrl = "http://127.0.0.1:43210"
+    const bridgeToken = "secret-manager-token"
+    const isToolPermitted = vi.fn(() => true)
+    const { manager, spawnedFakes } = makeManager({
+      transportConfig: {
+        toolExposure: {
+          enabled: true,
+          allowlist: ["preset:v1"],
+          bridgeUrl,
+          bridgeToken,
+          isToolPermitted,
+        },
+      },
+    })
+    const newSessionSpy = vi.spyOn(AcpConnection.prototype, "newSession")
+    try {
+      const stack = manager.getStack(stackInfo("alpha", "/state/profiles/alpha/home"))
+      const handle = await stack.runtime.startTurn(
+        {
+          key: { kind: "primary", openCodeSessionID: "ses_mgr_expose" },
+          modelId: "gemini-4-neon-high",
+          contents: [{ role: "user", parts: [{ text: "hello" }] }],
+        },
+        { onUpdate: () => undefined },
+      )
+      await handle.done
+      expect(newSessionSpy).toHaveBeenCalledTimes(1)
+      const mcpServers = (newSessionSpy.mock.calls[0]?.[2] ?? []) as Array<{
+        name: string
+        env?: Array<{ name: string; value: string }>
+      }>
+      const bridge = mcpServers.find((server) => server.name === "opencode-tools")
+      expect(bridge).toBeDefined()
+      const env = new Map((bridge?.env ?? []).map((entry) => [entry.name, entry.value]))
+      expect(env.get("ACP_TOOL_BRIDGE_URL")).toBe(bridgeUrl)
+      expect(env.get("ACP_TOOL_BRIDGE_TOKEN")).toBe(bridgeToken)
+      expect(spawnedFakes.length).toBeGreaterThan(0)
+    } finally {
+      newSessionSpy.mockRestore()
+      await manager.dispose()
+    }
   })
 })
 
