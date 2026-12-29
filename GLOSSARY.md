@@ -23,8 +23,28 @@ isolated `agy acp` children. _Avoid_ "account" for the profile concept.
 **Bench**: A persisted health state that blocks a profile from serving
 requests until an explicit `retry after review`. _Avoid_ "ban" or "disable".
 
-**Auxiliary session**: An isolated agy session for `title`, `compaction`, or
-`generate` that never executes tools. _Avoid_ "side session".
+**Auxiliary session**: An isolated agy session for `title`, `generate`, or
+fallback/override `compaction` that never executes tools. _Avoid_ "side session".
+
+**Compaction strategy**: The `acp_compaction_strategy` setting controlling
+where eligible compaction requests run: `"in-place"` (default) reuses the warm
+loaded primary `agy` session with three-layer tool-free gating and automatic
+fallback to an isolated auxiliary session; `"aux"` always uses the isolated
+auxiliary session. `acp_aux_requests = "skip"` rejects all compaction requests
+locally regardless of strategy.
+
+**In-place compaction**: Running an eligible `compaction` turn directly on the
+warm loaded primary `agy` session so Gemini prompt caching and internal
+tool-output history stay intact. Tracked as `PendingInPlaceCompaction` until
+the next primary turn commits a new `<conversation-checkpoint>` or rolls back.
+Guarded by `IN_PLACE_NO_TOOLS_NOTE`, deny-all permission/elicitation replies,
+and a `tool_call` tripwire.
+
+**Reverse-fork snapshot**: A frozen copy of an active `agy` session captured
+via `session/fork` while keeping the original warm session active so Gemini
+prompt cache reads are not reset. Used both for revert checkpoints and as the
+`preSnapshotID` rollback point before an in-place compaction prompt. _Avoid_
+calling the snapshot the active branch.
 
 **Session map**: The plugin-side record binding an OpenCode session to an agy
 session and its delivered prefix fingerprints. _Avoid_ "cache" for this
