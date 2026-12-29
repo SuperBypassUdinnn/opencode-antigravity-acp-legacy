@@ -50,9 +50,14 @@ import { AcpConnection, type AcpConnectionOptions } from "./connection"
 import type { SpawnAcpProcess } from "./connection"
 import {
   AcpSessionMap,
+  AGY_MAX_PROMPT_BYTES,
+  COMPACTION_CHECKPOINT_TAG,
   fingerprintForVersion,
   geminiPartsToAcpBlocks,
   isCompactionCheckpoint,
+  MAX_PREFIX_CHUNKS,
+  planChunkedPrefix,
+  totalTextBytes,
 } from "./session-map"
 import type { AcpSessionCheckpoint, FingerprintVersion, GeminiContent, TurnPlan } from "./session-map"
 import { estimatePromptTokens } from "./turn-usage"
@@ -111,6 +116,10 @@ export const REPLAY_TIMEOUT_MS = 60_000
  * invoke any tools (layer 1 of the three-layer tool-free guardrail).
  */
 export const IN_PLACE_NO_TOOLS_NOTE = "Respond directly from the conversation above. Do not call any tools."
+
+function chunkAckFooter(index: number, total: number): string {
+  return `\n\n[Context chunk ${index}/${total} for the upcoming request. Do not call any tools and do not answer or summarize yet. Reply only: ACK]`
+}
 
 function isBenchingNoticeKind(kind: AcpNoticeKind): boolean {
   return kind === "tos_disabled" || kind === "verification_required" || kind === "license_required"
@@ -1173,6 +1182,7 @@ export class AcpRuntime {
     let sessionId: string
     let newDeltaModelId = ""
     let promptBlocks = plan.promptBlocks
+    let prefixChunks: ReturnType<typeof geminiPartsToAcpBlocks>[] = []
     let committed = false
     let nextAgySessionId: string | undefined
     let nextCheckpoints: AcpSessionCheckpoint[] | undefined = priorMapped?.checkpoints
@@ -1266,11 +1276,12 @@ export class AcpRuntime {
       }
       // Commit only the delivered prefix (the replayed transcript). The
       // current message is committed in commitTurn once the prompt settles.
-      this.sessionMap.commitFresh(key, info.sessionId, info.models.currentModelId, deidTurn.contents.slice(0, -1), {
+      const effectiveModelId = input.modelId || info.models.currentModelId
+      this.sessionMap.commitFresh(key, info.sessionId, effectiveModelId, deidTurn.contents.slice(0, -1), {
         checkpoints: nextCheckpoints,
         pendingPruneSessionIDs: nextPendingPrune,
       })
-      return { sessionId: info.sessionId, modelId: info.models.currentModelId }
+      return { sessionId: info.sessionId, modelId: effectiveModelId }
     }
 
     const trimCheckpoints = (list: AcpSessionCheckpoint[]): AcpSessionCheckpoint[] => {
@@ -1366,6 +1377,7 @@ export class AcpRuntime {
             )
             await conn.setModel(sessionId, input.modelId, availableModels)
             await this.applyTurnConfig(conn, sessionId, input)
+            newDeltaModelId = input.modelId || newDeltaModelId
             this.onDiagnostic("debug", "ACP: restored revert checkpoint", {
               checkpointID: cp.agySessionID,
               activeSessionID: sessionId,
@@ -1417,7 +1429,7 @@ export class AcpRuntime {
           mcpServers,
         )
         sessionId = info.sessionId
-        newDeltaModelId = info.models.currentModelId
+        newDeltaModelId = input.modelId || info.models.currentModelId
         await conn.setModel(sessionId, input.modelId, info.models.availableModels)
         await this.applyTurnConfig(conn, sessionId, input)
       } else {
@@ -1427,6 +1439,9 @@ export class AcpRuntime {
         const mcpDrifted = primary && alreadyLoaded && appliedSig !== liveMcpSig
         if (mapped && alreadyLoaded && !mcpDrifted) {
           sessionId = mapped.agySessionId
+          if (input.modelId !== mapped.modelId) {
+            await conn.setModel(sessionId, input.modelId)
+          }
           await this.applyTurnConfig(conn, sessionId, input)
         } else if (mapped) {
           // Probe verdict (agy 1.6.4, isolated --gemini-dir, unbilled):
@@ -1484,7 +1499,7 @@ export class AcpRuntime {
             this.recordAppliedMcpSignature(conn, sessionId, liveMcpSig)
             await conn.setModel(sessionId, input.modelId, info.models.availableModels)
             await this.applyTurnConfig(conn, sessionId, input)
-            newDeltaModelId = info.models.currentModelId
+            newDeltaModelId = input.modelId || info.models.currentModelId
           } catch (err) {
             // An identity-level notice (tos, verification, auth) carried by
             // session/load is surfaced to the caller via enrichTurnFailure;
@@ -1517,7 +1532,7 @@ export class AcpRuntime {
             sessionId = info.sessionId
             await conn.setModel(sessionId, input.modelId, info.models.availableModels)
             await this.applyTurnConfig(conn, sessionId, input)
-            newDeltaModelId = info.models.currentModelId
+            newDeltaModelId = input.modelId || info.models.currentModelId
             if (deidTurn.contents.length > 0) {
               // Register session routing before replay starts so permission/tool
               // callbacks emitted by agy during replay resolve the OpenCode session.
@@ -1558,7 +1573,7 @@ export class AcpRuntime {
             // Commit only the delivered prefix (the replayed transcript). The
             // current message is committed in commitTurn once the prompt
             // settles, so a failed load/replay leaves the mapping unchanged.
-            this.sessionMap.commitFresh(key, sessionId, info.models.currentModelId, deidTurn.contents.slice(0, -1), {
+            this.sessionMap.commitFresh(key, sessionId, input.modelId || info.models.currentModelId, deidTurn.contents.slice(0, -1), {
               checkpoints: nextCheckpoints,
               pendingPruneSessionIDs: nextPendingPrune,
             })
@@ -1575,7 +1590,7 @@ export class AcpRuntime {
           sessionId = info.sessionId
           await conn.setModel(sessionId, input.modelId, info.models.availableModels)
           await this.applyTurnConfig(conn, sessionId, input)
-          newDeltaModelId = info.models.currentModelId
+          newDeltaModelId = input.modelId || info.models.currentModelId
         }
 
         // Proactive user-turn checkpointing (Option B, reverse-fork snapshot):
@@ -1658,6 +1673,57 @@ export class AcpRuntime {
       await this.auxiliaryTools.prepare({ conn, sessionId, profile: input.profile })
     }
 
+    // Guard fresh establishment turns (freshCompaction or unmapped delta, e.g.
+    // cold auxiliary compaction) against agy's ~190 KB `<USER_REQUEST>` tail
+    // truncation by sending oversized history in bounded ACK chunks and keeping
+    // the final message (instruction or latest user prompt) isolated intact.
+    if (
+      (plan.kind === "freshCompaction" || (plan.kind === "delta" && priorMapped === undefined)) &&
+      deidTurn.contents.length >= 2 &&
+      totalTextBytes(promptBlocks) > AGY_MAX_PROMPT_BYTES
+    ) {
+      const first = deidTurn.contents[0]
+      const last = deidTurn.contents[deidTurn.contents.length - 1]
+      if (last !== undefined) {
+        const prefixBlocks = geminiPartsToAcpBlocks(
+          deidTurn.contents.slice(0, -1).flatMap((content) => content.parts),
+        )
+        const plannedChunks = planChunkedPrefix(prefixBlocks, {
+          maxChunkBytes: AGY_MAX_PROMPT_BYTES - 256,
+          maxChunks: MAX_PREFIX_CHUNKS,
+          preserveHead: first !== undefined && isCompactionCheckpoint(first),
+        })
+        prefixChunks = plannedChunks.chunks
+        promptBlocks = geminiPartsToAcpBlocks(last.parts)
+        if (plannedChunks.omittedChunks > 0) {
+          this.onDiagnostic(
+            "warn",
+            "ACP: omitted older middle context chunks to stay within agy per-prompt ceiling",
+            {
+              openCodeSessionID: input.key.openCodeSessionID,
+              isAux: !primary,
+              keptChunks: plannedChunks.chunks.length,
+              omittedChunks: plannedChunks.omittedChunks,
+              omittedBytes: plannedChunks.omittedBytes,
+            },
+          )
+        }
+        const finalBytes = totalTextBytes(promptBlocks)
+        if (finalBytes > AGY_MAX_PROMPT_BYTES) {
+          this.onDiagnostic(
+            "warn",
+            "ACP: final prompt turn exceeds agy per-prompt byte limit",
+            {
+              openCodeSessionID: input.key.openCodeSessionID,
+              isAux: !primary,
+              finalBytes,
+              limitBytes: AGY_MAX_PROMPT_BYTES,
+            },
+          )
+        }
+      }
+    }
+
     this.beginActivity()
     this.headlessByAgySession.set(sessionId, input.headless === true)
     const sendCancel = this.createCancelSender(conn, sessionId)
@@ -1674,6 +1740,25 @@ export class AcpRuntime {
     let failure: Error | null = null
     const promptPromise = (async (): Promise<AcpTurnResult> => {
       try {
+        for (let i = 0; i < prefixChunks.length; i++) {
+          if (input.signal?.aborted) {
+            throw createAbortError()
+          }
+          const chunk = prefixChunks[i]
+          if (chunk === undefined || chunk.length === 0) continue
+          const chunkBlocks = [
+            ...chunk,
+            { type: "text" as const, text: chunkAckFooter(i + 1, prefixChunks.length) },
+          ]
+          await conn.prompt(sessionId, chunkBlocks, (update) => {
+            if (failure !== null) return
+            const inspected = this.inspectUpdateNotice(update)
+            if (inspected !== null) {
+              failure = inspected.error
+            }
+          })
+          if (failure !== null) throw failure
+        }
         const result = await conn.prompt(sessionId, promptBlocks, (update) => {
           if (failure !== null) return
           // Approval target binding: while a permission request is pending for
@@ -1825,6 +1910,7 @@ export class AcpRuntime {
         const sentCount = (plan as { sentCount: number }).sentCount
         this.sessionMap.commitDelta(key, mapped, contents.slice(sentCount), {
           ...(nextAgySessionId !== undefined ? { agySessionId: nextAgySessionId } : {}),
+          ...(input.modelId ? { modelId: input.modelId } : {}),
           ...nextState,
         })
       } else {
@@ -2024,15 +2110,23 @@ export class AcpRuntime {
     auxQueueKey: string,
     isCancelled: () => boolean,
   ): Promise<InPlaceCompactionDispatch | null> {
-    const conn = this.connection
-    if (conn === null || !conn.isAlive()) return null
-
     const openCodeSessionID = input.key.openCodeSessionID
+    const logIneligible = (reason: string, extra?: Record<string, unknown>): null => {
+      this.onDiagnostic("debug", "ACP: in-place compaction ineligible; falling back to aux", {
+        openCodeSessionID,
+        reason,
+        ...extra,
+      })
+      return null
+    }
+    const conn = this.connection
+    if (conn === null || !conn.isAlive()) return logIneligible("connection_unavailable")
+
     const primaryKeyID = sessionKeyId({ kind: "primary", openCodeSessionID })
     let mapped = this.sessionMap.get(primaryKeyID)
     if (mapped === undefined) {
       const record = await this.store.load(primaryKeyID).catch(() => undefined)
-      if (record === undefined) return null
+      if (record === undefined) return logIneligible("no_primary_mapping")
       mapped = {
         agySessionId: record.agySessionID,
         modelId: record.modelID,
@@ -2046,8 +2140,16 @@ export class AcpRuntime {
           : {}),
       }
     }
-    if (!this.loadedSet(conn).has(mapped.agySessionId)) return null
-    if (input.modelId !== mapped.modelId) return null
+    if (!this.loadedSet(conn).has(mapped.agySessionId)) {
+      return logIneligible("not_loaded", { agySessionID: mapped.agySessionId })
+    }
+    if (input.modelId !== mapped.modelId) {
+      return logIneligible("model_mismatch", {
+        agySessionID: mapped.agySessionId,
+        requestedModelID: input.modelId,
+        mappedModelID: mapped.modelId,
+      })
+    }
 
     const filteredContents = filterReasoningParts(input.contents)
     const deidTurn: { systemPrompt: string | undefined; contents: GeminiContent[] } = this.deid
@@ -2055,7 +2157,9 @@ export class AcpRuntime {
       : { systemPrompt: input.systemPrompt, contents: filteredContents }
 
     const last = deidTurn.contents[deidTurn.contents.length - 1]
-    if (last === undefined || last.role !== "user") return null
+    if (last === undefined || last.role !== "user") {
+      return logIneligible("last_not_user", { agySessionID: mapped.agySessionId })
+    }
 
     const pending = this.pendingInPlaceCompactions.get(openCodeSessionID)
     const isNudge =
@@ -2063,11 +2167,27 @@ export class AcpRuntime {
       pending.agySessionID === mapped.agySessionId &&
       pending.modelID === input.modelId
     if (!isNudge) {
-      if (pending !== undefined) return null
+      if (pending !== undefined) {
+        return logIneligible("pending_mismatch", {
+          agySessionID: mapped.agySessionId,
+          pendingAgySessionID: pending.agySessionID,
+          pendingModelID: pending.modelID,
+        })
+      }
       const first = deidTurn.contents[0]
-      if (deidTurn.contents.length < 2 || first === undefined) return null
+      if (deidTurn.contents.length < 2 || first === undefined) {
+        return logIneligible("transcript_too_short", {
+          agySessionID: mapped.agySessionId,
+          contentsCount: deidTurn.contents.length,
+        })
+      }
       const fp = fingerprintForVersion(mapped.fingerprintVersion)
-      if (mapped.fingerprints.length === 0 || fp(first) !== mapped.fingerprints[0]) return null
+      if (mapped.fingerprints.length === 0 || fp(first) !== mapped.fingerprints[0]) {
+        return logIneligible("first_fingerprint_mismatch", {
+          agySessionID: mapped.agySessionId,
+          mappedFingerprints: mapped.fingerprints.length,
+        })
+      }
     }
 
     const sessionCwd = input.cwd !== undefined && input.cwd.length > 0 ? input.cwd : this.cwd
@@ -2468,9 +2588,32 @@ export class AcpRuntime {
     this.activeCancelByQueueKey.set(queueKey, sendCancel)
     let timer: ReturnType<typeof setTimeout> | undefined
     let onAbort: (() => void) | undefined
+    const firstBlock = blocks[0]
+    const plannedChunks = planChunkedPrefix(blocks, {
+      maxChunkBytes: AGY_MAX_PROMPT_BYTES - 256,
+      maxChunks: MAX_PREFIX_CHUNKS,
+      preserveHead:
+        firstBlock !== undefined &&
+        firstBlock.type === "text" &&
+        firstBlock.text.trimStart().startsWith(COMPACTION_CHECKPOINT_TAG),
+    })
+    const replayChunks = plannedChunks.chunks.length > 0 ? plannedChunks.chunks : [blocks]
     try {
       await Promise.race([
-        conn.prompt(sessionId, blocks, onUpdate),
+        (async () => {
+          for (let i = 0; i < replayChunks.length; i++) {
+            if (signal?.aborted) {
+              throw createAbortError("ACP replay aborted")
+            }
+            const chunk = replayChunks[i]
+            if (chunk === undefined || chunk.length === 0) continue
+            const chunkBlocks =
+              replayChunks.length > 1
+                ? [...chunk, { type: "text" as const, text: chunkAckFooter(i + 1, replayChunks.length) }]
+                : chunk
+            await conn.prompt(sessionId, chunkBlocks, onUpdate)
+          }
+        })(),
         new Promise<never>((_resolve, reject) => {
           timer = setTimeout(() => {
             sendCancel()

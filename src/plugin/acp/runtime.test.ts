@@ -5024,5 +5024,170 @@ describe("AcpRuntime warm in-place compaction", () => {
       promptSpy.mockRestore()
     }
   })
+
+  it("persists requested non-default modelId (not pre-setModel currentModelId) so warm in-place compaction succeeds", async () => {
+    const uuidPrimary = "8a000000-0000-4000-8000-000000000001"
+    const uuidSnap = "8a000000-0000-4000-8000-000000000002"
+    const nonDefaultModel = "gemini-helium-high"
+    const newSpy = vi.spyOn(AcpConnection.prototype, "newSession").mockResolvedValue({
+      sessionId: uuidPrimary,
+      // Simulate agy returning its default model before session/set_model is applied.
+      models: { currentModelId: "gemini-4-neon-high", availableModels: [] },
+    })
+    const setModelSpy = vi.spyOn(AcpConnection.prototype, "setModel").mockResolvedValue()
+    const forkSpy = vi.spyOn(AcpConnection.prototype, "forkSession").mockResolvedValue({
+      sessionId: uuidSnap,
+      models: { currentModelId: "gemini-4-neon-high", availableModels: [] },
+    })
+    const promptSpy = vi.spyOn(AcpConnection.prototype, "prompt").mockResolvedValue({ stopReason: "end_turn" })
+    const { runtime, spawned, data } = makeHarness()
+    try {
+      await (await runtime.startTurn({ key: primaryKey, modelId: nonDefaultModel, contents: [u1] }, sink)).done
+      expect(setModelSpy).toHaveBeenCalledWith(uuidPrimary, nonDefaultModel, [])
+      expect(data.get(primaryKeyID)?.modelID).toBe(nonDefaultModel)
+
+      const compactOutcome = await (
+        await runtime.startTurn({ key: compactionKey, modelId: nonDefaultModel, contents: [u1, a1, compactPrompt] }, sink)
+      ).done
+      expect(spawned).toHaveLength(1)
+      expect(forkSpy).toHaveBeenCalledTimes(1)
+      expect(compactOutcome.sessionId).toBe(uuidPrimary)
+    } finally {
+      await runtime.dispose()
+      newSpy.mockRestore()
+      setModelSpy.mockRestore()
+      forkSpy.mockRestore()
+      promptSpy.mockRestore()
+    }
+  })
+
+  it("re-applies setModel and updates mapped modelId on alreadyLoaded delta when user switches models", async () => {
+    const uuidPrimary = "8b000000-0000-4000-8000-000000000001"
+    const uuidSnap = "8b000000-0000-4000-8000-000000000002"
+    const switchedModel = "gemini-helium-high"
+    const newSpy = vi.spyOn(AcpConnection.prototype, "newSession").mockResolvedValue({
+      sessionId: uuidPrimary,
+      models: { currentModelId: modelId, availableModels: [] },
+    })
+    const setModelSpy = vi.spyOn(AcpConnection.prototype, "setModel").mockResolvedValue()
+    const forkSpy = vi.spyOn(AcpConnection.prototype, "forkSession").mockResolvedValue({
+      sessionId: uuidSnap,
+      models: { currentModelId: modelId, availableModels: [] },
+    })
+    const promptSpy = vi.spyOn(AcpConnection.prototype, "prompt").mockResolvedValue({ stopReason: "end_turn" })
+    const { runtime, spawned, data } = makeHarness()
+    try {
+      await (await runtime.startTurn({ key: primaryKey, modelId, contents: [u1] }, sink)).done
+      expect(data.get(primaryKeyID)?.modelID).toBe(modelId)
+
+      await (await runtime.startTurn({ key: primaryKey, modelId: switchedModel, contents: [u1, a1, u2] }, sink)).done
+      expect(setModelSpy).toHaveBeenCalledWith(uuidPrimary, switchedModel)
+      expect(data.get(primaryKeyID)?.modelID).toBe(switchedModel)
+
+      const compactOutcome = await (
+        await runtime.startTurn({ key: compactionKey, modelId: switchedModel, contents: [u1, a1, u2, a1, compactPrompt] }, sink)
+      ).done
+      expect(spawned).toHaveLength(1)
+      expect(forkSpy).toHaveBeenCalledTimes(1)
+      expect(compactOutcome.sessionId).toBe(uuidPrimary)
+    } finally {
+      await runtime.dispose()
+      newSpy.mockRestore()
+      setModelSpy.mockRestore()
+      forkSpy.mockRestore()
+      promptSpy.mockRestore()
+    }
+  })
+
+  it("emits a content-free debug diagnostic explaining why in-place compaction fell back to aux", async () => {
+    const diagnostics: Array<{ level: string; message: string; fields?: Record<string, unknown> }> = []
+    const { runtime } = makeHarness({
+      onDiagnostic: (level, message, fields) => {
+        diagnostics.push({ level, message, ...(fields !== undefined ? { fields } : {}) })
+      },
+    })
+    try {
+      await (await runtime.startTurn({ key: primaryKey, modelId, contents: [u1] }, sink)).done
+      await (
+        await runtime.startTurn({ key: compactionKey, modelId: "gemini-other", contents: [u1, a1, compactPrompt] }, sink)
+      ).done
+      const fallback = diagnostics.find((d) => d.message === "ACP: in-place compaction ineligible; falling back to aux")
+      expect(fallback).toBeDefined()
+      expect(fallback?.level).toBe("debug")
+      expect(fallback?.fields?.reason).toBe("model_mismatch")
+      expect(fallback?.fields?.requestedModelID).toBe("gemini-other")
+      expect(fallback?.fields?.mappedModelID).toBe(modelId)
+      expect(JSON.stringify(fallback?.fields)).not.toContain("hello project")
+    } finally {
+      await runtime.dispose()
+    }
+  })
+
+  it("chunks oversized cold aux compaction transcripts below agy per-prompt ceiling and isolates the final instruction", async () => {
+    const chunkTextA = "OLD_PART_A-" + "a".repeat(90_000)
+    const chunkTextB = "MID_PART_B-" + "b".repeat(90_000)
+    const chunkTextC = "RECENT_PART_C-" + "c".repeat(60_000)
+    const instruction = "FINAL_COMPACTION_INSTRUCTION: Update the checkpoint."
+    const oversizedWithCheckpoint: GeminiContent[] = [
+      { role: "user", parts: [{ text: "<conversation-checkpoint>\nOLD_SUMMARY\n" + chunkTextA }] },
+      { role: "model", parts: [{ text: chunkTextB }] },
+      { role: "user", parts: [{ text: chunkTextC }] },
+      { role: "user", parts: [{ text: instruction }] },
+    ]
+    const oversizedWithoutCheckpoint: GeminiContent[] = [
+      { role: "user", parts: [{ text: chunkTextA }] },
+      { role: "model", parts: [{ text: chunkTextB }] },
+      { role: "user", parts: [{ text: chunkTextC }] },
+      { role: "user", parts: [{ text: instruction }] },
+    ]
+
+    for (const [label, contents] of [
+      ["freshCompaction", oversizedWithCheckpoint],
+      ["unmapped delta", oversizedWithoutCheckpoint],
+    ] as const) {
+      const promptCalls: Array<{ text: string; bytes: number }> = []
+      const emittedUpdates: AcpUpdate[] = []
+      const promptSpy = vi.spyOn(AcpConnection.prototype, "prompt").mockImplementation(async (sid, blocks, onUpdate) => {
+        const text = blocks.map((b) => (b.type === "text" ? b.text : "")).join("")
+        promptCalls.push({ text, bytes: new TextEncoder().encode(text).length })
+        const isFinal = text === instruction
+        onUpdate({
+          sessionId: sid,
+          update: {
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: isFinal ? "SUMMARY_OK" : "ACK" },
+          },
+        })
+        return { stopReason: "end_turn" }
+      })
+      const { runtime, spawned } = makeHarness({ config: { compactionStrategy: "aux" } })
+      try {
+        await (
+          await runtime.startTurn(
+            { key: { kind: "aux", openCodeSessionID: `ses_chunk_${label}`, requestKind: "compaction" }, modelId, contents },
+            { onUpdate: (u) => { emittedUpdates.push(u) } },
+          )
+        ).done
+        expect(spawned, label).toHaveLength(1)
+        expect(promptCalls.length, label).toBeGreaterThanOrEqual(3)
+        for (const call of promptCalls) {
+          expect(call.bytes, label).toBeLessThanOrEqual(120_000)
+        }
+        expect(promptCalls[promptCalls.length - 1]?.text, label).toBe(instruction)
+        const historyText = promptCalls.slice(0, -1).map((c) => c.text).join("")
+        expect(historyText, label).toContain("OLD_PART_A-")
+        expect(historyText, label).toContain("MID_PART_B-")
+        expect(historyText, label).toContain("RECENT_PART_C-")
+        // Chunk ACK replies must never leak into the streamed compaction summary.
+        const streamedText = emittedUpdates
+          .map((u) => ((u.update["content"] as { text?: string } | undefined)?.text ?? ""))
+          .join("")
+        expect(streamedText, label).toBe("SUMMARY_OK")
+      } finally {
+        await runtime.dispose()
+        promptSpy.mockRestore()
+      }
+    }
+  })
 })
 
