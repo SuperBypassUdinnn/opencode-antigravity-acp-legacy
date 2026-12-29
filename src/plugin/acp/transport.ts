@@ -292,6 +292,12 @@ export interface AcpTransportConfig {
     bridgeToken?: string
     isToolPermitted?: (toolName: string) => boolean
   }
+  // Proactive session/fork checkpointing (Option B). Defaults to 0 in
+  // bare runtime fixtures so existing tests stay unchanged; v2.ts forwards
+  // registry defaults (5 / 24 / false).
+  revertCheckpoints?: number
+  revertMaxForksPerProcess?: number
+  revertPruneOnRecycle?: boolean
   onDiagnostic?: (level: "warn" | "debug", message: string, fields?: Record<string, unknown>) => void
 }
 
@@ -452,11 +458,15 @@ export class AcpTransport {
     const editAttribution = this.config.editAttribution
     const subagentSessions = this.config.subagentSessions
     const promptEstimateTokens = estimatePromptTokens(systemPrompt, contents)
+    let cancelTurn: (() => void) | undefined
     const synthesizer = new SseSynthesizer({
       modelId,
       promptEstimateTokens,
       displayMode: synthesizerDisplayMode(toolParts),
       toolNarration: this.config.toolNarration ?? "summary",
+      onCancel: () => {
+        cancelTurn?.()
+      },
       // Tool parts need the OpenCode session the turn belongs to; without the
       // header (callers outside OpenCode) there is nothing to publish onto and
       // nothing to attribute either, so the bridge stays silent (P-20261227-01
@@ -493,6 +503,7 @@ export class AcpTransport {
         return undefined
       })
     }
+    const signal = init?.signal ?? (input instanceof Request ? input.signal : undefined)
     const handle = await this.runtime.startTurn(
       {
         key,
@@ -504,9 +515,11 @@ export class AcpTransport {
         mode,
         profile: this.profile,
         cwd: sessionCwd,
+        ...(signal ? { signal } : {}),
       },
       { onUpdate: (update) => synthesizer.onUpdate(update) },
     )
+    cancelTurn = handle.cancel
     // The prompt frame was written to agy when startTurn resolved: attribute
     // usage_update observations to this turn only from here on (spec 7.1.1).
     synthesizer.markPromptWritten()

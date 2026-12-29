@@ -35,9 +35,9 @@
  *     beginActivity()/endActivity() (idle accounting), AcpSessionMap planner
  *     (delta, replayFresh, freshCompaction).
  */
-import { mkdirSync, mkdtempSync, rmSync, statSync } from "node:fs"
+import { existsSync, mkdirSync, mkdtempSync, rmSync, statSync, unlinkSync } from "node:fs"
 import { join } from "node:path"
-import { tmpdir } from "node:os"
+import { homedir, tmpdir } from "node:os"
 import type {
   AcpInitializeInfo,
   AcpPermissionOption,
@@ -48,8 +48,8 @@ import type {
 } from "./types"
 import { AcpConnection, type AcpConnectionOptions } from "./connection"
 import type { SpawnAcpProcess } from "./connection"
-import { AcpSessionMap, geminiPartsToAcpBlocks } from "./session-map"
-import type { GeminiContent, TurnPlan } from "./session-map"
+import { AcpSessionMap, fingerprintForVersion, geminiPartsToAcpBlocks } from "./session-map"
+import type { AcpSessionCheckpoint, GeminiContent, TurnPlan } from "./session-map"
 import { classifyNoticeText, type AcpNotice } from "./dialect"
 import { selectPermissionOption } from "./permission-map"
 import { filterReasoningParts } from "./prompt-policy"
@@ -93,6 +93,20 @@ import { nonEmptyString } from "../expose/guards"
  * indefinitely.
  */
 export const PERMISSION_WAIT_MS = 30_000
+
+/**
+ * Maximum time (ms) a replayFresh or load-fallback prefix prompt may run
+ * before being cancelled and rejected so a stalled replay cannot hang turns.
+ */
+export const REPLAY_TIMEOUT_MS = 60_000
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+
+function createAbortError(message = "ACP request aborted"): Error {
+  const err = new Error(message)
+  err.name = "AbortError"
+  return err
+}
 
 /**
  * Extract the notice-relevant text from a session/update notification:
@@ -201,6 +215,8 @@ export interface AcpTurnInput {
   // `session/new` cwd so agy operates where the session lives (Phase 2c,
   // spec 8.2). Undefined falls back to the runtime's cwd (the host location).
   cwd?: string
+  // Optional caller abort signal forwarded from HTTP fetch/stream cancellation.
+  signal?: AbortSignal
 }
 
 export interface AcpTurnSink {
@@ -209,6 +225,7 @@ export interface AcpTurnSink {
 
 export interface AcpTurnHandle {
   done: Promise<AcpTurnOutcome>
+  cancel?: () => void
 }
 
 export interface AcpTurnOutcome {
@@ -235,6 +252,11 @@ interface TurnDispatch {
   contents: GeminiContent[]
   mcpServers: AcpMcpServer[]
   promptPromise: Promise<AcpTurnResult>
+  nextAgySessionId?: string
+  nextCheckpoints?: AcpSessionCheckpoint[]
+  nextPendingPrune?: string[]
+  /** Clears per-turn abort/active-session tracking once prompt settles. */
+  cleanupCancel: () => void
 }
 
 /**
@@ -315,6 +337,15 @@ export class AcpRuntime {
   >()
   private systemPromptDegraded = false
   private isolatedDir: string | null = null
+  // Number of proactive session/fork calls executed on the current primary
+  // child connection; reset whenever the primary connection closes/recycles.
+  private primaryForkCount = 0
+  // Evicted or abandoned checkpoint session ids eligible for opt-in unlink
+  // once the primary child closes/recycles (no open FDs remain).
+  private readonly pendingPruneIDs = new Set<string>()
+  // Active abort hook per queueKey so handle.cancel() or HTTP AbortSignal
+  // cancels the in-flight agy session once.
+  private readonly activeCancelByQueueKey = new Map<string, () => void>()
   private readonly onDiagnostic: (level: "warn" | "debug", message: string, fields?: Record<string, unknown>) => void
   private readonly onNotice?: (notice: AcpNotice) => void
   // Per-model verified-window storage; undefined when no storage is wired.
@@ -772,7 +803,19 @@ export class AcpRuntime {
       doneReject = reject
     })
 
+    let preDispatchCancelled = false
+    const cancel = (): void => {
+      preDispatchCancelled = true
+      const activeCancel = this.activeCancelByQueueKey.get(queueKey)
+      if (activeCancel !== undefined) {
+        activeCancel()
+      }
+    }
+
     const started = previous.then(async () => {
+      if (preDispatchCancelled || input.signal?.aborted) {
+        throw createAbortError()
+      }
       // One degrade-retry: when the first attempt fails with a resource
       // exhausted (429) rejection before any update reached the sink while the
       // session carried both the system-prompt append and mirrored MCP
@@ -793,6 +836,7 @@ export class AcpRuntime {
       const finish = (dispatch: TurnDispatch, isRetry: boolean): void => {
         dispatch.promptPromise.then(
           async (result) => {
+            dispatch.cleanupCancel()
             await this.commitTurn(
               input,
               dispatch.plan,
@@ -802,10 +846,14 @@ export class AcpRuntime {
               result,
               dispatch.contents,
               dispatch.mcpServers,
+              dispatch.nextAgySessionId,
+              dispatch.nextCheckpoints,
+              dispatch.nextPendingPrune,
             )
             doneResolve({ sessionId: dispatch.sessionId, modelId: input.modelId, result })
           },
           async (err) => {
+            dispatch.cleanupCancel()
             if (isRetry || !this.canDegradeOnResourceExhausted(err, attempt, delivered)) {
               doneReject(this.enrichTurnFailure(err))
               return
@@ -817,7 +865,10 @@ export class AcpRuntime {
               doneReject(this.enrichTurnFailure(retryErr))
             }
           },
-        ).catch((err) => doneReject(this.enrichTurnFailure(err)))
+        ).catch((err) => {
+          dispatch.cleanupCancel()
+          doneReject(this.enrichTurnFailure(err))
+        })
       }
 
       try {
@@ -839,7 +890,7 @@ export class AcpRuntime {
     next.then(clearQueue, clearQueue)
 
     await started
-    return { done }
+    return { done, cancel }
   }
 
   /**
@@ -910,7 +961,12 @@ export class AcpRuntime {
           record.modelID,
           record.fingerprints,
           record.fingerprintVersion ?? 1,
+          record.checkpoints,
+          record.pendingPruneSessionIDs,
         )
+        for (const staleId of record.pendingPruneSessionIDs ?? []) {
+          this.pendingPruneIDs.add(staleId)
+        }
       }
     } catch (error) {
       this.onDiagnostic("warn", "ACP: failed to load persisted session record", {
@@ -934,47 +990,224 @@ export class AcpRuntime {
     const liveMcpSig = mcpSignature(mcpServers)
     attempt.mcpCount = mcpServers.length
 
+    const priorMapped = this.sessionMap.get(key)
+    const maxCheckpoints = primary ? (this.config.revertCheckpoints ?? 0) : 0
     let sessionId: string
     let newDeltaModelId = ""
     let promptBlocks = plan.promptBlocks
     let committed = false
+    let nextAgySessionId: string | undefined
+    let nextCheckpoints: AcpSessionCheckpoint[] | undefined = priorMapped?.checkpoints
+    let nextPendingPrune: string[] | undefined = priorMapped?.pendingPruneSessionIDs
+    const queuePendingPrune = (ids: Iterable<string>): void => {
+      const merged = new Set(nextPendingPrune ?? [])
+      for (const id of ids) {
+        if (id && UUID_RE.test(id)) {
+          merged.add(id)
+          this.pendingPruneIDs.add(id)
+        }
+      }
+      nextPendingPrune = merged.size > 0 ? [...merged] : undefined
+    }
+    const runReplayFresh = async (
+      prefixBlocks: ReturnType<typeof geminiPartsToAcpBlocks>,
+    ): Promise<{ sessionId: string; modelId: string }> => {
+      if (priorMapped !== undefined) {
+        const abandoned = [
+          priorMapped.agySessionId,
+          ...(priorMapped.checkpoints ?? []).map((cp) => cp.agySessionID),
+        ]
+        queuePendingPrune(abandoned)
+        nextCheckpoints = []
+      }
+      const info = await this.establishFreshSession(
+        conn,
+        sessionCwd,
+        deidTurn.systemPrompt,
+        systemPromptSupported,
+        mcpServers,
+      )
+      await conn.setModel(info.sessionId, input.modelId, info.models.availableModels)
+      await this.applyTurnConfig(conn, info.sessionId, input)
+      if (prefixBlocks.length > 0) {
+        // Register session routing before replay starts so permission/tool
+        // callbacks emitted by agy during replay resolve the OpenCode session.
+        this.agyToOpenCodeSession.set(info.sessionId, input.key.openCodeSessionID)
+        if (!primary) {
+          this.auxAgySessionIds.add(info.sessionId)
+        }
+        let replayNotice: string | null = null
+        this.beginActivity()
+        try {
+          await this.runBoundedReplay(
+            conn,
+            info.sessionId,
+            prefixBlocks,
+            (update) => {
+              // replay prefix: consume updates without emitting to the client,
+              // but still classify account notices (spec 6.3)
+              if (replayNotice !== null) return
+              const noticeText = noticeTextFromUpdate(update)
+              if (noticeText === undefined) return
+              const notice = classifyNoticeText(noticeText)
+              if (notice.kind !== "none" && notice.kind !== "security_warning") {
+                replayNotice =
+                  notice.kind === "tos_disabled" && notice.appealUrl
+                    ? `${notice.message} ${notice.appealUrl}`
+                    : notice.message
+              }
+            },
+            input.signal,
+            key,
+          )
+        } finally {
+          this.endActivity()
+        }
+        if (replayNotice !== null) {
+          throw new Error(replayNotice)
+        }
+      }
+      // Commit only the delivered prefix (the replayed transcript). The
+      // current message is committed in commitTurn once the prompt settles.
+      this.sessionMap.commitFresh(key, info.sessionId, info.models.currentModelId, deidTurn.contents.slice(0, -1), {
+        checkpoints: nextCheckpoints,
+        pendingPruneSessionIDs: nextPendingPrune,
+      })
+      return { sessionId: info.sessionId, modelId: info.models.currentModelId }
+    }
+
+    const trimCheckpoints = (list: AcpSessionCheckpoint[]): AcpSessionCheckpoint[] => {
+      const next = [...list]
+      if (maxCheckpoints <= 0) {
+        queuePendingPrune(next.map((cp) => cp.agySessionID))
+        return []
+      }
+      while (next.length > maxCheckpoints) {
+        const evicted = next.shift()
+        if (evicted !== undefined) queuePendingPrune([evicted.agySessionID])
+      }
+      return next
+    }
+
     try {
-      if (plan.kind === "replayFresh") {
-        const info = await this.establishFreshSession(
-          conn,
-          sessionCwd,
-          deidTurn.systemPrompt,
-          systemPromptSupported,
-          mcpServers,
-        )
-        sessionId = info.sessionId
-        newDeltaModelId = info.models.currentModelId
-        await conn.setModel(sessionId, input.modelId, info.models.availableModels)
-        await this.applyTurnConfig(conn, sessionId, input)
-        if (plan.prefixBlocks.length > 0) {
-          let replayNotice: string | null = null
-          await conn.prompt(info.sessionId, plan.prefixBlocks, (update) => {
-            // replay prefix: consume updates without emitting to the client,
-            // but still classify account notices (spec 6.3)
-            if (replayNotice !== null) return
-            const noticeText = noticeTextFromUpdate(update)
-            if (noticeText === undefined) return
-            const notice = classifyNoticeText(noticeText)
-            if (notice.kind !== "none" && notice.kind !== "security_warning") {
-              replayNotice =
-                notice.kind === "tos_disabled" && notice.appealUrl
-                  ? `${notice.message} ${notice.appealUrl}`
-                  : notice.message
+      if (plan.kind === "restoreCheckpoint" && priorMapped !== undefined) {
+        const checkpoints = priorMapped.checkpoints ?? []
+        const cp = checkpoints[plan.checkpointIndex]
+        if (cp === undefined) {
+          const last = deidTurn.contents[deidTurn.contents.length - 1]
+          const replayed = await runReplayFresh(
+            geminiPartsToAcpBlocks(deidTurn.contents.slice(0, -1).flatMap((content) => content.parts)),
+          )
+          sessionId = replayed.sessionId
+          newDeltaModelId = replayed.modelId
+          promptBlocks = last ? geminiPartsToAcpBlocks(last.parts) : []
+        } else {
+          try {
+            const alreadyLoaded = this.loadedSet(conn).has(cp.agySessionID)
+            const appliedSig = this.appliedMcpSignature.get(conn)?.get(cp.agySessionID)
+            const mcpDrifted = primary && alreadyLoaded && appliedSig !== liveMcpSig
+            let availableModels: AcpSessionInfo["models"]["availableModels"] | undefined
+            if (!alreadyLoaded || mcpDrifted) {
+              const info = await conn.loadSession(
+                cp.agySessionID,
+                sessionCwd,
+                (update) => {
+                  const noticeText = noticeTextFromUpdate(update)
+                  if (noticeText === undefined) return
+                  const notice = classifyNoticeText(noticeText)
+                  if (notice.kind === "none" || notice.kind === "security_warning") return
+                  throw new Error(
+                    notice.kind === "tos_disabled" && notice.appealUrl
+                      ? `${notice.message} ${notice.appealUrl}`
+                      : notice.message,
+                  )
+                },
+                mcpServers,
+              )
+              this.markSessionLoaded(conn, info.sessionId)
+              this.recordAppliedMcpSignature(conn, info.sessionId, liveMcpSig)
+              newDeltaModelId = info.models.currentModelId
+              availableModels = info.models.availableModels
+            } else {
+              newDeltaModelId = priorMapped.modelId
             }
-          })
-          if (replayNotice !== null) {
-            throw new Error(replayNotice)
+            const abandoned: string[] = []
+            if (priorMapped.agySessionId !== cp.agySessionID) {
+              abandoned.push(priorMapped.agySessionId)
+            }
+            for (const newer of checkpoints.slice(plan.checkpointIndex + 1)) {
+              if (newer.agySessionID !== cp.agySessionID) {
+                abandoned.push(newer.agySessionID)
+              }
+            }
+            queuePendingPrune(abandoned)
+            const survivingBefore = checkpoints.slice(0, plan.checkpointIndex)
+            let branchId = cp.agySessionID
+            let keepCheckpoint = false
+            if (maxCheckpoints > 0 && typeof conn.forkSession === "function") {
+              try {
+                const forked = await conn.forkSession(cp.agySessionID, sessionCwd, mcpServers)
+                this.primaryForkCount += 1
+                branchId = forked.sessionId
+                keepCheckpoint = true
+                this.markSessionLoaded(conn, branchId)
+                this.recordAppliedMcpSignature(conn, branchId, liveMcpSig)
+                newDeltaModelId = forked.models.currentModelId || newDeltaModelId
+                availableModels = forked.models.availableModels ?? availableModels
+              } catch (forkErr) {
+                this.onDiagnostic("warn", "ACP: fork from revert checkpoint failed; reusing checkpoint directly", {
+                  checkpointID: cp.agySessionID,
+                  openCodeSessionID: input.key.openCodeSessionID,
+                  error: String(forkErr),
+                })
+              }
+            }
+            sessionId = branchId
+            nextAgySessionId = branchId
+            nextCheckpoints = trimCheckpoints(
+              keepCheckpoint ? [...survivingBefore, cp] : survivingBefore,
+            )
+            await conn.setModel(sessionId, input.modelId, availableModels)
+            await this.applyTurnConfig(conn, sessionId, input)
+            this.onDiagnostic("debug", "ACP: restored revert checkpoint", {
+              checkpointID: cp.agySessionID,
+              activeSessionID: sessionId,
+              openCodeSessionID: input.key.openCodeSessionID,
+              keptFrozen: keepCheckpoint,
+            })
+          } catch (loadErr) {
+            if (classifyNoticeText(String(loadErr)).kind !== "none") {
+              throw this.enrichTurnFailure(loadErr)
+            }
+            this.unmarkSessionLoaded(conn, cp.agySessionID)
+            nextAgySessionId = undefined
+            queuePendingPrune([cp.agySessionID])
+            this.onDiagnostic("warn", "ACP: revert checkpoint load failed; falling back to replayFresh", {
+              checkpointID: cp.agySessionID,
+              openCodeSessionID: input.key.openCodeSessionID,
+              error: String(loadErr),
+            })
+            const last = deidTurn.contents[deidTurn.contents.length - 1]
+            const replayed = await runReplayFresh(
+              geminiPartsToAcpBlocks(deidTurn.contents.slice(0, -1).flatMap((content) => content.parts)),
+            )
+            sessionId = replayed.sessionId
+            newDeltaModelId = replayed.modelId
+            promptBlocks = last ? geminiPartsToAcpBlocks(last.parts) : []
           }
         }
-        // Commit only the delivered prefix (the replayed transcript). The
-        // current message is committed in commitTurn once the prompt settles.
-        this.sessionMap.commitFresh(key, info.sessionId, info.models.currentModelId, deidTurn.contents.slice(0, -1))
+      } else if (plan.kind === "replayFresh") {
+        const replayed = await runReplayFresh(plan.prefixBlocks)
+        sessionId = replayed.sessionId
+        newDeltaModelId = replayed.modelId
       } else if (plan.kind === "freshCompaction") {
+        if (priorMapped !== undefined) {
+          queuePendingPrune([
+            priorMapped.agySessionId,
+            ...(priorMapped.checkpoints ?? []).map((cp) => cp.agySessionID),
+          ])
+          nextCheckpoints = []
+        }
         // Compaction checkpoint boundary: open a fresh agy session and send
         // all post-compaction blocks untrimmed. Deliberately do not commit
         // before the main prompt settles, so an establishment or prompt
@@ -1065,6 +1298,11 @@ export class AcpRuntime {
               throw this.enrichTurnFailure(err)
             }
             this.unmarkSessionLoaded(conn, mapped.agySessionId)
+            queuePendingPrune([
+              mapped.agySessionId,
+              ...(mapped.checkpoints ?? []).map((cp) => cp.agySessionID),
+            ])
+            nextCheckpoints = []
             await this.store.remove(key).catch((removeError) => {
               this.onDiagnostic(
                 "warn",
@@ -1084,22 +1322,36 @@ export class AcpRuntime {
             await this.applyTurnConfig(conn, sessionId, input)
             newDeltaModelId = info.models.currentModelId
             if (deidTurn.contents.length > 0) {
+              // Register session routing before replay starts so permission/tool
+              // callbacks emitted by agy during replay resolve the OpenCode session.
+              this.agyToOpenCodeSession.set(sessionId, input.key.openCodeSessionID)
+              if (!primary) {
+                this.auxAgySessionIds.add(sessionId)
+              }
               let replayNotice: string | null = null
-              await conn.prompt(
-                sessionId,
-                geminiPartsToAcpBlocks(deidTurn.contents.slice(0, -1).flatMap((content) => content.parts)),
-                (update) => {
-                  if (replayNotice !== null) return
-                  const noticeText = noticeTextFromUpdate(update)
-                  if (noticeText === undefined) return
-                  const notice = classifyNoticeText(noticeText)
-                  if (notice.kind === "none" || notice.kind === "security_warning") return
-                  replayNotice =
-                    notice.kind === "tos_disabled" && notice.appealUrl
-                      ? `${notice.message} ${notice.appealUrl}`
-                      : notice.message
-                },
-              )
+              this.beginActivity()
+              try {
+                await this.runBoundedReplay(
+                  conn,
+                  sessionId,
+                  geminiPartsToAcpBlocks(deidTurn.contents.slice(0, -1).flatMap((content) => content.parts)),
+                  (update) => {
+                    if (replayNotice !== null) return
+                    const noticeText = noticeTextFromUpdate(update)
+                    if (noticeText === undefined) return
+                    const notice = classifyNoticeText(noticeText)
+                    if (notice.kind === "none" || notice.kind === "security_warning") return
+                    replayNotice =
+                      notice.kind === "tos_disabled" && notice.appealUrl
+                        ? `${notice.message} ${notice.appealUrl}`
+                        : notice.message
+                  },
+                  input.signal,
+                  key,
+                )
+              } finally {
+                this.endActivity()
+              }
               if (replayNotice !== null) {
                 throw new Error(replayNotice)
               }
@@ -1109,7 +1361,10 @@ export class AcpRuntime {
             // Commit only the delivered prefix (the replayed transcript). The
             // current message is committed in commitTurn once the prompt
             // settles, so a failed load/replay leaves the mapping unchanged.
-            this.sessionMap.commitFresh(key, sessionId, info.models.currentModelId, deidTurn.contents.slice(0, -1))
+            this.sessionMap.commitFresh(key, sessionId, info.models.currentModelId, deidTurn.contents.slice(0, -1), {
+              checkpoints: nextCheckpoints,
+              pendingPruneSessionIDs: nextPendingPrune,
+            })
             committed = true
           }
         } else {
@@ -1124,6 +1379,56 @@ export class AcpRuntime {
           await conn.setModel(sessionId, input.modelId, info.models.availableModels)
           await this.applyTurnConfig(conn, sessionId, input)
           newDeltaModelId = info.models.currentModelId
+        }
+
+        // Proactive user-turn checkpointing (Option B, reverse-fork snapshot):
+        // before extending an existing primary session, snapshot it via
+        // session/fork and keep running on the active sessionId. In agy 1.6.4,
+        // session/fork assigns a new backend sessionID to the fork (resetting
+        // Gemini prompt cache to 0), while keeping the source session's backend
+        // sessionID and prompt cache warm. Fail-open on fork error.
+        if (
+          primary &&
+          !committed &&
+          mapped !== undefined &&
+          maxCheckpoints > 0 &&
+          typeof conn.forkSession === "function"
+        ) {
+          try {
+            const snapshot = await conn.forkSession(sessionId, sessionCwd, mcpServers)
+            this.primaryForkCount += 1
+            this.markSessionLoaded(conn, snapshot.sessionId)
+            this.recordAppliedMcpSignature(conn, snapshot.sessionId, liveMcpSig)
+            // The frozen snapshot already contains the assistant reply from
+            // the previous turn, which OpenCode only echoes back in this delta's
+            // request contents (between mapped.fingerprints.length and the new
+            // trailing user prompt). Include contiguous leading model messages so
+            // reverting the new user message matches cp.fingerprints exactly;
+            // stop before any unseen user message.
+            const fp = fingerprintForVersion(mapped.fingerprintVersion)
+            const checkpointFingerprints = [...mapped.fingerprints]
+            for (let i = mapped.fingerprints.length; i < deidTurn.contents.length - 1; i++) {
+              const item = deidTurn.contents[i]
+              if (item === undefined || item.role !== "model") break
+              checkpointFingerprints.push(fp(item))
+            }
+            nextCheckpoints = trimCheckpoints([
+              ...(mapped.checkpoints ?? []),
+              {
+                agySessionID: snapshot.sessionId,
+                fingerprints: checkpointFingerprints,
+                ...(mapped.fingerprintVersion !== undefined
+                  ? { fingerprintVersion: mapped.fingerprintVersion }
+                  : {}),
+              },
+            ])
+          } catch (forkErr) {
+            this.onDiagnostic("warn", "ACP: proactive checkpoint fork failed; continuing on active session", {
+              agySessionID: sessionId,
+              openCodeSessionID: input.key.openCodeSessionID,
+              error: String(forkErr),
+            })
+          }
         }
       }
     } catch (err) {
@@ -1158,6 +1463,29 @@ export class AcpRuntime {
 
     this.beginActivity()
     this.headlessByAgySession.set(sessionId, input.headless === true)
+    let cancelSent = false
+    const sendCancel = (): void => {
+      if (cancelSent) return
+      cancelSent = true
+      try {
+        if (conn.isAlive()) conn.cancelSession(sessionId)
+      } catch (cancelErr) {
+        this.onDiagnostic("warn", "ACP: failed to send session/cancel", {
+          agySessionID: sessionId,
+          error: String(cancelErr),
+        })
+      }
+    }
+    this.activeCancelByQueueKey.set(key, sendCancel)
+    const onAbort = (): void => sendCancel()
+    input.signal?.addEventListener("abort", onAbort, { once: true })
+    if (input.signal?.aborted) sendCancel()
+    const cleanupCancel = (): void => {
+      input.signal?.removeEventListener("abort", onAbort)
+      if (this.activeCancelByQueueKey.get(key) === sendCancel) {
+        this.activeCancelByQueueKey.delete(key)
+      }
+    }
     let failure: Error | null = null
     const promptPromise = (async (): Promise<AcpTurnResult> => {
       try {
@@ -1282,6 +1610,13 @@ export class AcpRuntime {
       } finally {
         this.headlessByAgySession.delete(sessionId)
         this.endActivity()
+        if (
+          this.activityCount === 0 &&
+          this.connection !== null &&
+          this.primaryForkCount >= (this.config.revertMaxForksPerProcess ?? 24)
+        ) {
+          void this.recyclePrimaryConnection()
+        }
         try {
           this.postTurn?.(sessionId, (update) => sink.onUpdate(update))
         } catch {
@@ -1290,7 +1625,19 @@ export class AcpRuntime {
       }
     })()
 
-    return { sessionId, plan, committed, newDeltaModelId, contents: deidTurn.contents, mcpServers, promptPromise }
+    return {
+      sessionId,
+      plan,
+      committed,
+      newDeltaModelId,
+      contents: deidTurn.contents,
+      mcpServers,
+      promptPromise,
+      nextAgySessionId,
+      nextCheckpoints,
+      nextPendingPrune,
+      cleanupCancel,
+    }
   }
 
   /**
@@ -1307,24 +1654,36 @@ export class AcpRuntime {
     result: AcpTurnResult,
     contents: GeminiContent[],
     mcpServers: AcpMcpServer[],
+    nextAgySessionId?: string,
+    nextCheckpoints?: AcpSessionCheckpoint[],
+    nextPendingPrune?: string[],
   ): Promise<void> {
     const key = sessionKeyId(input.key)
+    const cleanPendingPrune = nextPendingPrune?.filter((id) => this.pendingPruneIDs.has(id))
+    const nextState = {
+      ...(nextCheckpoints !== undefined ? { checkpoints: nextCheckpoints } : {}),
+      ...(cleanPendingPrune !== undefined && cleanPendingPrune.length > 0
+        ? { pendingPruneSessionIDs: cleanPendingPrune }
+        : {}),
+    }
     if (plan.kind === "delta" && !committed) {
       const mapped = this.sessionMap.get(key)
       if (mapped) {
         const sentCount = (plan as { sentCount: number }).sentCount
-        this.sessionMap.commitDelta(key, mapped, contents.slice(sentCount))
+        this.sessionMap.commitDelta(key, mapped, contents.slice(sentCount), {
+          ...(nextAgySessionId !== undefined ? { agySessionId: nextAgySessionId } : {}),
+          ...nextState,
+        })
       } else {
-        this.sessionMap.commitFresh(key, sessionId, newDeltaModelId, contents)
+        this.sessionMap.commitFresh(key, sessionId, newDeltaModelId, contents, nextState)
       }
     } else {
-      // Establishment paths (replayFresh, freshCompaction) and the committed
-      // respawned-load replay commit full contents only on success
-      // (freshCompaction commits nothing prior; replayFresh and respawned-load
-      // replay commit only the delivered prefix before the prompt). A prompt
-      // failure never reaches this branch, so the mapping is left unchanged or
-      // invalidated, never advanced with an undelivered message.
-      this.sessionMap.commitFresh(key, sessionId, newDeltaModelId, contents)
+      // Establishment paths (replayFresh, freshCompaction, restoreCheckpoint)
+      // and the committed respawned-load replay commit full contents only on
+      // success. A prompt failure never reaches this branch, so the mapping is
+      // left unchanged or invalidated, never advanced with an undelivered
+      // message.
+      this.sessionMap.commitFresh(key, sessionId, newDeltaModelId, contents, nextState)
     }
 
     // Persist the record after every successful turn, primary and auxiliary
@@ -1341,6 +1700,12 @@ export class AcpRuntime {
         fingerprints: [...mapped.fingerprints],
         ...(mapped.fingerprintVersion !== undefined
           ? { fingerprintVersion: mapped.fingerprintVersion }
+          : {}),
+        ...(mapped.checkpoints !== undefined && mapped.checkpoints.length > 0
+          ? { checkpoints: mapped.checkpoints.map((cp) => ({ ...cp, fingerprints: [...cp.fingerprints] })) }
+          : {}),
+        ...(mapped.pendingPruneSessionIDs !== undefined && mapped.pendingPruneSessionIDs.length > 0
+          ? { pendingPruneSessionIDs: [...mapped.pendingPruneSessionIDs] }
           : {}),
         // Only server names and the signature are persisted: environment
         // values, headers, and URLs never reach plugin storage.
@@ -1552,6 +1917,61 @@ export class AcpRuntime {
     this.armIdleTimer()
   }
 
+  private async runBoundedReplay(
+    conn: AcpConnection,
+    sessionId: string,
+    blocks: ReturnType<typeof geminiPartsToAcpBlocks>,
+    onUpdate: (update: AcpUpdate) => void,
+    signal: AbortSignal | undefined,
+    queueKey: string,
+  ): Promise<void> {
+    if (signal?.aborted) {
+      throw createAbortError()
+    }
+    let cancelSent = false
+    const sendCancel = (): void => {
+      if (cancelSent) return
+      cancelSent = true
+      try {
+        if (conn.isAlive()) conn.cancelSession(sessionId)
+      } catch (err) {
+        this.onDiagnostic("warn", "ACP: failed to cancel replay prompt", {
+          agySessionID: sessionId,
+          error: String(err),
+        })
+      }
+    }
+    this.activeCancelByQueueKey.set(queueKey, sendCancel)
+    let timer: ReturnType<typeof setTimeout> | undefined
+    let onAbort: (() => void) | undefined
+    try {
+      await Promise.race([
+        conn.prompt(sessionId, blocks, onUpdate),
+        new Promise<never>((_resolve, reject) => {
+          timer = setTimeout(() => {
+            sendCancel()
+            reject(new Error(`ACP replay timed out after ${REPLAY_TIMEOUT_MS}ms`))
+          }, REPLAY_TIMEOUT_MS)
+          if (signal !== undefined) {
+            onAbort = () => {
+              sendCancel()
+              reject(createAbortError("ACP replay aborted"))
+            }
+            signal.addEventListener("abort", onAbort, { once: true })
+          }
+        }),
+      ])
+    } finally {
+      if (timer !== undefined) clearTimeout(timer)
+      if (signal !== undefined && onAbort !== undefined) {
+        signal.removeEventListener("abort", onAbort)
+      }
+      if (this.activeCancelByQueueKey.get(queueKey) === sendCancel) {
+        this.activeCancelByQueueKey.delete(queueKey)
+      }
+    }
+  }
+
   endActivity(): void {
     if (this.activityCount > 0) {
       this.activityCount -= 1
@@ -1563,6 +1983,7 @@ export class AcpRuntime {
 
   async close(): Promise<void> {
     this.removeIsolatedDir()
+    this.primaryForkCount = 0
     if (this.connection !== null) {
       try {
         await this.connection.close()
@@ -1575,6 +1996,76 @@ export class AcpRuntime {
       this.connection = null
     }
     this.releaseSlot()
+  }
+
+  private async recyclePrimaryConnection(): Promise<void> {
+    if (this.activityCount > 0 || this.connection === null) return
+    this.clearIdleTimer()
+    this.onDiagnostic("debug", "ACP: recycling primary child after fork threshold", {
+      primaryForkCount: this.primaryForkCount,
+      threshold: this.config.revertMaxForksPerProcess ?? 24,
+    })
+    await this.close()
+    if (this.config.revertPruneOnRecycle === true) {
+      this.pruneExpiredSessions()
+    }
+  }
+
+  private resolvePruneGeminiRoot(): string | undefined {
+    switch (this.config.mcpScope) {
+      case "custom":
+        return this.config.geminiDir.length > 0 ? this.config.geminiDir : undefined
+      case "managed":
+        return managedGeminiDir()
+      case "inherit": {
+        const home = this.config.spawnEnv?.HOME ?? homedir()
+        return home.length > 0 ? join(home, ".gemini") : undefined
+      }
+      case "isolated":
+        return undefined
+    }
+  }
+
+  private pruneExpiredSessions(): void {
+    if (this.connection !== null || this.pendingPruneIDs.size === 0) return
+    const root = this.resolvePruneGeminiRoot()
+    if (root === undefined) return
+    const convDir = join(root, "antigravity-cli", "conversations")
+    if (!existsSync(convDir)) return
+    const protectedIds = this.sessionMap.activeAndRetainedSessionIds()
+    const pruned = new Set<string>()
+    for (const id of [...this.pendingPruneIDs]) {
+      if (!UUID_RE.test(id) || protectedIds.has(id)) {
+        if (protectedIds.has(id)) this.pendingPruneIDs.delete(id)
+        continue
+      }
+      const base = join(convDir, `${id}.db`)
+      let failed = false
+      for (const suffix of ["", "-wal", "-shm"]) {
+        const target = base + suffix
+        if (!existsSync(target)) continue
+        try {
+          unlinkSync(target)
+        } catch (error) {
+          failed = true
+          this.onDiagnostic("warn", "ACP: failed to prune expired checkpoint db", {
+            sessionID: id,
+            path: target,
+            error: String(error),
+          })
+        }
+      }
+      if (!failed) {
+        pruned.add(id)
+        this.pendingPruneIDs.delete(id)
+      }
+    }
+    if (pruned.size > 0) {
+      this.sessionMap.removePendingPruneIds(pruned)
+      this.onDiagnostic("debug", "ACP: pruned expired checkpoint db files", {
+        count: pruned.size,
+      })
+    }
   }
 
   async dispose(): Promise<void> {
@@ -1649,6 +2140,16 @@ export class AcpRuntime {
     this.clearIdleTimer()
     if (this.connection !== null) {
       void this.close()
+        .then(() => {
+          if (this.config.revertPruneOnRecycle === true) {
+            this.pruneExpiredSessions()
+          }
+        })
+        .catch((error) => {
+          this.onDiagnostic("warn", "ACP: idle close or prune failed", {
+            error: String(error),
+          })
+        })
     }
   }
 
@@ -1752,6 +2253,7 @@ export class AcpRuntime {
         this.clearConnectionState(connection)
         if (this.connection === connection) {
           this.connection = null
+          this.primaryForkCount = 0
         }
       })
       return connection

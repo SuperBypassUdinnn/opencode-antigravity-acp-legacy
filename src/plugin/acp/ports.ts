@@ -11,6 +11,12 @@ export type AcpSessionKey =
   | { kind: "primary"; openCodeSessionID: string }
   | { kind: "aux"; openCodeSessionID: string; requestKind: "title" | "compaction" | "generate" }
 
+export interface AcpCheckpoint {
+  agySessionID: string
+  fingerprints: string[]
+  fingerprintVersion?: FingerprintVersion
+}
+
 export interface AcpSessionRecord {
   v: 1
   keyID: string
@@ -19,6 +25,8 @@ export interface AcpSessionRecord {
   modelID: string
   fingerprints: string[]
   fingerprintVersion?: FingerprintVersion
+  checkpoints?: AcpCheckpoint[]
+  pendingPruneSessionIDs?: string[]
   mcpServers: string[]
   mcpSignature: string
   updatedAt: string

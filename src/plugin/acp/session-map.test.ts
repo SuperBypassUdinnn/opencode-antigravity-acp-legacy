@@ -537,3 +537,87 @@ describe("bounded handoff (spec 7.1.1 C2)", () => {
     expect(totalBytes).toBeLessThanOrEqual(BOUNDED_HANDOFF_BUDGET_BYTES)
   })
 })
+
+describe("AcpSessionMap checkpoints (Option B)", () => {
+  const u1 = { role: "user" as const, parts: [{ text: "u1" }] }
+  const a1 = { role: "model" as const, parts: [{ text: "a1" }] }
+  const u2 = { role: "user" as const, parts: [{ text: "u2" }] }
+  const u2Alt = { role: "user" as const, parts: [{ text: "u2-alt" }] }
+  const a2 = { role: "model" as const, parts: [{ text: "a2" }] }
+  const u3 = { role: "user" as const, parts: [{ text: "u3" }] }
+
+  it("plans restoreCheckpoint on exact frozen checkpoint match (newest first)", () => {
+    const map = new AcpSessionMap()
+    const cp0 = {
+      agySessionID: "00000000-0000-4000-8000-000000000001",
+      fingerprints: [contentFingerprint(u1)],
+      fingerprintVersion: 2 as const,
+    }
+    const cp1 = {
+      agySessionID: "00000000-0000-4000-8000-000000000002",
+      fingerprints: [contentFingerprint(u1), contentFingerprint(a1)],
+      fingerprintVersion: 2 as const,
+    }
+    map.restore(
+      "primary:ses_cp",
+      "00000000-0000-4000-8000-000000000003",
+      "gemini-4-neon-high",
+      [u1, a1, u2, a2].map(contentFingerprint),
+      2,
+      [cp0, cp1],
+    )
+    const plan = map.planTurn("primary:ses_cp", [u1, a1, u2Alt])
+    const restored = expectPlanKind(plan, "restoreCheckpoint")
+    expect(restored.agySessionId).toBe(cp1.agySessionID)
+    expect(restored.checkpointIndex).toBe(1)
+    expect(restored.sentCount).toBe(2)
+    expect(restored.promptBlocks).toEqual([{ type: "text", text: "u2-alt" }])
+  })
+
+  it("falls back to replayFresh when revert does not match any stored checkpoint", () => {
+    const map = new AcpSessionMap()
+    const cp0 = {
+      agySessionID: "00000000-0000-4000-8000-000000000001",
+      fingerprints: [contentFingerprint(u1), contentFingerprint(a1)],
+      fingerprintVersion: 2 as const,
+    }
+    map.restore(
+      "primary:ses_miss",
+      "00000000-0000-4000-8000-000000000002",
+      "gemini-4-neon-high",
+      [u1, a1, u2, a2, u3].map(contentFingerprint),
+      2,
+      [cp0],
+    )
+    // Edited first message matches neither stored history nor cp0.
+    const plan = map.planTurn("primary:ses_miss", [{ role: "user", parts: [{ text: "u1-edited" }] }, a1, u2Alt])
+    expectPlanKind(plan, "replayFresh")
+  })
+
+  it("tracks active/retained session ids and trims pruned ids cleanly", () => {
+    const map = new AcpSessionMap()
+    const cp0 = {
+      agySessionID: "00000000-0000-4000-8000-000000000001",
+      fingerprints: [contentFingerprint(u1)],
+      fingerprintVersion: 2 as const,
+    }
+    map.restore(
+      "primary:ses_prune",
+      "00000000-0000-4000-8000-000000000002",
+      "gemini-4-neon-high",
+      [u1, u2].map(contentFingerprint),
+      2,
+      [cp0],
+      ["00000000-0000-4000-8000-000000000099", "00000000-0000-4000-8000-000000000098"],
+    )
+    const protectedIds = map.activeAndRetainedSessionIds()
+    expect(protectedIds.has("00000000-0000-4000-8000-000000000001")).toBe(true)
+    expect(protectedIds.has("00000000-0000-4000-8000-000000000002")).toBe(true)
+    expect(protectedIds.has("00000000-0000-4000-8000-000000000099")).toBe(false)
+
+    map.removePendingPruneIds(new Set(["00000000-0000-4000-8000-000000000099"]))
+    expect(map.get("primary:ses_prune")?.pendingPruneSessionIDs).toEqual([
+      "00000000-0000-4000-8000-000000000098",
+    ])
+  })
+})

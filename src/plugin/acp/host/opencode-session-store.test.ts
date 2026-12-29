@@ -51,6 +51,45 @@ describe("opencode session store", () => {
     expect(loaded?.fingerprintVersion).toBeUndefined()
   })
 
+  it("preserves checkpoints and pendingPruneSessionIDs across round-trips and drops invalid entries", async () => {
+    const cpRecord: AcpSessionRecord = {
+      ...record,
+      keyID: "primary:ses_cp",
+      fingerprintVersion: 2,
+      checkpoints: [
+        { agySessionID: "cp-1", fingerprints: ["fp-0", "fp-1"], fingerprintVersion: 2 },
+        { agySessionID: "cp-2", fingerprints: ["fp-0"] },
+      ],
+      pendingPruneSessionIDs: ["old-1", "old-2"],
+    }
+    await store.save(cpRecord)
+    expect(await store.load("primary:ses_cp")).toEqual(cpRecord)
+
+    storage.set("acp/session/default/primary:ses_cp_mixed", {
+      ...record,
+      keyID: "primary:ses_cp_mixed",
+      checkpoints: [
+        null,
+        { agySessionID: 42, fingerprints: [] },
+        { agySessionID: "cp-ok", fingerprints: ["fp-0", 123], fingerprintVersion: 99 },
+      ],
+      pendingPruneSessionIDs: ["", 7, "prune-ok"],
+    })
+    const loaded = await store.load("primary:ses_cp_mixed")
+    expect(loaded?.checkpoints).toEqual([{ agySessionID: "cp-ok", fingerprints: ["fp-0"] }])
+    expect(loaded?.pendingPruneSessionIDs).toEqual(["prune-ok"])
+
+    storage.set("acp/session/default/primary:ses_cp_empty", {
+      ...record,
+      keyID: "primary:ses_cp_empty",
+      checkpoints: [],
+      pendingPruneSessionIDs: [],
+    })
+    const emptyLoaded = await store.load("primary:ses_cp_empty")
+    expect(emptyLoaded?.checkpoints).toBeUndefined()
+    expect(emptyLoaded?.pendingPruneSessionIDs).toBeUndefined()
+  })
+
   it("returns undefined for an unknown key", async () => {
     expect(await store.load("primary:ses_missing")).toBeUndefined()
   })

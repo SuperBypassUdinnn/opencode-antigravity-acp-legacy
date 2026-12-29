@@ -39,6 +39,9 @@ const REGISTRY_KEYS = [
   "acp_tool_expose",
   "acp_tool_expose_allowlist",
   "acp_subagent_shadow_sessions",
+  "acp_revert_checkpoints",
+  "acp_revert_max_forks_per_process",
+  "acp_revert_prune_on_recycle",
   "debug",
 ] as const;
 
@@ -96,9 +99,9 @@ const schemaPath = new URL("../../../assets/antigravity.schema.json", import.met
 const docsPath = new URL("../../../docs/SETTINGS.md", import.meta.url);
 
 describe("setting registry key count and coverage", () => {
-  it("has exactly 26 verified v2 keys with unique names", () => {
-    expect(SETTINGS).toHaveLength(26);
-    expect(new Set(SETTINGS.map((def) => def.key)).size).toBe(26);
+  it("has exactly 29 verified v2 keys with unique names", () => {
+    expect(SETTINGS).toHaveLength(29);
+    expect(new Set(SETTINGS.map((def) => def.key)).size).toBe(29);
     for (const def of SETTINGS) {
       expect(def.status).toBe("verified");
     }
