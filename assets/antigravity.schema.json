@@ -50,6 +50,15 @@
       ],
       "description": "How auxiliary OpenCode requests (title, compaction, generate) are handled: agy routes them through isolated agy ACP sessions; skip fails them locally without spawning agy."
     },
+    "acp_compaction_strategy": {
+      "default": "in-place",
+      "type": "string",
+      "enum": [
+        "in-place",
+        "aux"
+      ],
+      "description": "Where eligible compaction requests run: in-place reuses the warm loaded primary agy session with three-layer tool-free gating and automatic aux fallback; aux always uses the isolated auxiliary child. Ignored when acp_aux_requests is skip."
+    },
     "agy_path": {
       "default": "agy",
       "type": "string",

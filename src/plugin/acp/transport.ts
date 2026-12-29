@@ -251,6 +251,10 @@ export interface AcpTransportConfig {
   // Whether auxiliary (title/compaction/generate) requests proceed through agy
   // ("agy") or are rejected locally before spawning ("skip").
   auxRequests?: "agy" | "skip"
+  // Where eligible compaction requests run when auxRequests is "agy":
+  // "in-place" reuses the warm loaded primary session with tool-free gating
+  // and automatic aux fallback; "aux" always uses the isolated auxiliary child.
+  compactionStrategy?: "in-place" | "aux"
   // Per-profile spawn environment (HOME set to the profile home, credential
   // variables stripped). Used as-is for the agy child; real HOME is never merged
   // back in. AGY_CLI_DISABLE_AUTO_UPDATE is always added by the connection.

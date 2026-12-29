@@ -19,6 +19,7 @@ const REGISTRY_KEYS = [
   "default_profile",
   "max_profiles",
   "acp_aux_requests",
+  "acp_compaction_strategy",
   "agy_path",
   "acp_min_version",
   "acp_sandbox",
@@ -99,9 +100,9 @@ const schemaPath = new URL("../../../assets/antigravity.schema.json", import.met
 const docsPath = new URL("../../../docs/SETTINGS.md", import.meta.url);
 
 describe("setting registry key count and coverage", () => {
-  it("has exactly 29 verified v2 keys with unique names", () => {
-    expect(SETTINGS).toHaveLength(29);
-    expect(new Set(SETTINGS.map((def) => def.key)).size).toBe(29);
+  it("has exactly 30 verified v2 keys with unique names", () => {
+    expect(SETTINGS).toHaveLength(30);
+    expect(new Set(SETTINGS.map((def) => def.key)).size).toBe(30);
     for (const def of SETTINGS) {
       expect(def.status).toBe("verified");
     }
@@ -151,6 +152,7 @@ describe("setting defaults", () => {
     expect(DEFAULT_CONFIG.acp_tool_expose).toBe(false);
     expect(DEFAULT_CONFIG.acp_tool_expose_allowlist).toEqual([]);
     expect(DEFAULT_CONFIG.acp_aux_requests).toBe("agy");
+    expect(DEFAULT_CONFIG.acp_compaction_strategy).toBe("in-place");
     expect(DEFAULT_CONFIG).not.toHaveProperty("acp_auto_compact_override");
     expect(DEFAULT_CONFIG.profiles).toEqual({});
     expect(DEFAULT_CONFIG.default_profile).toBe("default");
@@ -239,6 +241,24 @@ describe("acp_thought_level", () => {
   });
   it("rejects thought levels outside the enum", () => {
     expect(() => AntigravityConfigSchema.parse({ acp_thought_level: "maximum" })).toThrow();
+  });
+});
+
+describe("acp_compaction_strategy", () => {
+  it("defaults to in-place", () => {
+    expect(AntigravityConfigSchema.parse({}).acp_compaction_strategy).toBe("in-place");
+    expect(DEFAULT_CONFIG.acp_compaction_strategy).toBe("in-place");
+  });
+  it.each(["in-place", "aux"])("accepts %s", (value) => {
+    expect(
+      AntigravityConfigSchema.parse({ acp_compaction_strategy: value }).acp_compaction_strategy,
+    ).toBe(value);
+  });
+  it("rejects values outside in-place|aux", () => {
+    expect(() => AntigravityConfigSchema.parse({ acp_compaction_strategy: "warm" })).toThrow();
+    expect(() =>
+      AntigravityConfigSchema.parse({ acp_compaction_strategy: 1 as unknown as string }),
+    ).toThrow();
   });
 });
 

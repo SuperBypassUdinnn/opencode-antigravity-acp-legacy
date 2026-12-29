@@ -55,6 +55,7 @@ const configVersionSchema = z.literal(2).default(2);
 const defaultProfileSchema = z.string().default("default");
 const maxProfilesSchema = z.number().int().min(1).max(10).default(5);
 const acpAuxRequestsSchema = z.enum(["agy", "skip"]).default("agy");
+const acpCompactionStrategySchema = z.enum(["in-place", "aux"]).default("in-place");
 
 const agyPathSchema = z.string().default("agy");
 const acpMinVersionSchema = z.string().default("1.5.22");
@@ -91,6 +92,7 @@ export const AntigravityConfigSchema = z.object({
   default_profile: defaultProfileSchema,
   max_profiles: maxProfilesSchema,
   acp_aux_requests: acpAuxRequestsSchema,
+  acp_compaction_strategy: acpCompactionStrategySchema,
   agy_path: agyPathSchema,
   acp_min_version: acpMinVersionSchema,
   acp_sandbox: acpSandboxSchema,
@@ -194,6 +196,17 @@ export const SETTINGS: readonly SettingDefinition[] = [
     since: "1.6.0",
     scope: "both",
     description: "How auxiliary OpenCode requests (title, compaction, generate) are handled: agy routes them through isolated agy ACP sessions; skip fails them locally without spawning agy.",
+  },
+  {
+    key: "acp_compaction_strategy",
+    schema: acpCompactionStrategySchema,
+    defaultValue: "in-place",
+    channel: "acp-config",
+    applies: "turn",
+    status: "verified",
+    since: "1.6.4",
+    scope: "both",
+    description: "Where eligible compaction requests run: in-place reuses the warm loaded primary agy session with three-layer tool-free gating and automatic aux fallback; aux always uses the isolated auxiliary child. Ignored when acp_aux_requests is skip.",
   },
   {
     key: "agy_path",
