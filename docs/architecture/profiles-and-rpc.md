@@ -1,0 +1,41 @@
+# Profiles, Isolated Homes, Settings Service, and Dashboard RPC
+
+Detailed design reference extracted from [ARCHITECTURE.md](../ARCHITECTURE.md). Covers `$HOME` validation, dotfile linking, profile environment construction, `SettingsService`, `AntigravityDashboardRpc`, and the `/antigravity` TUI dashboard contract.
+
+## Profile home validation and ownership
+
+`prepareNamedProfileHome` rejects `/`, the real `HOME`, ancestors of real `HOME`, system directories, symlinked final paths, duplicate paths, and nested profile paths. Managed directories are created under `profilesDir/<id>/home` with mode `0700` and an `.opencode-antigravity-acp-owner.json` marker (`{ version: 1, profileId }`). A pre-existing custom absolute directory is accepted as `ownership: "user"` without writing a marker. `removeProfileHome` removes only a non-symlink plugin-marked directory with a matching id and never deletes symlink targets outside the directory.
+
+## Dotfile linking
+
+`linkProfileDotfiles` links only exact regular files from the S1-approved allowlist (empty when S1 approved none), skips missing sources, rejects excluded credential paths and symlink-escaping paths, and creates real intermediate directories. Writes through a link reach the real user file.
+
+## Environment construction
+
+`buildProfileEnvironment` sets `HOME` to the profile, removes every variable in `S1_BLOCKED_ENV_VARIABLES` (always including `HOME` redirects and credential state variables), retains unrelated host variables, and never falls back to real `HOME`. `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true` is pinned in non-default-HOME profile environments only (S8 result). `ProfileRuntimeManager.createStack` passes `isDefaultHome: profile.builtin`, so the builtin `default` profile keeps its OS keyring login under the real `HOME` (including under `managed` scope where `--gemini-dir` points at the plugin-managed Gemini root); named profiles stay pinned to file-based token storage under the profile `HOME`.
+
+## Settings service
+
+`SettingsService.list` exposes all keys with effective value, default, provenance (`default`/`user`/`project`), channel, applies, editable, risk, and validation state. `save` validates against the registry and compaction parser, rejects unknown/non-editable keys, requires `confirmRisky: true` for `acp_auto_approve: true` or `acp_permission_fallback: "allow"`, writes user config only through `writeUserConfig` at the resolved user config directory (never the project directory), preserves unknown keys, drops obsolete keys, and calls `markRestartPending` for changed spawn-time keys. `migrate` rewrites with `reason: "explicit-migration"`, refuses invalid JSON, and never writes the project file.
+
+## Dashboard RPC (`AntigravityDashboardRpc`)
+
+Exposes `status`, `profiles`, `profileCreate`, `profileSelect`, `profileSetDefault`, `profileDelete`, `profileRetryAfterReview`, `profileLoginPrimaryStart`, `profileLoginPrimaryComplete`, `profileLoginAuxiliaryStart`, `profileLoginAuxiliaryComplete`, `profileLoginStatus`, `quotaGet`, `settingsList`, `settingsSave`, `migrate`, and `doctor`.
+
+Outputs never include tokens, raw login identity, or backup contents. Every handler output passes through a JSON round-trip at registration so no explicitly-`undefined` key can break the RPC JSON encoder. Missing or unreadable profile homes fail explicitly without creating directories, login completion failures return fixed stage-specific messages rather than raw stderr, and auxiliary login failures in the TUI offer the status recheck follow-up consistently.
+
+A start RPC keeps its spawned `agy login --no-browser` child alive (one per `<stage>:<profileID>`) and the matching complete pastes the authorization code into that same child; a complete with no live pending child fails with "login session expired; start again". Pending-entry cleanup checks entry identity so a superseded complete cannot kill a newer start's replacement child. The start timeout is armed immediately after spawning, and URL capture settles immediately on child `error`, `exit`, or timeout.
+
+## `/antigravity` TUI dashboard contract
+
+The `/antigravity` command resolves the active session id from the host router: on a session route panels act on that session's profile, elsewhere on the default profile. `status` and `profileSelect` reject an empty session id, and the profiles panel refuses session selection when no session is bound. Login RPC rejections surface operation-named alerts with an optional status recheck.
+
+The dashboard menu loops: before each render it refetches `rpc.status` inside a per-action boundary, renders the six areas in contracted order plus `Close`, and returns to the menu after an area completes or cancels. Esc at the main menu exits; `Close` exits. A failed status fetch alerts `Fetch dashboard state failed`, keeps the menu open, and renders `state unavailable` via the `DashboardStatus` discriminated union (`{ available: false }`).
+
+No dashboard dialog ends in a dead end:
+- Quota failures offer a direct "Switch profile" select that re-runs `quotaGet` without calling `profileSelect`.
+- Spawn-time settings saves report factually that the saved key stays pending until the profile runtime is recreated.
+- Doctor renders through a custom `dialog.show` surface backed by `showWideContent` and an OpenTUI JSX element (`src/tui/view.tsx`, loaded lazily; `@opentui/solid` optional peer dependency, `solid-js` runtime dependency). Doctor states its snapshot timestamp and staleness, offers "Open Settings", "Open Migrate", and "Close", and binds `ctrl+r` to refresh (leaving letter keys free for select search). The tool-exposure section reports loaded config and host capability state content-free.
+- Toasts use explicit variants (`success` for verified RPC outcomes, `info` for progress and cancel notices).
+
+E2E note: `script/test-opencode-package.mjs` covers concurrent permission requests and 429 degrade-retry against the synthetic agent. Interactive dashboard settings-save is `NOT PERFORMED` headlessly and covered by `SettingsService` regression tests.
