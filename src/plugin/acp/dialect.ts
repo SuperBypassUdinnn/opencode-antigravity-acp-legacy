@@ -19,8 +19,41 @@ export interface AcpNotice {
 
 const APPEAL_URL = "https://antigravity.google.com/appeal"
 const appealUrlPattern = /https?:\/\/antigravity\.google\.com\/appeal[^\s"']*/i
+const MAX_AGENT_NOTICE_LENGTH = 2000
 
-export function classifyNoticeText(text: string): AcpNotice {
+export type NoticeTextSource = "structured" | "agent_message"
+
+function isAgentMessageNoticeText(text: string): boolean {
+  const normalized = text.replace(/\s+/g, " ").trim()
+  if (normalized.length === 0 || normalized.length > MAX_AGENT_NOTICE_LENGTH) return false
+  return (
+    /^(?:(?:(?:your|this|the)\s+)?(?:account|service)\b.{0,240}\b(?:terms of service|violat\w*\s+(?:of\s+)?terms of service)\b|(?:violation of terms of service\b)|(?:terms of service\b.{0,120}\b(?:disabled|blocked|suspended)\b)|(?:(?:submit appeal:\s*)?https?:\/\/antigravity\.google\.com\/appeal\S*$))/i.test(
+      normalized,
+    ) ||
+    /^(?:please\s+)?verify your account\b/i.test(normalized) ||
+    /^(?:(?:(?:this|the)\s+model|your\s+account)\s+(?:requires?|needs)\s+(?:a\s+|an\s+)?license\b|license\b.{0,120}\b(?:required|rejected|accept(?:ance|ed)?)\b|you\s+(?:must|need to)\s+(?:accept|review)\s+(?:the\s+)?license\b)/i.test(
+      normalized,
+    ) ||
+    /^(?:(?:your|the)\s+)?quota\b.{0,120}\b(?:exhausted|limit reached|rate limit)\b/i.test(normalized) ||
+    /^(?:⚠\s*)?RESOURCE[_ ]EXHAUSTED\b/i.test(normalized) ||
+    /^(?:(?:please\s+)?sign in\b|(?:you are|user is)\s+not logged in\b|not logged in\b|unauthenticated\b)/i.test(
+      normalized,
+    ) ||
+    /^agy\.security\.warning\b/i.test(normalized)
+  )
+}
+
+export function classifyNoticeText(
+  text: string,
+  source: NoticeTextSource = "structured",
+): AcpNotice {
+  // agent_message_chunk carries ordinary model output too. Only treat it as a
+  // notice when the whole chunk is shaped like one of the canonical notices,
+  // so assistant prose or code mentioning license_required cannot bench a
+  // profile. Structured notice fields and error payloads stay authoritative.
+  if (source === "agent_message" && !isAgentMessageNoticeText(text)) {
+    return { kind: "none", message: text }
+  }
   const lowered = text.toLowerCase()
 
   // Order matters: TOS before verification before quota. A TOS notice may

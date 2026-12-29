@@ -2302,6 +2302,22 @@ describe("AcpRuntime notice callback", () => {
     await runtime.dispose()
   })
 
+  it("does not treat assistant text mentioning license_required as a license notice", async () => {
+    const notices: AcpNotice[] = []
+    const { fake } = spawnSpy("license-mention", { sessionCount: 2 })
+    const runtime = buildRuntime(fake, {
+      onNotice: (notice: AcpNotice) => notices.push(notice),
+    })
+    const sink = { onUpdate: (update: AcpUpdate): void => {} }
+    const outcome = await (await runtime.startTurn({ key, modelId, contents }, sink)).done
+    expect(typeof outcome.sessionId).toBe("string")
+    expect(notices.some((n) => n.kind === "license_required")).toBe(false)
+    expect(runtime.getFlags().licenseRequired).toBe(false)
+    const nextOutcome = await (await runtime.startTurn({ key, modelId, contents }, sink)).done
+    expect(typeof nextOutcome.sessionId).toBe("string")
+    await runtime.dispose()
+  })
+
   it("keeps security_warning non-benching: the turn succeeds and no bench flag is set", async () => {
     const { fake } = spawnSpy("security-warning")
     const runtime = buildRuntime(fake)

@@ -108,24 +108,34 @@ function createAbortError(message = "ACP request aborted"): Error {
   return err
 }
 
+interface NoticeCandidate {
+  text: string
+  notice: AcpNotice
+}
+
 /**
- * Extract the notice-relevant text from a session/update notification:
- * agent_message_chunk content text, or a string `notice` field. Undefined
- * when the update carries neither. Shared by live turns and prefix replay so
- * both paths classify account notices identically (spec 6.3).
+ * Extract and classify notice-relevant text from a session/update
+ * notification: agent_message_chunk content text, or a string `notice` field.
+ * Undefined when the update carries neither. Shared by live turns and prefix
+ * replay so both paths classify account notices identically (spec 6.3).
+ * Agent message chunks use the strict in-band classifier because they also
+ * carry ordinary assistant prose and code.
  */
-function noticeTextFromUpdate(update: AcpUpdate): string | undefined {
+function noticeCandidateFromUpdate(update: AcpUpdate): NoticeCandidate | undefined {
   const kind = String(update.update["sessionUpdate"] ?? "")
   if (kind === "agent_message_chunk") {
     const content = update.update["content"]
     if (content && typeof content === "object") {
       const text = (content as { text?: unknown }).text
-      if (typeof text === "string") return text
+      if (typeof text === "string") {
+        return { text, notice: classifyNoticeText(text, "agent_message") }
+      }
     }
     return undefined
   }
   if (typeof update.update["notice"] === "string") {
-    return update.update["notice"] as string
+    const text = update.update["notice"] as string
+    return { text, notice: classifyNoticeText(text, "structured") }
   }
   return undefined
 }
@@ -1047,9 +1057,9 @@ export class AcpRuntime {
               // replay prefix: consume updates without emitting to the client,
               // but still classify account notices (spec 6.3)
               if (replayNotice !== null) return
-              const noticeText = noticeTextFromUpdate(update)
-              if (noticeText === undefined) return
-              const notice = classifyNoticeText(noticeText)
+              const candidate = noticeCandidateFromUpdate(update)
+              if (candidate === undefined) return
+              const notice = candidate.notice
               if (notice.kind !== "none" && notice.kind !== "security_warning") {
                 replayNotice =
                   notice.kind === "tos_disabled" && notice.appealUrl
@@ -1112,9 +1122,9 @@ export class AcpRuntime {
                 cp.agySessionID,
                 sessionCwd,
                 (update) => {
-                  const noticeText = noticeTextFromUpdate(update)
-                  if (noticeText === undefined) return
-                  const notice = classifyNoticeText(noticeText)
+                  const candidate = noticeCandidateFromUpdate(update)
+                  if (candidate === undefined) return
+                  const notice = candidate.notice
                   if (notice.kind === "none" || notice.kind === "security_warning") return
                   throw new Error(
                     notice.kind === "tos_disabled" && notice.appealUrl
@@ -1270,9 +1280,9 @@ export class AcpRuntime {
               // not skipped — a non-none/non-security_warning notice throws
               // into the same enrichTurnFailure path (spec 6.3, section 8).
               (update) => {
-                const noticeText = noticeTextFromUpdate(update)
-                if (noticeText === undefined) return
-                const notice = classifyNoticeText(noticeText)
+                const candidate = noticeCandidateFromUpdate(update)
+                if (candidate === undefined) return
+                const notice = candidate.notice
                 if (notice.kind === "none" || notice.kind === "security_warning") return
                 throw new Error(
                   notice.kind === "tos_disabled" && notice.appealUrl
@@ -1337,9 +1347,9 @@ export class AcpRuntime {
                   geminiPartsToAcpBlocks(deidTurn.contents.slice(0, -1).flatMap((content) => content.parts)),
                   (update) => {
                     if (replayNotice !== null) return
-                    const noticeText = noticeTextFromUpdate(update)
-                    if (noticeText === undefined) return
-                    const notice = classifyNoticeText(noticeText)
+                    const candidate = noticeCandidateFromUpdate(update)
+                    if (candidate === undefined) return
+                    const notice = candidate.notice
                     if (notice.kind === "none" || notice.kind === "security_warning") return
                     replayNotice =
                       notice.kind === "tos_disabled" && notice.appealUrl
@@ -1556,17 +1566,17 @@ export class AcpRuntime {
               }
             }
           }
-          const noticeText = noticeTextFromUpdate(update)
-          if (noticeText !== undefined) {
+          const candidate = noticeCandidateFromUpdate(update)
+          if (candidate !== undefined) {
             // A soft failure returned as assistant text (e.g. an invalid
             // compaction threshold) is rejected as an agy/plugin error and is
             // never synthesized as model text (spec 7.3).
-            const softFailure = detectSoftFailure(noticeText)
+            const softFailure = detectSoftFailure(candidate.text)
             if (softFailure !== undefined) {
               failure = new Error(`agy soft failure: ${softFailure.message}`)
               return
             }
-            const notice = classifyNoticeText(noticeText)
+            const notice = candidate.notice
             if (notice.kind !== "none") {
               this.onNotice?.(notice)
             }

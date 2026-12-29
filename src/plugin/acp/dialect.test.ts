@@ -97,6 +97,54 @@ describe("classifyNoticeText", () => {
   it("is case-insensitive", () => {
     expectNotice(classifyNoticeText("VIOLATION OF TERMS OF SERVICE"), "tos_disabled")
   })
+
+  it("ignores assistant prose and code that mentions license_required", () => {
+    const falsePositives = [
+      ' === "license_required") && notice.appealUrl',
+      "The bug labeled `license_required` twice in the assistant response.",
+      "**saling berkaitan** - bahkan bug `license_required` terjadi dua kali",
+    ]
+    for (const text of falsePositives) {
+      expectNotice(classifyNoticeText(text, "agent_message"), "none")
+    }
+  })
+
+  it("still classifies canonical notices from agent message text", () => {
+    expectNotice(
+      classifyNoticeText(
+        "This model requires a license acceptance to continue. Please review the license terms.",
+        "agent_message",
+      ),
+      "license_required",
+    )
+    expectNotice(
+      classifyNoticeText("license acceptance required to use this model", "agent_message"),
+      "license_required",
+    )
+    expectNotice(
+      classifyNoticeText("Your account requires a license acceptance to continue.", "agent_message"),
+      "license_required",
+    )
+    expectNotice(classifyNoticeText(TOS_TEXT, "agent_message"), "tos_disabled")
+    expectNotice(
+      classifyNoticeText("Your account has violated terms of service", "agent_message"),
+      "tos_disabled",
+    )
+    expectNotice(
+      classifyNoticeText("please verify your account before continuing", "agent_message"),
+      "verification_required",
+    )
+    expectNotice(classifyNoticeText("your quota has been exhausted", "agent_message"), "quota_exhausted")
+    expectNotice(
+      classifyNoticeText(
+        "⚠ RESOURCE_EXHAUSTED (code 429): Resource has been exhausted (e.g. check quota).",
+        "agent_message",
+      ),
+      "quota_exhausted",
+    )
+    expectNotice(classifyNoticeText("please sign in to continue", "agent_message"), "auth_failure")
+    expectNotice(classifyNoticeText("agy.security.warning: token mismatch", "agent_message"), "security_warning")
+  })
 })
 
 describe("formatToolNarration", () => {
