@@ -10,7 +10,7 @@ import { AcpConnection } from "./connection"
 import type { AcpProcess } from "./connection"
 import { createFakeAgy } from "./testing/fake-agy"
 import type { AcpPermissionOption } from "./types"
-import type { AcpToolCallObservation, EditAttributionBridge, PermissionGateway, ToolPartGateway } from "./ports"
+import type { AcpToolCallObservation, EditAttributionBridge, PermissionGateway, SubagentSessionBridge, ToolPartGateway } from "./ports"
 import type { SpawnAcpProcess } from "./connection"
 import { AcpTransport, type AcpTransportConfig, composeAcpModelId, resolveAcpMode, resolveAcpThinkingTier, resolveAcpThoughtLevel, synthesizerDisplayMode, validateSystemPromptAppend } from "./transport"
 import type { AcpSessionInfo } from "./types"
@@ -1966,6 +1966,216 @@ describe("AcpTransport auxRequests skip", () => {
       const body = await res.json()
       expect(body.candidates?.[0]?.content?.parts?.[0]?.text).toBe("PONG")
       expect(spawnCount).toBe(1)
+    } finally {
+      await transport.dispose()
+    }
+  })
+
+  it("rejects compaction locally when auxRequests is skip even with compactionStrategy in-place", async () => {
+    let spawnCount = 0
+    const transport = new AcpTransport({
+      config: {
+        ...spawnOpts(),
+        auxRequests: "skip",
+        compactionStrategy: "in-place",
+        idleMs: 5000,
+        permissionFallback: "deny",
+      },
+      cwd: "/tmp/agy-acp-transport-skip-inplace-test",
+      spawnProcess: () => {
+        spawnCount += 1
+        return createFakeAgy("pong")
+      },
+    })
+    try {
+      await expect(
+        post(transport, "gemini-4-neon-high", { contents: contents("compact") }, true, {
+          "x-opencode-session-id": "ses_skip_inplace",
+          "x-opencode-acp-kind": "compaction",
+        }),
+      ).rejects.toThrow("auxiliary compaction requests are disabled")
+      expect(spawnCount).toBe(0)
+    } finally {
+      await transport.dispose()
+    }
+  })
+})
+
+describe("AcpTransport compaction side-effect suppression", () => {
+  function createFakeRuntimeWithToolAndUsage() {
+    let resolveDone!: (value: { result: { stopReason: string } }) => void
+    const done = new Promise<{ result: { stopReason: string } }>((resolve) => {
+      resolveDone = resolve
+    })
+    const recordVerifiedWindow = vi.fn().mockResolvedValue(undefined)
+    const startTurn = vi.fn(
+      async (
+        _input: unknown,
+        hooks: { onUpdate: (update: { sessionId: string; update: Record<string, unknown> }) => void },
+      ) => {
+        setTimeout(() => {
+          hooks.onUpdate({
+            sessionId: "agy-sess-1",
+            update: {
+              sessionUpdate: "tool_call",
+              toolCallId: "call_1",
+              title: "echo hi",
+              status: "completed",
+            },
+          })
+          hooks.onUpdate({
+            sessionId: "agy-sess-1",
+            update: {
+              sessionUpdate: "agent_message_chunk",
+              content: { type: "text", text: "summary body" },
+            },
+          })
+          hooks.onUpdate({
+            sessionId: "agy-sess-1",
+            update: {
+              sessionUpdate: "usage_update",
+              used: 12000,
+              size: 100000,
+            },
+          })
+          resolveDone({ result: { stopReason: "end_turn" } })
+        }, 0)
+        return { done, cancel: vi.fn() }
+      },
+    )
+    return {
+      startTurn,
+      recordVerifiedWindow,
+      dispose: vi.fn().mockResolvedValue(undefined),
+    }
+  }
+
+  it("suppresses tool observations, narration, and verifiedWindow on compaction turns while keeping text and usage", async () => {
+    const toolParts: ToolPartGateway = {
+      reflect: vi.fn().mockResolvedValue(true),
+    }
+    const editAttribution: EditAttributionBridge = {
+      record: vi.fn(),
+    }
+    const subagentSessions: SubagentSessionBridge = {
+      record: vi.fn(),
+    }
+    const fakeRuntime = createFakeRuntimeWithToolAndUsage()
+    const transport = new AcpTransport({
+      config: {
+        ...spawnOpts(),
+        idleMs: 5000,
+        permissionFallback: "deny",
+        toolNarration: "full",
+        toolParts,
+        editAttribution,
+        subagentSessions,
+      },
+      cwd: "/tmp/agy-acp-transport-compaction-test",
+      runtime: fakeRuntime as unknown as import("./runtime").AcpRuntime,
+    })
+    try {
+      const res = await post(
+        transport,
+        "gemini-4-neon-high",
+        { contents: contents("summarize above") },
+        true,
+        {
+          "x-opencode-session-id": "ses_compact",
+          "x-opencode-acp-kind": "compaction",
+        },
+      )
+      expect(res.status).toBe(200)
+      const body = await res.text()
+      expect(body).toContain("summary body")
+      expect(body).toContain('"promptTokenCount":12000')
+      expect(body.split("\n").some((line) => line.includes("[tool]"))).toBe(false)
+      expect(toolParts.reflect).not.toHaveBeenCalled()
+      expect(editAttribution.record).not.toHaveBeenCalled()
+      expect(subagentSessions.record).not.toHaveBeenCalled()
+      expect(fakeRuntime.recordVerifiedWindow).not.toHaveBeenCalled()
+    } finally {
+      await transport.dispose()
+    }
+  })
+
+  it("suppresses [tool] narration on compaction turns even without toolParts", async () => {
+    const fakeRuntime = createFakeRuntimeWithToolAndUsage()
+    const transport = new AcpTransport({
+      config: {
+        ...spawnOpts(),
+        idleMs: 5000,
+        permissionFallback: "deny",
+        toolNarration: "summary",
+      },
+      cwd: "/tmp/agy-acp-transport-compaction-narration-test",
+      runtime: fakeRuntime as unknown as import("./runtime").AcpRuntime,
+    })
+    try {
+      const res = await post(
+        transport,
+        "gemini-4-neon-high",
+        { contents: contents("summarize above") },
+        true,
+        {
+          "x-opencode-session-id": "ses_compact_narration",
+          "x-opencode-acp-kind": "compaction",
+        },
+      )
+      expect(res.status).toBe(200)
+      const body = await res.text()
+      expect(body).toContain("summary body")
+      expect(body.split("\n").some((line) => line.includes("[tool]"))).toBe(false)
+      expect(fakeRuntime.recordVerifiedWindow).not.toHaveBeenCalled()
+    } finally {
+      await transport.dispose()
+    }
+  })
+
+  it("keeps tool observation and verifiedWindow active on primary turns", async () => {
+    const toolParts: ToolPartGateway = {
+      reflect: vi.fn().mockResolvedValue(true),
+    }
+    const editAttribution: EditAttributionBridge = {
+      record: vi.fn(),
+    }
+    const subagentSessions: SubagentSessionBridge = {
+      record: vi.fn(),
+    }
+    const fakeRuntime = createFakeRuntimeWithToolAndUsage()
+    const transport = new AcpTransport({
+      config: {
+        ...spawnOpts(),
+        idleMs: 5000,
+        permissionFallback: "deny",
+        toolNarration: "summary",
+        toolParts,
+        editAttribution,
+        subagentSessions,
+      },
+      cwd: "/tmp/agy-acp-transport-primary-test",
+      runtime: fakeRuntime as unknown as import("./runtime").AcpRuntime,
+    })
+    try {
+      const res = await post(
+        transport,
+        "gemini-4-neon-high",
+        { contents: contents("run echo") },
+        true,
+        {
+          "x-opencode-session-id": "ses_primary",
+          "x-opencode-acp-kind": "primary",
+        },
+      )
+      expect(res.status).toBe(200)
+      await res.text()
+      expect(toolParts.reflect).toHaveBeenCalledTimes(1)
+      expect(editAttribution.record).toHaveBeenCalledTimes(1)
+      expect(subagentSessions.record).toHaveBeenCalledTimes(1)
+      expect(fakeRuntime.recordVerifiedWindow).toHaveBeenCalledWith("gemini-4-neon-high", {
+        used: 12000,
+        size: 100000,
+      })
     } finally {
       await transport.dispose()
     }
