@@ -5,6 +5,7 @@
 import { describe, expect, it } from "vitest"
 import {
   AcpSessionMap,
+  AGY_MAX_PROMPT_BYTES,
   boundedPrefixBlocks,
   blockBytes,
   BOUNDED_HANDOFF_BUDGET_BYTES,
@@ -15,10 +16,14 @@ import {
   hasSerializablePart,
   isCompactionCheckpoint,
   legacyContentFingerprint,
+  MAX_PREFIX_CHUNKS,
+  planChunkedPrefix,
+  splitTextIntoUtf8Chunks,
   TOOL_CALL_TAG,
   TOOL_FILE_TAG,
   TOOL_PART_TAG,
   TOOL_RESULT_TAG,
+  totalTextBytes,
   type GeminiContent,
   type GeminiPart,
   type TurnPlan,
@@ -619,5 +624,76 @@ describe("AcpSessionMap checkpoints (Option B)", () => {
     expect(map.get("primary:ses_prune")?.pendingPruneSessionIDs).toEqual([
       "00000000-0000-4000-8000-000000000098",
     ])
+  })
+
+  it("updates modelId when commitDelta receives a new modelId", () => {
+    const map = new AcpSessionMap()
+    map.commitFresh("s-model", "agy-1", "gemini-4-neon-high", [u1])
+    map.commitDelta("s-model", map.get("s-model")!, [a1, u2], { modelId: "gemini-helium-high" })
+    expect(map.get("s-model")?.modelId).toBe("gemini-helium-high")
+  })
+})
+
+describe("chunked prefix delivery (agy per-prompt byte ceiling)", () => {
+  it("returns a single unchanged chunk when text fits within maxChunkBytes", () => {
+    const input: AcpContentBlock[] = [{ type: "text", text: "hello" }, { type: "text", text: "world" }]
+    expect(totalTextBytes(input)).toBe(10)
+    expect(planChunkedPrefix(input, { maxChunkBytes: 100, maxChunks: 6 })).toEqual({
+      chunks: [input],
+      omittedBytes: 0,
+      omittedChunks: 0,
+    })
+    expect(AGY_MAX_PROMPT_BYTES).toBe(120_000)
+    expect(MAX_PREFIX_CHUNKS).toBe(6)
+  })
+
+  it("splits oversized text blocks safely on UTF-8 boundaries without losing bytes or splitting surrogates", () => {
+    const surrogate = "\uD834\uDD1E"
+    const textVal = `START-${surrogate.repeat(500)}-END`
+    const pieces = splitTextIntoUtf8Chunks(textVal, 500)
+    expect(pieces.length).toBeGreaterThan(1)
+    expect(pieces.join("")).toBe(textVal)
+    for (const piece of pieces) {
+      expect(new TextEncoder().encode(piece).length).toBeLessThanOrEqual(500)
+      expect(piece).not.toContain("\uFFFD")
+    }
+  })
+
+  it("packs multiple blocks into bounded chunks without omitting anything when within maxChunks", () => {
+    const input: AcpContentBlock[] = Array.from({ length: 6 }, (_, i) => ({
+      type: "text" as const,
+      text: `BLOCK-${i}-` + "a".repeat(400),
+    }))
+    const plan = planChunkedPrefix(input, { maxChunkBytes: 1_000, maxChunks: 6 })
+    expect(plan.omittedChunks).toBe(0)
+    expect(plan.omittedBytes).toBe(0)
+    expect(plan.chunks.length).toBeGreaterThan(1)
+    expect(plan.chunks.length).toBeLessThanOrEqual(6)
+    const reconstructed = plan.chunks.flat().map((b) => (b.type === "text" ? b.text : "")).join("")
+    const original = input.map((b) => (b.type === "text" ? b.text : "")).join("")
+    expect(reconstructed).toBe(original)
+    for (const chunk of plan.chunks) {
+      expect(totalTextBytes(chunk)).toBeLessThanOrEqual(1_000)
+    }
+  })
+
+  it("preserves head checkpoint and newest tail chunks with an omission marker when exceeding maxChunks", () => {
+    const input: AcpContentBlock[] = [
+      { type: "text", text: "<conversation-checkpoint>\nHEAD-SUMMARY\n" + "h".repeat(300) },
+      ...Array.from({ length: 10 }, (_, i) => ({
+        type: "text" as const,
+        text: `MSG-${i}-` + "m".repeat(350),
+      })),
+    ]
+    const plan = planChunkedPrefix(input, { maxChunkBytes: 600, maxChunks: 4, preserveHead: true })
+    expect(plan.chunks).toHaveLength(4)
+    expect(plan.omittedChunks).toBeGreaterThan(0)
+    expect(plan.omittedBytes).toBeGreaterThan(0)
+    const headText = plan.chunks[0]!.map((b) => (b.type === "text" ? b.text : "")).join("")
+    const tailText = plan.chunks[3]!.map((b) => (b.type === "text" ? b.text : "")).join("")
+    expect(headText).toContain("HEAD-SUMMARY")
+    expect(tailText).toContain("MSG-9-")
+    const allText = plan.chunks.flat().map((b) => (b.type === "text" ? b.text : "")).join("\n")
+    expect(allText).toContain("omitted")
   })
 })

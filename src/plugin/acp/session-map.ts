@@ -1,6 +1,6 @@
-// Purpose: Bounded handoff primitives and the AcpSessionMap planning delta/fork/replayFresh/freshCompaction turns and committing session state.
-// Data & Logic Flow: boundedPrefixBlocks trims blocks newest-to-oldest within the budget; planTurn checks for a new leading compaction checkpoint, then computes the fingerprint LCP and returns a plan; geminiPartsToAcpBlocks serializes text, images, and historical tool parts into prompt blocks.
-// Key Components: BOUNDED_HANDOFF_BUDGET_BYTES, CHECKPOINT_CARVE_OUT_CHARS, COMPACTION_CHECKPOINT_TAG, isCompactionCheckpoint, blockBytes, utf8TrimToBytes, boundedPrefixBlocks, GeminiPart tool shapes, contentFingerprint (versioned), geminiPartsToAcpBlocks, TurnPlan, AcpSessionMap.
+// Purpose: Bounded handoff primitives, chunked prefix packing for agy's per-prompt ceiling, and AcpSessionMap planning delta/fork/replayFresh/freshCompaction turns and committing session state.
+// Data & Logic Flow: boundedPrefixBlocks trims replay prefixes to the 32 KB budget minus the 16 KB checkpoint carve-out (16 KB available); planChunkedPrefix packs oversized cold/compaction histories into UTF-8-safe chunks (preserving head checkpoint and newest tail); planTurn checks for a leading compaction checkpoint, then computes the fingerprint LCP and returns a plan; geminiPartsToAcpBlocks serializes text, images, and historical tool parts into prompt blocks.
+// Key Components: BOUNDED_HANDOFF_BUDGET_BYTES, CHECKPOINT_CARVE_OUT_CHARS, AGY_MAX_PROMPT_BYTES, MAX_PREFIX_CHUNKS, COMPACTION_CHECKPOINT_TAG, isCompactionCheckpoint, blockBytes, totalTextBytes, utf8TrimToBytes, splitTextIntoUtf8Chunks, planChunkedPrefix, boundedPrefixBlocks, GeminiPart tool shapes, contentFingerprint (versioned), geminiPartsToAcpBlocks, TurnPlan, AcpSessionMap.
 
 import type { AcpContentBlock } from "./types"
 
@@ -19,6 +19,18 @@ export const BOUNDED_HANDOFF_BUDGET_BYTES = 32_000
 
 /** Characters of the handoff budget reserved for compaction checkpoints. */
 export const CHECKPOINT_CARVE_OUT_CHARS = 16_000
+
+/**
+ * Conservative per-prompt UTF-8 text budget staying well below agy's ~190 KB
+ * `<USER_REQUEST>` tail-truncation ceiling (observed at 190,661 bytes).
+ */
+export const AGY_MAX_PROMPT_BYTES = 120_000
+
+/** Maximum number of historical context prefix chunks sent before the final prompt. */
+export const MAX_PREFIX_CHUNKS = 6
+
+/** Bytes reserved per chunk for wrapper footer or omission-marker text. */
+const CHUNK_WRAPPER_RESERVE_BYTES = 256
 
 /** Leading tag marking an OpenCode compaction checkpoint user message. */
 export const COMPACTION_CHECKPOINT_TAG = "<conversation-checkpoint>"
@@ -39,6 +51,155 @@ export function blockBytes(block: AcpContentBlock): number {
         ? block.data
         : block.resource.blob
   return new TextEncoder().encode(text).length
+}
+
+/** Total UTF-8 byte length of text blocks (the payload serialized into agy's `<USER_REQUEST>`). */
+export function totalTextBytes(blocks: AcpContentBlock[]): number {
+  const encoder = new TextEncoder()
+  let total = 0
+  for (const block of blocks) {
+    if (block.type === "text") {
+      total += encoder.encode(block.text).length
+    }
+  }
+  return total
+}
+
+/** Splits `text` into contiguous UTF-8-safe pieces each at most `maxBytes` bytes long. */
+export function splitTextIntoUtf8Chunks(text: string, maxBytes: number): string[] {
+  if (text.length === 0) return []
+  const effectiveMax = Math.max(4, maxBytes)
+  const chunks: string[] = []
+  let offset = 0
+  while (offset < text.length) {
+    const rest = text.slice(offset)
+    const piece = utf8TrimToBytes(rest, effectiveMax)
+    if (piece.length === 0) {
+      const codePoint = text.codePointAt(offset)
+      const step = codePoint !== undefined && codePoint > 0xffff ? 2 : 1
+      chunks.push(text.slice(offset, offset + step))
+      offset += step
+      continue
+    }
+    chunks.push(piece)
+    offset += piece.length
+  }
+  return chunks
+}
+
+/** Result of packing a historical transcript prefix into per-prompt chunks. */
+export interface ChunkedPrefixPlan {
+  chunks: AcpContentBlock[][]
+  omittedBytes: number
+  omittedChunks: number
+}
+
+/**
+ * Packs a historical prefix into contiguous chunks each fitting within
+ * `maxChunkBytes` UTF-8 text bytes so agy never truncates the tail of a single
+ * oversized `<USER_REQUEST>`. When the chunk count exceeds `maxChunks`, drops
+ * the oldest middle chunks while keeping the newest tail (and the leading
+ * checkpoint chunk when `preserveHead` is true) and inserts an explicit
+ * omission marker.
+ */
+export function planChunkedPrefix(
+  blocks: AcpContentBlock[],
+  opts?: { maxChunkBytes?: number; maxChunks?: number; preserveHead?: boolean },
+): ChunkedPrefixPlan {
+  const maxChunkBytes = opts?.maxChunkBytes ?? AGY_MAX_PROMPT_BYTES - CHUNK_WRAPPER_RESERVE_BYTES
+  const maxChunks = Math.max(1, opts?.maxChunks ?? MAX_PREFIX_CHUNKS)
+  const preserveHead = opts?.preserveHead === true
+
+  if (blocks.length === 0) {
+    return { chunks: [], omittedBytes: 0, omittedChunks: 0 }
+  }
+  if (totalTextBytes(blocks) <= maxChunkBytes) {
+    return { chunks: [blocks], omittedBytes: 0, omittedChunks: 0 }
+  }
+
+  const encoder = new TextEncoder()
+  const expanded: AcpContentBlock[] = []
+  for (const block of blocks) {
+    if (block.type !== "text") {
+      expanded.push(block)
+      continue
+    }
+    if (encoder.encode(block.text).length <= maxChunkBytes) {
+      expanded.push(block)
+      continue
+    }
+    for (const piece of splitTextIntoUtf8Chunks(block.text, maxChunkBytes)) {
+      expanded.push({ type: "text", text: piece })
+    }
+  }
+
+  const packed: AcpContentBlock[][] = []
+  let current: AcpContentBlock[] = []
+  let currentBytes = 0
+  for (const block of expanded) {
+    const size = block.type === "text" ? encoder.encode(block.text).length : 0
+    if (current.length > 0 && size > 0 && currentBytes + size > maxChunkBytes) {
+      packed.push(current)
+      current = []
+      currentBytes = 0
+    }
+    current.push(block)
+    currentBytes += size
+  }
+  if (current.length > 0) {
+    packed.push(current)
+  }
+
+  if (packed.length <= maxChunks) {
+    return { chunks: packed, omittedBytes: 0, omittedChunks: 0 }
+  }
+
+  const keepHead = preserveHead && maxChunks >= 2
+  const head = keepHead ? [packed[0]!] : []
+  const tailCount = maxChunks - head.length
+  const droppedStart = head.length
+  const droppedEnd = packed.length - tailCount
+  const dropped = packed.slice(droppedStart, droppedEnd)
+  const tail = packed.slice(droppedEnd)
+  const omittedChunks = dropped.length
+  const omittedBytes = dropped.reduce((sum, chunk) => sum + totalTextBytes(chunk), 0)
+  const marker = `[... omitted ${omittedChunks} earlier context chunk(s) (~${omittedBytes} bytes) to stay within per-prompt limits ...]\n\n`
+  const firstTail = tail[0]
+  if (firstTail !== undefined) {
+    const markerBytes = encoder.encode(marker).length
+    const adjustedFirstTail: AcpContentBlock[] = [{ type: "text", text: marker }, ...firstTail]
+    if (totalTextBytes(adjustedFirstTail) <= maxChunkBytes) {
+      tail[0] = adjustedFirstTail
+    } else {
+      const remaining = Math.max(4, maxChunkBytes - markerBytes)
+      const trimmedFirst: AcpContentBlock[] = []
+      let used = 0
+      for (const block of firstTail) {
+        if (block.type !== "text") {
+          trimmedFirst.push(block)
+          continue
+        }
+        const sz = encoder.encode(block.text).length
+        if (used + sz <= remaining) {
+          trimmedFirst.push(block)
+          used += sz
+        } else {
+          const left = remaining - used
+          if (left > 0) {
+            const slice = utf8TrimToBytes(block.text, left)
+            if (slice.length > 0) trimmedFirst.push({ type: "text", text: slice })
+          }
+          break
+        }
+      }
+      tail[0] = [{ type: "text", text: marker }, ...trimmedFirst]
+    }
+  }
+  return {
+    chunks: [...head, ...tail],
+    omittedBytes,
+    omittedChunks,
+  }
 }
 /**
  * Returns the longest prefix of `text` whose UTF-8 encoding fits within
@@ -431,6 +592,7 @@ export class AcpSessionMap {
     newTail: GeminiContent[],
     nextState?: {
       agySessionId?: string
+      modelId?: string
       checkpoints?: AcpSessionCheckpoint[]
       pendingPruneSessionIDs?: string[]
     },
@@ -445,6 +607,7 @@ export class AcpSessionMap {
     this.sessions.set(key, {
       ...mapped,
       ...(nextState?.agySessionId !== undefined ? { agySessionId: nextState.agySessionId } : {}),
+      ...(nextState?.modelId !== undefined ? { modelId: nextState.modelId } : {}),
       fingerprints: [...mapped.fingerprints, ...newTail.map(fp)],
       ...(checkpoints !== undefined ? { checkpoints: checkpoints.map((cp) => ({ ...cp, fingerprints: [...cp.fingerprints] })) } : {}),
       ...(pendingPrune !== undefined ? { pendingPruneSessionIDs: [...pendingPrune] } : {}),
