@@ -46,11 +46,17 @@ export interface ProfileRequestRouterOptions {
   // supported (spike S6). When false, switching a session that has stored
   // history is refused with `replay-required`.
   replaySupported?: boolean
+  // Optional structured diagnostic sink for profile-switch events.
+  onDiagnostic?: (level: "warn" | "debug", message: string, fields?: Record<string, unknown>) => void
 }
 
 export type ProfileSelectResult =
-  | { ok: true; previous?: string }
-  | { ok: false; code: "replay-required" | "profile-not-found"; message: string }
+  | { ok: true; previous?: string; unchanged?: boolean; hadStoredSession?: boolean }
+  | { ok: false; code: "replay-required" | "profile-not-found" | "profile-benched"; message: string }
+
+function formatBenchMessage(bench: { message: string; appealUrl?: string }): string {
+  return `${bench.message}${bench.appealUrl ? " " + bench.appealUrl : ""}`.trim()
+}
 
 /**
  * Routes ACP `fetch` requests to the profile stack bound to the requesting
@@ -62,6 +68,7 @@ export class ProfileRequestRouter {
   private readonly sessionBindings: SessionProfileStore
   private readonly healthService: ProfileHealthService
   private readonly replaySupported: boolean
+  private readonly onDiagnostic: (level: "warn" | "debug", message: string, fields?: Record<string, unknown>) => void
 
   constructor(opts: ProfileRequestRouterOptions) {
     this.manager = opts.manager
@@ -69,6 +76,7 @@ export class ProfileRequestRouter {
     this.sessionBindings = opts.sessionBindings
     this.healthService = opts.healthService
     this.replaySupported = opts.replaySupported ?? true
+    this.onDiagnostic = opts.onDiagnostic ?? (() => {})
   }
 
   async fetch(input: string | URL | Request, init?: RequestInit): Promise<Response> {
@@ -95,7 +103,7 @@ export class ProfileRequestRouter {
   private async throwIfBenched(profile: ProfileInfo): Promise<void> {
     const bench = await this.healthService.get(profile.id)
     if (bench !== undefined) {
-      throw new Error(`${bench.message}${bench.appealUrl ? " " + bench.appealUrl : ""}`.trim())
+      throw new Error(formatBenchMessage(bench))
     }
   }
 
@@ -111,27 +119,46 @@ export class ProfileRequestRouter {
       return { ok: false, code: "profile-not-found", message: `profile "${profileID}" not found` }
     }
 
+    // Refuse benched targets before checking same-profile no-op or mutating
+    // any binding/storage state.
+    const bench = await this.healthService.get(profileID)
+    if (bench !== undefined) {
+      return { ok: false, code: "profile-benched", message: formatBenchMessage(bench) }
+    }
+
     const previous = await this.sessionBindings.get(sessionID)
-    const currentProfileID = previous ?? DEFAULT_PROFILE_ID
-    const hasStored = previous !== undefined ? await this.manager.hasStoredSession(currentProfileID, sessionID) : false
+    if (previous === profileID) {
+      return { ok: true, previous, unchanged: true, hadStoredSession: false }
+    }
+
+    const hasStored = previous !== undefined ? await this.manager.hasStoredSession(previous, sessionID) : false
 
     if (hasStored && !this.replaySupported) {
       return {
         ok: false,
         code: "replay-required",
-        message: `session "${sessionID}" has stored history on profile "${currentProfileID}"; switching profiles requires context replay, which is not supported`,
+        message: `session "${sessionID}" has stored history on profile "${previous}"; switching profiles requires context replay, which is not supported`,
       }
     }
 
-    if (hasStored) {
-      // Clear the old in-memory ACP mapping and the persisted session binding
-      // for this session before rebinding; the next turn replays the full
-      // OpenCode transcript on the target profile's fresh stack (S6).
-      await this.manager.clearSession(sessionID)
-    }
+    // Clear and await all four ACP keys on the previous profile before
+    // rebinding directly (no intermediate sessionBindings.remove() window).
+    const clearedKeysCount =
+      previous !== undefined ? await this.manager.clearSessionRecords(previous, sessionID) : 0
 
     await this.profileService.bindSession(sessionID, profileID)
-    return { ok: true, previous: previous ?? undefined }
+    this.onDiagnostic(
+      hasStored ? "warn" : "debug",
+      "ACP: session profile switched",
+      {
+        openCodeSessionID: sessionID,
+        previousProfileID: previous ?? null,
+        targetProfileID: profileID,
+        hadStoredSession: hasStored,
+        clearedKeysCount,
+      },
+    )
+    return { ok: true, previous: previous ?? undefined, unchanged: false, hadStoredSession: hasStored }
   }
 
   async dispose(): Promise<void> {

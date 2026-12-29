@@ -1084,4 +1084,17 @@ describe("session id schema guard (contract C-17)", () => {
     expect(schema.safeParse({ sessionID: "sess-1" }).success).toBe(true)
     expect(schema.safeParse({}).success).toBe(true)
   })
+
+  it("profileSelect output schema supports unchanged, hadStoredSession, and profile-benched", () => {
+    const schema = AntigravityDashboardRpc.methods.profileSelect.output
+    expect(
+      schema.safeParse({ ok: true, previous: "default", unchanged: true, hadStoredSession: false }).success,
+    ).toBe(true)
+    expect(
+      schema.safeParse({ ok: true, previous: "default", unchanged: false, hadStoredSession: true }).success,
+    ).toBe(true)
+    expect(
+      schema.safeParse({ ok: false, code: "profile-benched", message: "license required" }).success,
+    ).toBe(true)
+  })
 })

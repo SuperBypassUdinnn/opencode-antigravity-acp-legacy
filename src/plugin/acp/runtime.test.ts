@@ -4328,5 +4328,62 @@ describe("AcpRuntime Option A (abort & replay timeout) and Option B (fork checkp
       vi.useRealTimers()
     }
   })
+
+  it("delivers all contents untrimmed and emits a debug diagnostic on unmapped primary turn (delta and freshCompaction)", async () => {
+    const largeChunk = "MARKER_START-" + "x".repeat(40_000) + "-MARKER_END"
+    const deltaContents: GeminiContent[] = [
+      { role: "user", parts: [{ text: largeChunk }] },
+      { role: "model", parts: [{ text: "acknowledged" }] },
+      { role: "user", parts: [{ text: "repeat the marker" }] },
+    ]
+    const checkpointContents: GeminiContent[] = [
+      { role: "user", parts: [{ text: "<conversation-checkpoint>\n" + largeChunk }] },
+      { role: "user", parts: [{ text: "continue" }] },
+    ]
+    for (const [label, turnContents, expectedPlanKind, expectedHasCheckpoint] of [
+      ["delta", deltaContents, "delta", false],
+      ["freshCompaction", checkpointContents, "freshCompaction", true],
+    ] as const) {
+      const diagnostics: Array<{ level: "warn" | "debug"; message: string; fields?: Record<string, unknown> }> = []
+      const sentBlocks: unknown[] = []
+      const promptSpy = vi.spyOn(AcpConnection.prototype, "prompt").mockImplementation(async (_sid, blocks) => {
+        sentBlocks.push(...blocks)
+        return { stopReason: "end_turn" }
+      })
+      const { fake } = spawnSpy("pong")
+      const runtime = buildRuntime(fake, {
+        onDiagnostic: (level, message, fields) => {
+          diagnostics.push({ level, message, ...(fields !== undefined ? { fields } : {}) })
+        },
+      })
+      try {
+        const outcome = await (
+          await runtime.startTurn({ key: { kind: "primary", openCodeSessionID: `ses_unmapped_${label}` }, modelId, contents: turnContents }, { onUpdate: () => {} })
+        ).done
+        expect(typeof outcome.sessionId).toBe("string")
+        const combinedText = sentBlocks
+          .filter((b): b is { type: "text"; text: string } => typeof b === "object" && b !== null && (b as { type?: string }).type === "text")
+          .map((b) => b.text)
+          .join("\n")
+        expect(combinedText).toContain("MARKER_START-")
+        expect(combinedText).toContain("-MARKER_END")
+        expect(combinedText.length).toBeGreaterThan(40_000)
+
+        const diag = diagnostics.find((d) => d.message === "ACP: establishing primary session on unmapped profile")
+        expect(diag).toBeDefined()
+        expect(diag?.level).toBe("debug")
+        expect(diag?.fields?.planKind).toBe(expectedPlanKind)
+        expect(diag?.fields?.contentsCount).toBe(turnContents.length)
+        expect(diag?.fields?.hasCheckpoint).toBe(expectedHasCheckpoint)
+        expect(typeof diag?.fields?.promptEstimateTokens).toBe("number")
+        expect((diag?.fields?.promptEstimateTokens as number) > 10_000).toBe(true)
+        // Must remain content-free.
+        expect(JSON.stringify(diag?.fields)).not.toContain("MARKER_START")
+      } finally {
+        await runtime.dispose()
+        promptSpy.mockRestore()
+      }
+    }
+  })
 })
 

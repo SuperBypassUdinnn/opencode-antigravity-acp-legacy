@@ -168,16 +168,44 @@ export class ProfileRuntimeManager {
     return subagentReporterPaths(root).eventsPath
   }
 
+  private getStoreForRead(profileID: string): ReturnType<typeof createOpencodeSessionStore> {
+    return this.stores.get(profileID) ?? createOpencodeSessionStore(this.storage, profileID)
+  }
+
   async hasStoredSession(profileID: string, sessionID: string): Promise<boolean> {
-    const store = this.stores.get(profileID)
-    if (store === undefined) {
-      return false
-    }
+    const store = this.getStoreForRead(profileID)
     try {
       return (await store.load(sessionKeyId({ kind: "primary", openCodeSessionID: sessionID }))) !== undefined
     } catch {
       return false
     }
+  }
+
+  async clearSessionRecords(
+    profileID: string,
+    sessionID: string,
+    scope: "all" | AcpRequestKind = "all",
+  ): Promise<number> {
+    const keys: string[] =
+      scope === "all"
+        ? [
+            sessionKeyId({ kind: "primary", openCodeSessionID: sessionID }),
+            sessionKeyId({ kind: "aux", openCodeSessionID: sessionID, requestKind: "title" }),
+            sessionKeyId({ kind: "aux", openCodeSessionID: sessionID, requestKind: "compaction" }),
+            sessionKeyId({ kind: "aux", openCodeSessionID: sessionID, requestKind: "generate" }),
+          ]
+        : scope === "primary"
+          ? [sessionKeyId({ kind: "primary", openCodeSessionID: sessionID })]
+          : [sessionKeyId({ kind: "aux", openCodeSessionID: sessionID, requestKind: scope })]
+    const stack = this.stacks.get(profileID)
+    if (stack !== undefined) {
+      stack.runtime.forgetSession(sessionID, scope, { skipStoreRemove: true })
+    }
+    const store = this.getStoreForRead(profileID)
+    for (const key of keys) {
+      await store.remove(key)
+    }
+    return keys.length
   }
 
   async clearSession(sessionID: string, scope: "all" | AcpRequestKind = "all"): Promise<void> {

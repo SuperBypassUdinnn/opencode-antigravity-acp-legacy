@@ -115,8 +115,17 @@ export const AntigravityDashboardRpc = Rpc.define({
       // bind the empty key (contract C-17).
       input: z.object({ sessionID: z.string().min(1), profileID: z.string() }),
       output: z.union([
-        z.object({ ok: z.literal(true), previous: z.string().optional() }),
-        z.object({ ok: z.literal(false), code: z.enum(["replay-required", "profile-not-found"]), message: z.string() }),
+        z.object({
+          ok: z.literal(true),
+          previous: z.string().optional(),
+          unchanged: z.boolean().optional(),
+          hadStoredSession: z.boolean().optional(),
+        }),
+        z.object({
+          ok: z.literal(false),
+          code: z.enum(["replay-required", "profile-not-found", "profile-benched"]),
+          message: z.string(),
+        }),
       ]),
     },
     profileSetDefault: {

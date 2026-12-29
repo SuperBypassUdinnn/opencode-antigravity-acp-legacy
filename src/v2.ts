@@ -490,6 +490,7 @@ export const AntigravityV2Plugin = Plugin.define({
       sessionBindings,
       healthService,
       replaySupported: true,
+      onDiagnostic,
     })
     // Register this generation's router fetch for the process-wide aisdk
     // indirection. Stale aisdk closures captured by an earlier plugin

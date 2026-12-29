@@ -424,11 +424,25 @@ export async function showProfiles(ctx: DashboardContext): Promise<void> {
       }
       const result = await rpc.profileSelect({ sessionID: currentSessionID, profileID: profile.id })
       if ("ok" in result && result.ok === true) {
-        await ui.toast.show({
-          title: "Profile selected",
-          message: `Session now uses profile ${profile.id}.`,
-          variant: "success",
-        })
+        if (result.unchanged === true) {
+          await ui.toast.show({
+            title: "Profile unchanged",
+            message: `Session already uses profile ${profile.id}.`,
+            variant: "info",
+          })
+        } else if (result.hadStoredSession === true) {
+          await ui.toast.show({
+            title: "Profile selected",
+            message: `Session now uses profile ${profile.id}. The next turn starts a fresh agy session and replays the OpenCode transcript; old agy-internal state and prompt cache do not carry over.`,
+            variant: "info",
+          })
+        } else {
+          await ui.toast.show({
+            title: "Profile selected",
+            message: `Session now uses profile ${profile.id}.`,
+            variant: "success",
+          })
+        }
       } else {
         await ui.dialog.alert({
           title: "Profile selection refused",
