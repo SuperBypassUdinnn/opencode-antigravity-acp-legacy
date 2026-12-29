@@ -119,12 +119,16 @@ function makeFixture(overrides: { replaySupported?: boolean } = {}) {
       hasLiveTurn: (profileID: string) => manager.hasLiveTurn(profileID),
     },
   })
+  const diagnostics: Array<{ level: "warn" | "debug"; message: string; fields?: Record<string, unknown> }> = []
   const router = new ProfileRequestRouter({
     manager,
     profileService,
     sessionBindings,
     healthService,
     replaySupported: overrides.replaySupported ?? true,
+    onDiagnostic: (level, message, fields) => {
+      diagnostics.push({ level, message, ...(fields !== undefined ? { fields } : {}) })
+    },
   })
   const defaultInfo = profile("default", realHome)
   const alphaHome = join(stateDir, "profiles", "alpha", "home")
@@ -151,6 +155,7 @@ function makeFixture(overrides: { replaySupported?: boolean } = {}) {
     storage,
     opencodeStorage,
     alphaHome,
+    diagnostics,
   }
 }
 
@@ -235,7 +240,7 @@ describe("ProfileRequestRouter", () => {
     vi.spyOn(alphaStack.transport, "fetch").mockResolvedValue(new Response("ok", { headers: { "content-type": "text/plain" } }))
 
     const result = await router.selectSessionProfile("ses_1", "alpha")
-    expect(result).toEqual({ ok: true, previous: undefined })
+    expect(result).toEqual({ ok: true, previous: undefined, unchanged: false, hadStoredSession: false })
 
     const res = await router.fetch(postInput("ses_1").input, postInput("ses_1").init)
     expect(res.status).toBe(200)
@@ -267,7 +272,7 @@ describe("ProfileRequestRouter", () => {
     expect(await manager.hasStoredSession("default", "ses_1")).toBe(true)
 
     const result = await router.selectSessionProfile("ses_1", "alpha")
-    expect(result).toEqual({ ok: true, previous: "default" })
+    expect(result).toEqual({ ok: true, previous: "default", unchanged: false, hadStoredSession: true })
     expect(await manager.hasStoredSession("default", "ses_1")).toBe(false)
     expect(await sessionBindings.get("ses_1")).toBe("alpha")
 
@@ -456,6 +461,131 @@ describe("ProfileRequestRouter bench guard", () => {
     expect(res.status).toBe(200)
     expect(defaultStack.transport.fetch).toHaveBeenCalledTimes(1)
     expect(alphaStack.transport.fetch).not.toHaveBeenCalled()
+    await manager.dispose()
+  })
+
+  it("re-selecting the already-bound healthy profile is a no-op and preserves stored records", async () => {
+    const { router, manager, opencodeStorage, profileService, diagnostics } = makeFixture()
+    await profileService.bindSession("ses_1", "default")
+    await createOpencodeSessionStore(opencodeStorage, "default").save({
+      v: 1,
+      keyID: "primary:ses_1",
+      openCodeSessionID: "ses_1",
+      agySessionID: "agy-default-1",
+      modelID: "gemini-4-neon-high",
+      fingerprints: ["fp1"],
+      mcpServers: [],
+      mcpSignature: "",
+      updatedAt: new Date().toISOString(),
+    })
+
+    const result = await router.selectSessionProfile("ses_1", "default")
+    expect(result).toEqual({ ok: true, previous: "default", unchanged: true, hadStoredSession: false })
+    expect(await manager.hasStoredSession("default", "ses_1")).toBe(true)
+    expect(diagnostics.some((d) => d.message === "ACP: session profile switched")).toBe(false)
+    await manager.dispose()
+  })
+
+  it("refuses selecting a benched profile (including same profile) without modifying bindings or records", async () => {
+    const { router, manager, healthStore, sessionBindings, opencodeStorage, profileService } = makeFixture()
+    await profileService.bindSession("ses_1", "alpha")
+    await createOpencodeSessionStore(opencodeStorage, "alpha").save({
+      v: 1,
+      keyID: "primary:ses_1",
+      openCodeSessionID: "ses_1",
+      agySessionID: "agy-alpha-1",
+      modelID: "gemini-4-neon-high",
+      fingerprints: ["fp1"],
+      mcpServers: [],
+      mcpSignature: "",
+      updatedAt: new Date().toISOString(),
+    })
+    await healthStore.bench("alpha", {
+      kind: "license_required",
+      message: "alpha license required",
+      appealUrl: "https://antigravity.google.com/appeal",
+    })
+
+    // Re-selecting the currently bound benched profile is refused.
+    const sameResult = await router.selectSessionProfile("ses_1", "alpha")
+    expect(sameResult).toEqual({
+      ok: false,
+      code: "profile-benched",
+      message: "alpha license required https://antigravity.google.com/appeal",
+    })
+
+    // Switching another session to the benched profile is also refused.
+    await profileService.bindSession("ses_2", "default")
+    const crossResult = await router.selectSessionProfile("ses_2", "alpha")
+    expect(crossResult).toEqual({
+      ok: false,
+      code: "profile-benched",
+      message: "alpha license required https://antigravity.google.com/appeal",
+    })
+    expect(await sessionBindings.get("ses_2")).toBe("default")
+    expect(await sessionBindings.get("ses_1")).toBe("alpha")
+    expect(await manager.hasStoredSession("alpha", "ses_1")).toBe(true)
+    await manager.dispose()
+  })
+
+  it("detects and awaits deletion of all four old profile keys after a cold start without calling sessionBindings.remove", async () => {
+    const { router, manager, sessionBindings, opencodeStorage, profileService, storage, diagnostics } = makeFixture()
+    await profileService.bindSession("ses_1", "default")
+    const oldStore = createOpencodeSessionStore(opencodeStorage, "default")
+    for (const keyID of ["primary:ses_1", "aux:ses_1:title", "aux:ses_1:compaction", "aux:ses_1:generate"]) {
+      await oldStore.save({
+        v: 1,
+        keyID,
+        openCodeSessionID: "ses_1",
+        agySessionID: `agy-${keyID}`,
+        modelID: "gemini-4-neon-high",
+        fingerprints: [],
+        mcpServers: [],
+        mcpSignature: "",
+        updatedAt: new Date().toISOString(),
+      })
+    }
+    const removeBindingSpy = vi.spyOn(sessionBindings, "remove")
+
+    // Do NOT call manager.getStack(defaultInfo): simulate a cold start.
+    expect(await manager.hasStoredSession("default", "ses_1")).toBe(true)
+
+    const result = await router.selectSessionProfile("ses_1", "alpha")
+    expect(result).toEqual({ ok: true, previous: "default", unchanged: false, hadStoredSession: true })
+    expect(removeBindingSpy).not.toHaveBeenCalled()
+    expect(await sessionBindings.get("ses_1")).toBe("alpha")
+    for (const keyID of ["primary:ses_1", "aux:ses_1:title", "aux:ses_1:compaction", "aux:ses_1:generate"]) {
+      expect(storage.get(`acp/session/default/${keyID}`)).toBeUndefined()
+    }
+    expect(diagnostics).toContainEqual({
+      level: "warn",
+      message: "ACP: session profile switched",
+      fields: {
+        openCodeSessionID: "ses_1",
+        previousProfileID: "default",
+        targetProfileID: "alpha",
+        hadStoredSession: true,
+        clearedKeysCount: 4,
+      },
+    })
+    await manager.dispose()
+  })
+
+  it("logs a debug diagnostic when switching a session without stored history", async () => {
+    const { router, manager, diagnostics } = makeFixture()
+    const result = await router.selectSessionProfile("ses_new", "alpha")
+    expect(result).toEqual({ ok: true, previous: undefined, unchanged: false, hadStoredSession: false })
+    expect(diagnostics).toContainEqual({
+      level: "debug",
+      message: "ACP: session profile switched",
+      fields: {
+        openCodeSessionID: "ses_new",
+        previousProfileID: null,
+        targetProfileID: "alpha",
+        hadStoredSession: false,
+        clearedKeysCount: 0,
+      },
+    })
     await manager.dispose()
   })
 })

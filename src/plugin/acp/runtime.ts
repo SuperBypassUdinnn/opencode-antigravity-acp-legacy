@@ -48,8 +48,14 @@ import type {
 } from "./types"
 import { AcpConnection, type AcpConnectionOptions } from "./connection"
 import type { SpawnAcpProcess } from "./connection"
-import { AcpSessionMap, fingerprintForVersion, geminiPartsToAcpBlocks } from "./session-map"
+import {
+  AcpSessionMap,
+  fingerprintForVersion,
+  geminiPartsToAcpBlocks,
+  isCompactionCheckpoint,
+} from "./session-map"
 import type { AcpSessionCheckpoint, GeminiContent, TurnPlan } from "./session-map"
+import { estimatePromptTokens } from "./turn-usage"
 import { classifyNoticeText, type AcpNotice } from "./dialect"
 import { selectPermissionOption } from "./permission-map"
 import { filterReasoningParts } from "./prompt-policy"
@@ -1001,6 +1007,18 @@ export class AcpRuntime {
     attempt.mcpCount = mcpServers.length
 
     const priorMapped = this.sessionMap.get(key)
+    if (primary && priorMapped === undefined) {
+      this.onDiagnostic("debug", "ACP: establishing primary session on unmapped profile", {
+        openCodeSessionID: input.key.openCodeSessionID,
+        planKind: plan.kind,
+        contentsCount: deidTurn.contents.length,
+        hasCheckpoint:
+          deidTurn.contents.length > 0 &&
+          deidTurn.contents[0] !== undefined &&
+          isCompactionCheckpoint(deidTurn.contents[0]),
+        promptEstimateTokens: estimatePromptTokens(deidTurn.systemPrompt, deidTurn.contents),
+      })
+    }
     const maxCheckpoints = primary ? (this.config.revertCheckpoints ?? 0) : 0
     let sessionId: string
     let newDeltaModelId = ""
@@ -1742,7 +1760,11 @@ export class AcpRuntime {
     return { openCodeSessionID, isAux: this.auxAgySessionIds.has(agySessionId) }
   }
 
-  forgetSession(openCodeSessionID: string, scope: "all" | AcpRequestKind = "all"): void {
+  forgetSession(
+    openCodeSessionID: string,
+    scope: "all" | AcpRequestKind = "all",
+    opts?: { skipStoreRemove?: boolean },
+  ): void {
     const keys: string[] = []
     if (scope === "all") {
       keys.push(sessionKeyId({ kind: "primary", openCodeSessionID }))
@@ -1768,6 +1790,7 @@ export class AcpRuntime {
         error: String(error),
       })
     })
+    if (opts?.skipStoreRemove === true) return
     for (const key of keys) {
       void this.store.remove(key).catch((error) => {
         this.onDiagnostic("warn", "ACP: failed to remove persisted session record", {

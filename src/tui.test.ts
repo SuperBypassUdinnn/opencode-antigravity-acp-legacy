@@ -618,6 +618,78 @@ describe("showProfiles", () => {
     expect((alert as { message: string }).message).toContain("context replay")
   })
 
+  it("shows an info toast when re-selecting the already active profile", async () => {
+    const { ctx, ui, rpc } = makeContext({
+      rpc: {
+        profiles: vi.fn().mockResolvedValueOnce({ profiles: [profile("work"), profile("default")] }),
+        profileSelect: vi.fn().mockResolvedValueOnce({
+          ok: true,
+          previous: "work",
+          unchanged: true,
+          hadStoredSession: false,
+        }),
+      },
+    })
+    ui.dialog.select.mockResolvedValueOnce("work").mockResolvedValueOnce("select")
+
+    await showProfiles(ctx)
+
+    const toast = findCall(ui.toast.show, (options) => {
+      const opts = options as { message?: string; variant?: string }
+      return (opts.message?.includes("already uses profile work") ?? false) && opts.variant === "info"
+    })
+    expect(toast).toBeDefined()
+  })
+
+  it("explains fresh agy session replay when switching a session with stored history", async () => {
+    const { ctx, ui, rpc } = makeContext({
+      rpc: {
+        profiles: vi.fn().mockResolvedValueOnce({ profiles: [profile("work"), profile("default")] }),
+        profileSelect: vi.fn().mockResolvedValueOnce({
+          ok: true,
+          previous: "default",
+          unchanged: false,
+          hadStoredSession: true,
+        }),
+      },
+    })
+    ui.dialog.select.mockResolvedValueOnce("work").mockResolvedValueOnce("select")
+
+    await showProfiles(ctx)
+
+    const toast = findCall(ui.toast.show, (options) => {
+      const opts = options as { message?: string; variant?: string }
+      return (
+        (opts.message?.includes("fresh agy session") ?? false) &&
+        (opts.message?.includes("replays the OpenCode transcript") ?? false) &&
+        opts.variant === "info"
+      )
+    })
+    expect(toast).toBeDefined()
+  })
+
+  it("displays an alert when selecting a benched profile", async () => {
+    const { ctx, ui, rpc } = makeContext({
+      rpc: {
+        profiles: vi.fn().mockResolvedValueOnce({ profiles: [profile("work"), profile("default")] }),
+        profileSelect: vi.fn().mockResolvedValueOnce({
+          ok: false,
+          code: "profile-benched",
+          message: "license required",
+        }),
+      },
+    })
+    ui.dialog.select.mockResolvedValueOnce("work").mockResolvedValueOnce("select")
+
+    await showProfiles(ctx)
+
+    const alert = findCall(ui.dialog.alert, (options) =>
+      (options as { message?: string }).message?.includes("profile-benched") ?? false,
+    )
+    expect(alert).toBeDefined()
+    expect((alert as { message: string }).message).toContain("license required")
+  })
+
   it("creates a new profile", async () => {
     const { ctx, ui, rpc } = makeContext({
       rpc: {
