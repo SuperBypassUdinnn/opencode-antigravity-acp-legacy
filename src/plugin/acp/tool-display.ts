@@ -365,8 +365,8 @@ function splitDiffLines(text: string): string[] {
   return normalized.length === 0 ? [] : normalized.split("\n")
 }
 
-/** Either side above this line count falls back to the Phase 2b whole-file single hunk (bounded memory). */
-const MINIMAL_DIFF_MAX_LINES = 2000
+/** Maximum edit distance Myers will pursue before giving up so callers fall back to a whole-file hunk. */
+const MYERS_MAX_EDIT_DISTANCE = 2000
 
 /** Context lines shown around each change cluster in a minimal hunk. */
 const DIFF_CONTEXT_LINES = 3
@@ -374,54 +374,162 @@ const DIFF_CONTEXT_LINES = 3
 type DiffKind = "equal" | "delete" | "insert"
 
 interface LineDiff {
-  /** Per-line op kinds: `kinds[i]` describes the line pair the shared cursor sits on. */
+  /** Per-line op kinds covering every old and new line in order. */
   readonly kinds: DiffKind[]
   readonly oldTotal: number
   readonly newTotal: number
 }
 
 /**
- * Longest-common-subsequence line diff (dynamic programming, no external
- * library), reduced to per-line op kinds. Callers bound the input size
- * (MINIMAL_DIFF_MAX_LINES) so the (n+1)*(m+1) table stays small.
+ * Myers O(ND) shortest-edit-script search on `oldLines[oldStart..oldEnd)` vs
+ * `newLines[newStart..newEnd)`. Returns the op sequence (`"equal" | "delete" |
+ * "insert"`) or `undefined` when the edit distance exceeds `maxD`.
+ *
+ * The forward pass keeps one mutable frontier `V` and stores a snapshot per
+ * step `d` as an `Int32Array` of length `2 * d + 1` (diagonals `-d..d`) — not
+ * a full `2 * maxD + 1` table per step — so worst-case memory stays small
+ * (about 16 MB at `d = 2000`). Backtracking replays the snapshots to emit the
+ * exact op sequence in order.
  */
-function diffLineKinds(oldLines: readonly string[], newLines: readonly string[]): LineDiff {
-  const rows = oldLines.length + 1
-  const cols = newLines.length + 1
-  const table = new Int32Array(rows * cols)
-  for (let i = oldLines.length - 1; i >= 0; i -= 1) {
-    for (let j = newLines.length - 1; j >= 0; j -= 1) {
-      table[i * cols + j] =
-        oldLines[i] === newLines[j]
-          ? table[(i + 1) * cols + (j + 1)]! + 1
-          : Math.max(table[(i + 1) * cols + j]!, table[i * cols + (j + 1)]!)
+function myersMiddle(
+  oldLines: readonly string[],
+  oldStart: number,
+  oldEnd: number,
+  newLines: readonly string[],
+  newStart: number,
+  newEnd: number,
+  maxD: number,
+): DiffKind[] | undefined {
+  const nMid = oldEnd - oldStart
+  const mMid = newEnd - newStart
+  const width = 2 * maxD + 1
+  const v = new Int32Array(width)
+  const offset = maxD
+  const snapshots: Int32Array[] = []
+  let foundD = -1
+  for (let d = 0; d <= maxD; d += 1) {
+    for (let k = -d; k <= d; k += 2) {
+      let x: number
+      if (k === -d || (k !== d && v[(k - 1) + offset]! < v[(k + 1) + offset]!)) {
+        x = v[(k + 1) + offset]!
+      } else {
+        x = v[(k - 1) + offset]! + 1
+      }
+      let y = x - k
+      while (x < nMid && y < mMid && oldLines[oldStart + x] === newLines[newStart + y]) {
+        x += 1
+        y += 1
+      }
+      v[k + offset] = x
+      if (x >= nMid && y >= mMid) {
+        foundD = d
+        break
+      }
+    }
+    const snap = new Int32Array(2 * d + 1)
+    for (let k = -d; k <= d; k += 1) {
+      snap[k + d] = v[k + offset]!
+    }
+    snapshots.push(snap)
+    if (foundD !== -1) {
+      break
     }
   }
-  const kinds: DiffKind[] = []
-  let i = 0
-  let j = 0
-  while (i < oldLines.length && j < newLines.length) {
-    if (oldLines[i] === newLines[j]) {
-      kinds.push("equal")
-      i += 1
-      j += 1
-    } else if (table[(i + 1) * cols + j]! >= table[i * cols + (j + 1)]!) {
-      kinds.push("delete")
-      i += 1
+  if (foundD === -1) {
+    return undefined
+  }
+  const rev: DiffKind[] = []
+  let d = foundD
+  let k = nMid - mMid
+  let xEnd = nMid
+  while (d > 0) {
+    const prev = snapshots[d - 1]!
+    const idxPlus = k + d
+    const idxMinus = k + d - 2
+    const insertion = k === -d || (k !== d && prev[idxMinus]! < prev[idxPlus]!)
+    const xStart = insertion ? prev[idxPlus]! : prev[idxMinus]! + 1
+    for (let e = 0; e < xEnd - xStart; e += 1) {
+      rev.push("equal")
+    }
+    rev.push(insertion ? "insert" : "delete")
+    if (insertion) {
+      k += 1
+      xEnd = xStart
     } else {
+      k -= 1
+      xEnd = xStart - 1
+    }
+    d -= 1
+  }
+  for (let e = 0; e < xEnd; e += 1) {
+    rev.push("equal")
+  }
+  rev.reverse()
+  return rev
+}
+
+/**
+ * Prefix/suffix-trimmed Myers O(ND) line diff reduced to per-line op kinds.
+ * Identical leading and trailing lines are trimmed first (bounded so the
+ * trim never consumes past the shorter input), the remaining middle slices go
+ * through a bounded Myers search, and the trimmed ends re-attach as `"equal"`
+ * ops. Returns `undefined` when the middle edit distance exceeds
+ * `MYERS_MAX_EDIT_DISTANCE` so `buildDiffMetadata` can fall back to a bounded
+ * whole-file single hunk for genuine massive rewrites.
+ */
+function diffLineKinds(
+  oldLines: readonly string[],
+  newLines: readonly string[],
+): LineDiff | undefined {
+  const n = oldLines.length
+  const m = newLines.length
+  const minLen = Math.min(n, m)
+  let prefixLen = 0
+  while (prefixLen < minLen && oldLines[prefixLen] === newLines[prefixLen]) {
+    prefixLen += 1
+  }
+  let suffixLen = 0
+  while (suffixLen < minLen - prefixLen && oldLines[n - 1 - suffixLen] === newLines[m - 1 - suffixLen]) {
+    suffixLen += 1
+  }
+  const oldMidEnd = n - suffixLen
+  const newMidEnd = m - suffixLen
+  const nMid = oldMidEnd - prefixLen
+  const mMid = newMidEnd - prefixLen
+
+  const kinds: DiffKind[] = []
+  for (let i = 0; i < prefixLen; i += 1) {
+    kinds.push("equal")
+  }
+  if (nMid === 0) {
+    for (let i = 0; i < mMid; i += 1) {
       kinds.push("insert")
-      j += 1
+    }
+  } else if (mMid === 0) {
+    for (let i = 0; i < nMid; i += 1) {
+      kinds.push("delete")
+    }
+  } else {
+    const middle = myersMiddle(
+      oldLines,
+      prefixLen,
+      oldMidEnd,
+      newLines,
+      prefixLen,
+      newMidEnd,
+      MYERS_MAX_EDIT_DISTANCE,
+    )
+    if (middle === undefined) {
+      return undefined
+    }
+    for (const op of middle) {
+      kinds.push(op)
     }
   }
-  while (i < oldLines.length) {
-    kinds.push("delete")
-    i += 1
+  for (let i = 0; i < suffixLen; i += 1) {
+    kinds.push("equal")
   }
-  while (j < newLines.length) {
-    kinds.push("insert")
-    j += 1
-  }
-  return { kinds, oldTotal: oldLines.length, newTotal: newLines.length }
+  return { kinds, oldTotal: n, newTotal: m }
 }
 
 interface ChangeSpan {
@@ -538,10 +646,13 @@ function buildMinimalHunks(
  * Build TUI `parseApplyPatchFiles`-compatible metadata from ACP diff content
  * blocks (`{ type: "diff", path, oldText?, newText? }`). The path comes from
  * the diff block, falling back to the raw input's `path` field (spec 5.2 #2).
- * The patch is a minimal unified diff (LCS, context-bounded hunks) between
- * the real oldText/newText; oversized inputs fall back to the Phase 2b
- * whole-file single hunk. Returns `undefined` when no usable diff block is
- * present or the texts are identical so nothing is fabricated.
+ * The patch is a minimal unified diff (prefix/suffix-trimmed Myers O(ND),
+ * context-bounded hunks) between the real oldText/newText. The whole-file
+ * single hunk (`-all old / +all new`) is used only as a fallback when the
+ * edit distance exceeds `MYERS_MAX_EDIT_DISTANCE` (a genuine massive
+ * rewrite); a file merely exceeding 2,000 lines no longer triggers it.
+ * Returns `undefined` when no usable diff block is present or the texts are
+ * identical so nothing is fabricated.
  */
 export function buildDiffMetadata(
   observation: AcpToolCallObservation,
@@ -580,16 +691,17 @@ export function buildDiffMetadata(
       pushFile("add", [`--- /dev/null`, `+++ b/${path}`, `@@ -0,0 +${newPart} @@`], newLines.map((line) => `+${line}`), newLines.length, 0)
       continue
     }
-    // Minimal hunks from a real line diff; oversized inputs fall back to the
-    // Phase 2b whole-file single hunk to bound the DP table memory.
-    if (oldLines.length > MINIMAL_DIFF_MAX_LINES || newLines.length > MINIMAL_DIFF_MAX_LINES) {
+    // Minimal hunks from a real line diff; when the edit distance exceeds
+    // MYERS_MAX_EDIT_DISTANCE (genuine massive rewrite) fall back to a bounded
+    // whole-file single hunk instead of an unbounded DP table.
+    const diff = diffLineKinds(oldLines, newLines)
+    if (diff === undefined) {
       const body = [...oldLines.map((line) => `-${line}`), ...newLines.map((line) => `+${line}`)]
       const oldPart = oldLines.length === 0 ? "0,0" : `1,${oldLines.length}`
       const newPart = newLines.length === 0 ? "0,0" : `1,${newLines.length}`
       pushFile("update", [`--- a/${path}`, `+++ b/${path}`, `@@ -${oldPart} +${newPart} @@`], body, newLines.length, oldLines.length)
       continue
     }
-    const diff = diffLineKinds(oldLines, newLines)
     const hunks = buildMinimalHunks(diff.kinds, oldLines, newLines)
     if (hunks.length === 0) continue
     const additions = diff.kinds.filter((kind) => kind === "insert").length

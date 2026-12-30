@@ -658,7 +658,7 @@ describe("buildDiffMetadata", () => {
     expect(meta?.files[0]?.deletions).toBe(2)
   })
 
-  it("falls back to the whole-file single hunk above the line bound", () => {
+  it("renders a minimal context-bounded hunk for a 1-line edit in a 2,100-line file", () => {
     const big = Array.from({ length: 2100 }, (_, i) => `line-${i}`).join("\n") + "\n"
     const newText = big.replace("line-0", "CHANGED")
     const meta = buildDiffMetadata({
@@ -668,11 +668,75 @@ describe("buildDiffMetadata", () => {
       content: [{ type: "diff", path: "src/big.ts", oldText: big, newText }],
     })
     const patch = meta?.files[0]?.patch ?? ""
-    expect(patch).toContain("@@ -1,2100 +1,2100 @@")
+    expect(patch).toContain("@@ -1,4 +1,4 @@")
     expect(patch).toContain("-line-0")
     expect(patch).toContain("+CHANGED")
-    expect(meta?.files[0]?.additions).toBe(2100)
-    expect(meta?.files[0]?.deletions).toBe(2100)
+    expect(patch).not.toContain("@@ -1,2100 +1,2100 @@")
+    expect(meta?.files[0]?.additions).toBe(1)
+    expect(meta?.files[0]?.deletions).toBe(1)
+  })
+
+  it("renders two separate minimal hunks for two distant edits in a 5,000-line file", () => {
+    const lines = Array.from({ length: 5000 }, (_, i) => `line-${i}`)
+    const oldText = lines.join("\n") + "\n"
+    let newText = oldText.replace("line-9", "CHANGED-10")
+    newText = newText.replace("line-4989", "CHANGED-4990")
+    const meta = buildDiffMetadata({
+      toolCallId: "call_distant",
+      name: "edit_file",
+      status: "completed",
+      content: [{ type: "diff", path: "src/distant.ts", oldText, newText }],
+    })
+    const patch = meta?.files[0]?.patch ?? ""
+    expect(patch).toContain("@@ -7,7 +7,7 @@")
+    expect(patch).toContain("@@ -4987,7 +4987,7 @@")
+    expect(patch).toContain("-line-9")
+    expect(patch).toContain("+CHANGED-10")
+    expect(patch).toContain("-line-4989")
+    expect(patch).toContain("+CHANGED-4990")
+    expect(meta?.files[0]?.additions).toBe(2)
+    expect(meta?.files[0]?.deletions).toBe(2)
+  })
+
+  it("does not rewrite unchanged shifted lines when inserting a block near the top of a large file", () => {
+    const lines = Array.from({ length: 2500 }, (_, i) => `line-${i}`)
+    const oldText = lines.join("\n") + "\n"
+    const newText = [`line-0`, `line-1`, `INSERTED-A`, `INSERTED-B`, ...lines.slice(2)].join("\n") + "\n"
+    const meta = buildDiffMetadata({
+      toolCallId: "call_shift",
+      name: "edit_file",
+      status: "completed",
+      content: [{ type: "diff", path: "src/shift.ts", oldText, newText }],
+    })
+    const patch = meta?.files[0]?.patch ?? ""
+    expect(patch).toContain("@@ -1,5 +1,7 @@")
+    expect(patch).toContain("+INSERTED-A")
+    expect(patch).toContain("+INSERTED-B")
+    expect(patch).not.toContain("-line-2")
+    expect(patch).not.toContain(" line-2499")
+    expect(meta?.files[0]?.additions).toBe(2)
+    expect(meta?.files[0]?.deletions).toBe(0)
+  })
+
+  it("falls back to a bounded whole-file single hunk when the edit distance exceeds MYERS_MAX_EDIT_DISTANCE", () => {
+    const oldLines = Array.from({ length: 3000 }, (_, i) => `line-${i}`)
+    const newLines = Array.from({ length: 3000 }, (_, i) => `other-${i}`)
+    const meta = buildDiffMetadata({
+      toolCallId: "call_massive",
+      name: "edit_file",
+      status: "completed",
+      content: [
+        { type: "diff", path: "src/massive.ts", oldText: oldLines.join("\n") + "\n", newText: newLines.join("\n") + "\n" },
+      ],
+    })
+    const patch = meta?.files[0]?.patch ?? ""
+    expect(meta).toBeDefined()
+    expect(patch).toContain("@@ -1,3000 +1,3000 @@")
+    expect(patch).toContain("-line-0")
+    expect(patch).toContain("+other-0")
+    expect(patch).not.toContain("@@ -1,6000 +1,6000 @@")
+    expect(meta?.files[0]?.additions).toBe(3000)
+    expect(meta?.files[0]?.deletions).toBe(3000)
   })
 
   it("returns undefined for identical texts even above the line bound", () => {
