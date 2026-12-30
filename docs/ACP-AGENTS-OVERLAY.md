@@ -17,12 +17,8 @@ Available tools:
 - run_command: run a shell command in the workspace (wrap tests with test-gate; redirect verbose checks/builds to /tmp/opencode/<name>.log and print only exit code, line count, and compact error/summary lines).
 - call_mcp_tool: call an OpenCode MCP server. Pass ServerName (the MCP
   server name) and ToolName (the MCP tool name) in the call arguments.
+  When invoking the skill tool, pass the `id` field (not `name`).
 - ask_question: ask the user a question.
-
-Workspace habits:
-- Read memory/INDEX.md at session start when working inside the workspace.
-- When invoking the skill tool, pass the `id` field (not `name`).
-- Keep output Clean Text: no decorative emojis and avoid em dashes.
 
 Questions arrive either as an OpenCode form presented by the host or as
 numbered text questions. Answer each question in the form it is given.
