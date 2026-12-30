@@ -12,7 +12,7 @@
 
 ## Execution Order and Dependencies
 
-The work splits into **8 TDD tasks across 3 repositories**:
+The work splits into **9 TDD tasks across 3 repositories**:
 
 - **Part 1 (`opencode` fork, provider-neutral TUI contract):**
   - **Task 1 (B1 fork):** Add `filterModel` to `ExperimentalProviderUiRegistration` / `provider-ui.ts` / `dialog-model.tsx`, and add `ui.model.set(...)` to `packages/plugin/src/tui/context.ts` and `packages/tui/src/plugin/api.tsx`.
@@ -22,6 +22,7 @@ The work splits into **8 TDD tasks across 3 repositories**:
   - **Task 4 (B2 allowlist & settings):** Remove `"shell"` from `HARD_DENYLIST`, add `"shell"` to `CODING_PRESET`, add `acp_native_shell_guard` and `acp_native_shell_allowlist` to `registry.ts`/`schema.ts`, and update invariants + settings/bridge docs.
   - **Task 5 (B2 policy-enforcer, overlay & wiring):** Extend `policy-enforcer` (`contract.ts`, `state.ts`, `controller.ts`, `agy-policy-enforcer.ts`), `agy-overlay.ts`, `runtime-manager.ts`, and `v2.ts` for Mode A `run_command` guard and bridged `shell` overlay, plus `docs/ACP-AGENTS-OVERLAY.md`.
   - **Task 6 (B3 shadow subagent lifecycle):** Replace immediate `completed` + 90 s polling in `opencode-shadow-subagent.ts` with `running` retention + `fs.watch` + `onParentTurnEnd`/`dispose` wired from `ports.ts`, `transport.ts`, and `v2.ts`.
+  - **Task 9 (B4 large-file minimal diff):** Replace the `MINIMAL_DIFF_MAX_LINES = 2000` $O(N \times M)$ DP table in `src/plugin/acp/tool-display.ts` with zero-dependency prefix/suffix trimming + Myers $O(ND)$ line diff (bounded by `MYERS_MAX_EDIT_DISTANCE`), updating `src/plugin/acp/tool-display.test.ts`.
 - **Part 3 (`~/.config/opencode/plugins/orchestrator/`):**
   - **Task 7 (B1 orchestrator catalog):** Add fail-open `antigravity.dashboard` `profileModels` RPC client (`src/health/antigravity-models.ts`) and filter `antigravity-acp/*` routing and rescue candidates per session profile.
   - **Task 8 (B1 orchestrator cold-cache tiers):** Update `utility-scorer.ts` (`isColdVariantSwitch` and `applyPrimaryWorkhorsePolicy`) so `antigravity-acp/*` effort-tier switches count as cold-cache switches on Turn 1.
@@ -229,6 +230,32 @@ The work splits into **8 TDD tasks across 3 repositories**:
 - `codegraph sync .`
 
 **Commit message:** `fix(acp): keep shadow subagent sessions running via fs.watch until report or turn end`
+
+---
+
+### Task 9: Replace Large-File DP Diff Fallback with Prefix/Suffix Trimming + Myers $O(ND)$ Diff
+
+**Files:**
+- Modify: `src/plugin/acp/tool-display.ts`
+- Modify: `src/plugin/acp/tool-display.test.ts`
+
+**Step 1 (RED):** Update/add unit tests in `src/plugin/acp/tool-display.test.ts`:
+1. Replace the old `"falls back to the whole-file single hunk above the line bound"` expectation with minimal `-U3` hunk assertions for a 1-line edit inside a 2,100-line file (`additions: 1`, `deletions: 1`, context-bounded hunk header).
+2. Add a test for two distant edits (e.g., line 10 and line 4,990) in a 5,000-line file producing two separate minimal `-U3` hunks with accurate line numbers (`additions: 2`, `deletions: 2`).
+3. Add a test for shifted identical lines (inserting a block near the top of a 2,500-line file) verifying unchanged shifted lines are emitted as context/omitted rather than rewritten.
+4. Add a test for a massive rewrite exceeding `MYERS_MAX_EDIT_DISTANCE` verifying it still falls back safely to a bounded whole-file single hunk without crashing or excessive memory.
+5. Keep existing tests for identical texts (including > 2,000 lines returning `undefined`), pure add, pure delete, and nearby `-U3` hunk merging.
+
+**Step 2 (GREEN):**
+1. Implement prefix/suffix trimming + bounded Myers $O(ND)$ forward search and backtrack inside `src/plugin/acp/tool-display.ts` (zero new dependencies).
+2. Remove the unconditional `MINIMAL_DIFF_MAX_LINES = 2000` whole-file fallback; fall back only when Myers exceeds `MYERS_MAX_EDIT_DISTANCE`.
+3. Update the `buildDiffMetadata` doc comment to match.
+
+**Step 3 (Verify):**
+- `env -u AGY_CLI_FORCE_FILE_TOKEN_STORAGE test-gate npx vitest run src/plugin/acp/tool-display.test.ts`
+- `env -u AGY_CLI_FORCE_FILE_TOKEN_STORAGE python3 scripts/verify_pipeline.py --fast`
+
+**Commit message:** `fix(acp): use Myers O(ND) diff with prefix/suffix trimming for large files`
 
 ---
 

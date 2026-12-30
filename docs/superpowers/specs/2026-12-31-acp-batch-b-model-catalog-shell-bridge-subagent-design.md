@@ -317,6 +317,26 @@ In `src/plugin/acp/host/opencode-shadow-subagent.ts`, `invoke_subagent` settles 
 
 ---
 
+## 4.5. Workstream B4: Minimal Myers $O(ND)$ Line Diff for Large Files (`tool-display.ts`)
+
+### 4.5.1 Root Cause Recap
+
+In `src/plugin/acp/tool-display.ts`, `diffLineKinds` currently builds a full `(n + 1) * (m + 1)` LCS dynamic programming table (`Int32Array`) and falls back to a whole-file single hunk (`-all old / +all new`) whenever either side exceeds `MINIMAL_DIFF_MAX_LINES = 2000`. Real `agy` `edit_file` blocks carry full `oldText`/`newText`, so small 1-2 line edits in 2,100-6,000+ line files render as full-file rewrites in OpenCode's diff view (21 observed cases in recent `opencode.db` history, 0 cases under 2,000 lines).
+
+### 4.5.2 Algorithm and Contract
+
+Replace the $O(N \times M)$ DP table in `diffLineKinds` with zero-dependency **prefix/suffix trimming + Myers $O(ND)$ line diff**:
+
+1. Trim identical leading lines (`prefixLen`) and identical trailing lines (`suffixLen`, bounded so `prefixLen + suffixLen <= min(oldLines.length, newLines.length)`). Emit `"equal"` ops directly for both ends.
+2. If the remaining middle slice is empty on either side, emit pure `"insert"` or `"delete"` ops in $O(n + m)$ without running Myers.
+3. Run Myers $O(ND)$ forward shortest-edit-script search on the middle slices with a bounded edit-distance cap (`MYERS_MAX_EDIT_DISTANCE`, e.g., `2000`, and/or `MAX_DIFF_OPS` memory guard) so adversarial near-total rewrites remain memory-bounded and fast.
+   - Save frontier `V` copies per step `d` and backtrack to emit exact `"equal" | "delete" | "insert"` ops in order.
+   - Re-use existing `buildMinimalHunks`, `collectChangeSpans`, and `clusterChangeSpans` (`-U3` unified hunk formatting) unchanged.
+4. Keep the whole-file single-hunk fallback **only** when the actual edit distance exceeds `MYERS_MAX_EDIT_DISTANCE` (genuine massive rewrite) or input lines exceed a generous safety cap if needed, never merely because a file exceeds 2,000 lines.
+5. Preserve existing invariants: identical texts return `undefined`, empty `oldText` emits `"add"`, deleted file emits `@@ -1,n +0,0 @@`, zero new dependencies.
+
+---
+
 ## 5. Documentation and Contract Parity
 
 Every `severity: "block"` contract in `docs/contracts/doc-contracts.json` must stay synchronized:
@@ -348,5 +368,6 @@ Every `severity: "block"` contract in `docs/contracts/doc-contracts.json` must s
 | B1 Orchestrator free-tier & tier switch | `orchestrator` on `free-tier` routes only to `gemini-helium` / `gemini-4-hydrogen` and treats `antigravity-acp` tier switches as cold cache. | `NOT PERFORMED` (owner-driven) |
 | B2 Mode A bridged `shell` | With `acp_tool_expose: true` and `preset:coding` (or `preset:v1`), `agy` native `run_command` is denied with remediation; `call_mcp_tool(opencode-tools, shell)` appears in OpenCode Shell tab and can be killed per command (`composer.shell.kill`). | `NOT PERFORMED` (owner-driven) |
 | B3 Shadow subagent lifecycle | Launching a native `invoke_subagent` (with session allowlisted) keeps the shadow child session in `running` while the child works (even > 90 s), posts the report and flips to `completed` only when `send_message` arrives, and flips to `cancelled` if the parent turn is aborted. | `NOT PERFORMED` (owner-driven) |
+| B4 Large-file minimal diff | Editing 1-2 lines (or two distant edits) in a > 2,000-line file via `agy` `edit_file` renders minimal `-U3` unified hunks with accurate line numbers instead of a whole-file `-N/+N` rewrite. | `NOT PERFORMED` (owner-driven) |
 
 
