@@ -256,6 +256,7 @@ export const AntigravityV2Plugin = Plugin.define({
     }
     let exposedToolIds = new Set<string>()
     let nativeSubagentBridged = false
+    let nativeShellBridged = false
     const refreshExposedTools = async (): Promise<string[] | undefined> => {
       if (bridgeServer === undefined || sessionToolAPI === undefined) return undefined
       try {
@@ -272,11 +273,15 @@ export const AntigravityV2Plugin = Plugin.define({
         }
         exposedToolIds = seen
         nativeSubagentBridged = seen.has("subagent")
+        nativeShellBridged = seen.has("shell")
         manager?.setNativeSubagentBridged(nativeSubagentBridged)
+        manager?.setNativeShellBridged(nativeShellBridged)
         return ids
       } catch (error) {
         nativeSubagentBridged = false
+        nativeShellBridged = false
         manager?.setNativeSubagentBridged(false)
+        manager?.setNativeShellBridged(false)
         onDiagnostic("warn", "ACP: failed to refresh exposed tool definitions; keeping Mode B overlay", {
           error: error instanceof Error ? error.name : String(error),
         })
@@ -487,8 +492,11 @@ export const AntigravityV2Plugin = Plugin.define({
         enabled: bridgeServer !== undefined,
         provisionHook: true,
         guardEnabled: acpConfig.acp_native_subagent_guard !== false,
+        shellGuardEnabled: acpConfig.acp_native_shell_guard !== false,
         allowlist: acpConfig.acp_native_subagent_allowlist ?? [],
+        shellAllowlist: acpConfig.acp_native_shell_allowlist ?? [],
         subagentBridged: nativeSubagentBridged,
+        shellBridged: nativeShellBridged,
       },
       healthStore,
     })
@@ -758,6 +766,7 @@ export const AntigravityV2Plugin = Plugin.define({
                 overlay = buildAgyOverlay({
                   bridgeActive: true,
                   subagentBridged: exposed.includes("subagent"),
+                  shellBridged: exposed.includes("shell"),
                   exposedToolSummary: exposed,
                 })
               }

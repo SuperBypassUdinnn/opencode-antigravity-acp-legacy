@@ -58,6 +58,8 @@ export function policyEnforcerLogPathForState(statePath: string): string {
 export function createPolicyEnforcerState(input: {
   subagentBridged: boolean
   guardEnabled: boolean
+  shellBridged?: boolean
+  shellGuardEnabled?: boolean
   conversations?: Readonly<Record<string, PolicyConversationState>>
 }): PolicyEnforcerState {
   return {
@@ -65,6 +67,8 @@ export function createPolicyEnforcerState(input: {
     updatedAt: new Date().toISOString(),
     subagentBridged: input.subagentBridged,
     guardEnabled: input.guardEnabled,
+    shellBridged: input.shellBridged,
+    shellGuardEnabled: input.shellGuardEnabled,
     conversations: input.conversations ?? {},
   }
 }

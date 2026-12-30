@@ -95,8 +95,11 @@ export interface ProfileRuntimeManagerOptions {
     enabled?: boolean
     provisionHook?: boolean
     guardEnabled?: boolean
+    shellGuardEnabled?: boolean
     allowlist?: readonly string[]
+    shellAllowlist?: readonly string[]
     subagentBridged?: boolean
+    shellBridged?: boolean
   }
 }
 
@@ -161,10 +164,18 @@ export class ProfileRuntimeManager {
         ? new PolicyEnforcerController({
             guardEnabled: policyEnforcer.guardEnabled !== false,
             subagentBridged: policyEnforcer.subagentBridged === true,
+            shellGuardEnabled: policyEnforcer.shellGuardEnabled !== false,
+            shellBridged: policyEnforcer.shellBridged === true,
             allowlist: policyEnforcer.allowlist ?? [],
+            shellAllowlist: policyEnforcer.shellAllowlist ?? [],
             onDiagnostic: this.onDiagnostic,
           })
         : undefined
+  }
+
+  /** Update Mode A shell-bridge status across every registered policy-enforcer state file. */
+  setNativeShellBridged(shellBridged: boolean): void {
+    this.policyController?.setShellBridged(shellBridged)
   }
 
   /** Update Mode A status across every registered policy-enforcer state file. */

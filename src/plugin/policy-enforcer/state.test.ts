@@ -71,12 +71,36 @@ describe("writePolicyEnforcerStateAtomic", () => {
     const next = createPolicyEnforcerState({
       subagentBridged: true,
       guardEnabled: false,
+      shellBridged: true,
+      shellGuardEnabled: true,
       conversations: { conv2: { openCodeSessionID: "ses_2", allowNativeInvokeSubagent: false } },
     })
     writePolicyEnforcerStateAtomic(paths.statePath, next)
     expect(JSON.parse(readFileSync(paths.statePath, "utf8"))).toEqual(next)
     expect(statSync(paths.statePath).mode & 0o777).toBe(0o600)
     expect(readdirSync(paths.dataDir).filter((name) => name.endsWith(".tmp"))).toEqual([])
+  })
+})
+
+describe("createPolicyEnforcerState", () => {
+  it("includes optional shellBridged and shellGuardEnabled when provided", () => {
+    const state = createPolicyEnforcerState({
+      subagentBridged: true,
+      guardEnabled: true,
+      shellBridged: true,
+      shellGuardEnabled: false,
+    })
+    expect(state.shellBridged).toBe(true)
+    expect(state.shellGuardEnabled).toBe(false)
+  })
+
+  it("omits shellBridged and shellGuardEnabled when not provided (backward compatible)", () => {
+    const state = createPolicyEnforcerState({
+      subagentBridged: true,
+      guardEnabled: true,
+    })
+    expect(state.shellBridged).toBeUndefined()
+    expect(state.shellGuardEnabled).toBeUndefined()
   })
 })
 

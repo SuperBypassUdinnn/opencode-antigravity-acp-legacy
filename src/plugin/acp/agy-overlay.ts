@@ -20,25 +20,34 @@ export interface AgyOverlayOptions {
   /** Retained per Spec 5 signature; only `subagentBridged` switches Mode A vs Mode B. */
   readonly bridgeActive?: boolean
   readonly subagentBridged?: boolean
+  /** When true, agy runs workspace shell commands through the bridged OpenCode
+   *  shell tool instead of its native `run_command`. */
+  readonly shellBridged?: boolean
   readonly exposedToolSummary?: readonly string[]
 }
 
 const MAX_SUMMARY_ENTRIES = 8
 const MAX_SUMMARY_ENTRY_CHARS = 80
 
-const COMMON_TOOL_LINES = [
-  "Available tools:",
-  "- read_file: read a file from the workspace (always pass StartLine/EndLine when reading logs or large files; both are 1-indexed inclusive line numbers, so EndLine >= StartLine, not a line count).",
-  "- write_file: write or edit a file in the workspace.",
-  "- run_command: run a shell command in the workspace (wrap tests with test-gate; redirect verbose checks/builds to /tmp/opencode/<name>.log and print only exit code, line count, and compact error/summary lines).",
-  "- call_mcp_tool: call an OpenCode MCP server. Pass ServerName (the MCP",
-  "  server name) and ToolName (the MCP tool name) in the call arguments.",
-  "  When invoking the skill tool, pass the `id` field (not `name`).",
-  "- ask_question: ask the user a question.",
-  "",
-  "Questions arrive either as an OpenCode form presented by the host or as",
-  "numbered text questions. Answer each question in the form it is given.",
-]
+function commonToolLines(shellBridged?: boolean): string[] {
+  const shellBullet =
+    shellBridged === true
+      ? `- shell: run a shell command in the workspace through call_mcp_tool with ServerName="opencode-tools", ToolName="shell", and Arguments { command, description, workdir?, timeout? } (wrap tests with test-gate; redirect verbose checks/builds to /tmp/opencode/<name>.log and print only exit code, line count, and compact error/summary lines).`
+      : `- run_command: run a shell command in the workspace (wrap tests with test-gate; redirect verbose checks/builds to /tmp/opencode/<name>.log and print only exit code, line count, and compact error/summary lines).`
+  return [
+    "Available tools:",
+    "- read_file: read a file from the workspace (always pass StartLine/EndLine when reading logs or large files; both are 1-indexed inclusive line numbers, so EndLine >= StartLine, not a line count).",
+    "- write_file: write or edit a file in the workspace.",
+    shellBullet,
+    "- call_mcp_tool: call an OpenCode MCP server. Pass ServerName (the MCP",
+    "  server name) and ToolName (the MCP tool name) in the call arguments.",
+    "  When invoking the skill tool, pass the `id` field (not `name`).",
+    "- ask_question: ask the user a question.",
+    "",
+    "Questions arrive either as an OpenCode form presented by the host or as",
+    "numbered text questions. Answer each question in the form it is given.",
+  ]
+}
 
 function formatExposedSummary(tokens: readonly string[] | undefined): string | undefined {
   if (tokens === undefined || tokens.length === 0) return undefined
@@ -70,7 +79,7 @@ function buildModeAOverlay(options: AgyOverlayOptions): string {
     "Use invoke_subagent only when explicitly requested by the user; do not switch OpenCode modes or directly control the OpenCode conversation flow.",
     ...(summary !== undefined ? ["", summary] : []),
     "",
-    ...COMMON_TOOL_LINES,
+    ...commonToolLines(options.shellBridged),
   ].join("\n")
 }
 
@@ -80,7 +89,7 @@ function buildModeBOverlay(): string {
     "You are a worker, not an SDD controller: OpenCode drives the session. Do not attempt SDD controller orchestration, do not spawn writer or implementer subagents, and do not switch OpenCode modes or directly control the OpenCode conversation flow.",
     "Permit invoke_subagent only for bounded read-only work: broad codebase research and parallel two-axis code-review (Standards + Spec).",
     "",
-    ...COMMON_TOOL_LINES,
+    ...commonToolLines(),
   ].join("\n")
 }
 

@@ -114,6 +114,7 @@ vi.mock("./plugin/profiles/runtime-manager", () => ({
     this.hasLiveRuntime = vi.fn(() => false)
     this.hasLiveTurn = vi.fn(() => false)
     this.setNativeSubagentBridged = vi.fn()
+    this.setNativeShellBridged = vi.fn()
     this.clearSession = vi.fn(async () => undefined)
     this.dispose = vi.fn(async () => undefined)
   }),
@@ -711,11 +712,15 @@ describe("AntigravityV2Plugin ACP-only setup", () => {
         enabled: true,
         provisionHook: true,
         guardEnabled: true,
+        shellGuardEnabled: true,
         allowlist: [],
+        shellAllowlist: [],
         subagentBridged: true,
+        shellBridged: true,
       })
       const managerInstance = vi.mocked(ProfileRuntimeManager).mock.results.at(-1)?.value as {
         setNativeSubagentBridged: ReturnType<typeof vi.fn>
+        setNativeShellBridged: ReturnType<typeof vi.fn>
       }
 
       const exposure = opts?.toolExposure
@@ -725,7 +730,8 @@ describe("AntigravityV2Plugin ACP-only setup", () => {
       expect(exposure?.bridgeToken?.length).toBeGreaterThan(0)
       expect(exposure?.isToolPermitted?.("subagent")).toBe(true)
       expect(exposure?.isToolPermitted?.("worktree_status")).toBe(true)
-      expect(exposure?.isToolPermitted?.("shell")).toBe(false)
+      // shell moved out of HARD_DENYLIST into preset:coding (preset:v1).
+      expect(exposure?.isToolPermitted?.("shell")).toBe(true)
       expect(exposure?.isToolPermitted?.("lsp")).toBe(false)
 
       const listRes = await fetch(`${exposure!.bridgeUrl}/tools/list`, {
@@ -733,7 +739,7 @@ describe("AntigravityV2Plugin ACP-only setup", () => {
       })
       expect(listRes.status).toBe(200)
       const listBody = (await listRes.json()) as { tools: Array<{ name: string; description: string }> }
-      expect(listBody.tools.map((tool) => tool.name)).toEqual(["subagent", "worktree_status"])
+      expect(listBody.tools.map((tool) => tool.name)).toEqual(["subagent", "worktree_status", "shell"])
       expect(listBody.tools[0]?.description).toContain("- research: Read-only research")
       expect(listBody.tools[0]?.description).not.toContain("- build:")
 
@@ -745,8 +751,16 @@ describe("AntigravityV2Plugin ACP-only setup", () => {
       await contextHook(event)
       const overlayText = event.system.map((part) => part.text ?? "").join("\n")
       expect(overlayText).toContain('ServerName="opencode-tools"')
-      expect(overlayText).toContain("Exposed opencode-tools: subagent, worktree_status.")
+      expect(overlayText).toContain("Exposed opencode-tools: subagent, worktree_status, shell.")
+      // Bridged-shell bullet replaces the native run_command bullet in Mode A.
+      expect(overlayText).toContain('- shell:')
+      expect(overlayText).toContain('ToolName="shell"')
+      expect(overlayText).toContain("{ command, description, workdir?, timeout? }")
+      expect(overlayText).toContain("test-gate")
+      expect(overlayText).toContain("/tmp/opencode/<name>.log")
+      expect(overlayText).not.toContain("- run_command:")
       expect(managerInstance.setNativeSubagentBridged).toHaveBeenCalledWith(true)
+      expect(managerInstance.setNativeShellBridged).toHaveBeenCalledWith(true)
 
       // Verify duplicate-card suppression is wired via bridgedTools on toolParts.
       const toolParts = opts?.toolParts as {
