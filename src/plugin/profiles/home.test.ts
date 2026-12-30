@@ -1,6 +1,6 @@
-// Purpose: Unit tests for src/plugin/profiles/home.ts covering prepareNamedProfileHome validation, ownership markers, removal, and ensureAuxHome behavior.
+// Purpose: Unit tests for src/plugin/profiles/home.ts covering prepareNamedProfileHome validation, ownership markers, and home removal behavior.
 // Data & Logic Flow: vitest suites create temp roots and PluginPaths, call the home functions, and assert plugin/user ownership, error codes, marker files, and mode 0700.
-// Key Components: prepareNamedProfileHome, validateCustomHome, inspectProfileOwnership, removeProfileHome, ensureAuxHome, PreparedProfileHome
+// Key Components: prepareNamedProfileHome, validateCustomHome, inspectProfileOwnership, removeProfileHome, PreparedProfileHome
 
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -9,7 +9,6 @@ import { afterEach, describe, expect, it } from "vitest";
 
 import type { PluginPaths } from "../paths";
 import {
-  ensureAuxHome,
   inspectProfileOwnership,
   prepareNamedProfileHome,
   removeProfileHome,
@@ -364,26 +363,5 @@ describe("removeProfileHome", () => {
 
     expect(await removeProfileHome(join(root, "link-home"), "alpha")).toBe("not-owned");
     expect(existsSync(join(targetDir, "kept.txt"))).toBe(true);
-  });
-});
-
-describe("ensureAuxHome", () => {
-  it("creates aux-home under an existing profile home with mode 0700", async () => {
-    const root = makeRoot();
-    const profileHome = join(root, "profile-home");
-    mkdirSync(profileHome, { recursive: true });
-
-    const auxHome = await ensureAuxHome(profileHome);
-
-    expect(auxHome).toBe(join(profileHome, "aux-home"));
-    expect(statSync(auxHome).isDirectory()).toBe(true);
-    expect(statSync(auxHome).mode & 0o777).toBe(0o700);
-  });
-
-  it("does not create a missing profile home", async () => {
-    const profileHome = join(makeRoot(), "missing-profile-home");
-
-    await expect(ensureAuxHome(profileHome)).rejects.toThrow();
-    expect(existsSync(profileHome)).toBe(false);
   });
 });

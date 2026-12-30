@@ -120,65 +120,69 @@ export function createAgyAuthService(deps: AgyAuthServiceDeps): AgyAuthService {
 
     async login(profileID: string): Promise<{ ok: boolean; message: string; manualCommand?: string }> {
       invalidate(profileID)
-      let profile: ProfileInfo
       try {
-        profile = await getProfile(profileID)
-      } catch (err) {
-        return {
-          ok: false,
-          message: `could not resolve profile ${profileID}`,
+        let profile: ProfileInfo
+        try {
+          profile = await getProfile(profileID)
+        } catch (err) {
+          return {
+            ok: false,
+            message: `could not resolve profile ${profileID}`,
+          }
         }
-      }
-      const env = profileEnv(profile)
-      let result: CommandResult
-      try {
-        result = await run({
-          command: agyPath,
-          args: ["login"],
-          cwd: profile.home,
-          env,
-          timeoutMs: loginTimeoutMs,
-        })
-      } catch (err) {
-        return {
-          ok: false,
-          message: `login failed for profile ${profileID}`,
-          manualCommand: manualLoginCommand(profile.home),
+        const env = profileEnv(profile)
+        let result: CommandResult
+        try {
+          result = await run({
+            command: agyPath,
+            args: ["login"],
+            cwd: profile.home,
+            env,
+            timeoutMs: loginTimeoutMs,
+          })
+        } catch (err) {
+          return {
+            ok: false,
+            message: `login failed for profile ${profileID}`,
+            manualCommand: manualLoginCommand(profile.home),
+          }
         }
-      }
-      if (result.code !== 0) {
-        return {
-          ok: false,
-          message: `login failed for profile ${profileID}; run the manual command to sign in`,
-          manualCommand: manualLoginCommand(profile.home),
+        if (result.code !== 0) {
+          return {
+            ok: false,
+            message: `login failed for profile ${profileID}; run the manual command to sign in`,
+            manualCommand: manualLoginCommand(profile.home),
+          }
         }
-      }
 
-      // Recheck status after a successful login before reporting success.
-      let statusResult: CommandResult
-      try {
-        statusResult = await run({
-          command: agyPath,
-          args: ["login", "--status"],
-          cwd: profile.home,
-          env,
-          timeoutMs: loginTimeoutMs,
-        })
-      } catch {
-        return {
-          ok: false,
-          message: `login completed but status check failed for profile ${profileID}`,
-          manualCommand: manualLoginCommand(profile.home),
+        // Recheck status after a successful login before reporting success.
+        let statusResult: CommandResult
+        try {
+          statusResult = await run({
+            command: agyPath,
+            args: ["login", "--status"],
+            cwd: profile.home,
+            env,
+            timeoutMs: loginTimeoutMs,
+          })
+        } catch {
+          return {
+            ok: false,
+            message: `login completed but status check failed for profile ${profileID}`,
+            manualCommand: manualLoginCommand(profile.home),
+          }
         }
-      }
-      if (statusResult.code !== 0) {
-        return {
-          ok: false,
-          message: `login completed but profile ${profileID} is not yet signed in`,
-          manualCommand: manualLoginCommand(profile.home),
+        if (statusResult.code !== 0) {
+          return {
+            ok: false,
+            message: `login completed but profile ${profileID} is not yet signed in`,
+            manualCommand: manualLoginCommand(profile.home),
+          }
         }
+        return { ok: true, message: `signed in to profile ${profileID}` }
+      } finally {
+        invalidate(profileID)
       }
-      return { ok: true, message: `signed in to profile ${profileID}` }
     },
   }
 }

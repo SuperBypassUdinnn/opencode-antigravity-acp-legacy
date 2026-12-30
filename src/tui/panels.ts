@@ -487,122 +487,67 @@ export async function showProfiles(ctx: DashboardContext): Promise<void> {
   }
 }
 
-/** Login: primary then auxiliary stage, each with its own URL and code.
+/** Login: single-stage sign-in under the profile's own HOME.
  * Every awaited stage RPC sits in a targeted error boundary (contract C-14):
  * a rejection surfaces an operation-named alert instead of escaping to the host.
  * A start stage that returns no URL surfaces a manual-command alert instead of
- * falling back to a code prompt. The primary code is never sent to the
- * auxiliary stage. */
+ * falling back to a code prompt. */
 export async function showLogin(ctx: DashboardContext, profileID: string): Promise<void> {
   const { rpc, ui } = ctx
 
   await ui.toast.show({
     title: "Signing in",
-    message: `Starting primary sign-in for profile ${profileID}...`,
+    message: `Starting sign-in for profile ${profileID}...`,
     variant: "info",
   })
 
-  // Stage 1: primary sign-in under the profile's own HOME.
   let started
   try {
-    started = await rpc.profileLoginPrimaryStart({ profileID })
+    started = await rpc.profileLoginStart({ profileID })
   } catch (error) {
-    await alertFailure(ui, `Primary sign-in failed for ${profileID}`, error)
+    await alertFailure(ui, `Sign-in failed for ${profileID}`, error)
     return
   }
   if (started.alreadySignedIn === true) {
-    // Skip primary completion; proceed to the auxiliary stage.
-  } else if (started.url === undefined || started.url === "") {
+    await ui.toast.show({ title: "Signed in", message: `Signed in to profile ${profileID}.`, variant: "success" })
+    return
+  }
+  if (started.url === undefined || started.url === "") {
     const manual = started.manualCommand ?? buildManualLoginInstructions(profileID, "")
     await ui.dialog.alert({
-      title: `Primary sign-in failed for ${profileID}`,
-      message: `${started.message ?? "primary login did not produce a sign-in URL"}\n\nManual fallback:\n  ${manual}`,
+      title: `Sign-in failed for ${profileID}`,
+      message: `${started.message ?? "login did not produce a sign-in URL"}\n\nManual fallback:\n  ${manual}`,
     })
     await recheckLoginStatus(ctx, profileID)
     return
-  } else {
-    await ui.dialog.alert({
-      title: `Sign in to profile ${profileID}`,
-      message: `Open this sign-in URL in a browser:\n\n${started.url}\n\nThen paste the authorization code below.`,
-    })
-    const primaryCode = await ui.dialog.prompt({
-      title: `Paste authorization code for ${profileID}`,
-      description: "Paste the code from the sign-in page.",
-    })
-    if (primaryCode === undefined || primaryCode === "") return
-
-    let primaryResult
-    try {
-      primaryResult = await rpc.profileLoginPrimaryComplete({ profileID, code: primaryCode })
-    } catch (error) {
-      await alertFailure(ui, `Primary sign-in failed for ${profileID}`, error)
-      await recheckLoginStatus(ctx, profileID)
-      return
-    }
-    if (primaryResult.ok !== true && primaryResult.alreadySignedIn !== true) {
-      const manual = primaryResult.manualCommand ?? buildManualLoginInstructions(profileID, "")
-      await ui.dialog.alert({
-        title: `Primary sign-in failed for ${profileID}`,
-        message: `${primaryResult.message ?? "primary login did not complete"}\n\nManual fallback:\n  ${manual}`,
-      })
-      await recheckLoginStatus(ctx, profileID)
-      return
-    }
   }
 
-  // Stage 2: auxiliary sign-in under the profile's aux home.
-  await ui.toast.show({
-    title: "Signing in",
-    message: `Starting auxiliary sign-in for profile ${profileID}...`,
-    variant: "info",
+  await ui.dialog.alert({
+    title: `Sign in to profile ${profileID}`,
+    message: `Open this sign-in URL in a browser:\n\n${started.url}\n\nThen paste the authorization code below.`,
   })
-  let auxStarted
+  const code = await ui.dialog.prompt({
+    title: `Paste authorization code for ${profileID}`,
+    description: "Paste the code from the sign-in page.",
+  })
+  if (code === undefined || code === "") return
+
+  let result
   try {
-    auxStarted = await rpc.profileLoginAuxiliaryStart({ profileID })
+    result = await rpc.profileLoginComplete({ profileID, code })
   } catch (error) {
-    await alertFailure(ui, `Auxiliary sign-in failed for ${profileID}`, error)
+    await alertFailure(ui, `Sign-in failed for ${profileID}`, error)
     await recheckLoginStatus(ctx, profileID)
     return
   }
-  if (auxStarted.alreadySignedIn === true) {
+  if (result.ok === true || result.alreadySignedIn === true) {
     await ui.toast.show({ title: "Signed in", message: `Signed in to profile ${profileID}.`, variant: "success" })
     return
   }
-  if (auxStarted.url === undefined || auxStarted.url === "") {
-    const manual = auxStarted.manualCommand ?? buildManualLoginInstructions(profileID, "")
-    await ui.dialog.alert({
-      title: `Auxiliary sign-in failed for ${profileID}`,
-      message: `${auxStarted.message ?? "auxiliary login did not produce a sign-in URL"}\n\nManual fallback:\n  ${manual}`,
-    })
-    await recheckLoginStatus(ctx, profileID)
-    return
-  }
+  const manual = result.manualCommand ?? buildManualLoginInstructions(profileID, "")
   await ui.dialog.alert({
-    title: `Sign in to profile ${profileID} (auxiliary)`,
-    message: `Open this auxiliary sign-in URL in a browser:\n\n${auxStarted.url}\n\nThen paste the authorization code below.`,
-  })
-  const auxCode = await ui.dialog.prompt({
-    title: `Paste auxiliary authorization code for ${profileID}`,
-    description: "Paste the code from the auxiliary sign-in page.",
-  })
-  if (auxCode === undefined || auxCode === "") return
-
-  let auxResult
-  try {
-    auxResult = await rpc.profileLoginAuxiliaryComplete({ profileID, code: auxCode })
-  } catch (error) {
-    await alertFailure(ui, `Auxiliary sign-in failed for ${profileID}`, error)
-    await recheckLoginStatus(ctx, profileID)
-    return
-  }
-  if (auxResult.ok === true || auxResult.alreadySignedIn === true) {
-    await ui.toast.show({ title: "Signed in", message: `Signed in to profile ${profileID}.`, variant: "success" })
-    return
-  }
-  const manual = auxResult.manualCommand ?? buildManualLoginInstructions(profileID, "")
-  await ui.dialog.alert({
-    title: `Auxiliary sign-in failed for ${profileID}`,
-    message: `${auxResult.message ?? "auxiliary login did not complete"}\n\nManual fallback:\n  ${manual}`,
+    title: `Sign-in failed for ${profileID}`,
+    message: `${result.message ?? "login did not complete"}\n\nManual fallback:\n  ${manual}`,
   })
   await recheckLoginStatus(ctx, profileID)
 }

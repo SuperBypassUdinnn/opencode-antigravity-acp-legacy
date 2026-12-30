@@ -288,4 +288,44 @@ describe("AgyAuthService.login", () => {
     expect(namedEnv.AGY_CLI_FORCE_FILE_TOKEN_STORAGE).toBe("true")
     expect(defaultEnv.AGY_CLI_FORCE_FILE_TOKEN_STORAGE).toBeUndefined()
   })
+
+  it("invalidates cached status in finally even if a concurrent status check cached signedIn false mid-login", async () => {
+    const home = makeRoot()
+    let releaseLogin: (() => void) | undefined
+    let statusCalls = 0
+    const run = vi.fn(async (input: CommandRunInput): Promise<CommandResult> => {
+      if (input.args[0] === "login" && input.args.length === 1) {
+        await new Promise<void>((resolve) => {
+          releaseLogin = resolve
+        })
+        return { code: 0, stdout: "", stderr: "" }
+      }
+      statusCalls += 1
+      if (statusCalls === 1) {
+        return { code: 1, stdout: "", stderr: "not signed in" }
+      }
+      return { code: 0, stdout: "Signed in as fresh@example.com (Google OAuth).", stderr: "" }
+    })
+    const { deps } = makeDeps({ getProfile: async () => profile(home), run })
+    const service = createAgyAuthService(deps)
+
+    const loginPromise = service.login("alpha")
+    await Promise.resolve()
+    // Simulate a concurrent status() probe caching { signedIn: false } while login is in flight.
+    const midLoginStatus = await service.status("alpha")
+    expect(midLoginStatus.signedIn).toBe(false)
+
+    releaseLogin?.()
+    const loginResult = await loginPromise
+    expect(loginResult.ok).toBe(true)
+
+    // The finally block must have cleared the stale signedIn: false cache entry.
+    const afterLogin = await service.status("alpha")
+    expect(afterLogin).toEqual({
+      signedIn: true,
+      message: "signed in",
+      accountEmail: "fresh@example.com",
+    })
+    expect(statusCalls).toBe(3)
+  })
 })
