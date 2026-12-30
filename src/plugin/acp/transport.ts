@@ -560,10 +560,27 @@ export class AcpTransport {
     // The prompt frame was written to agy when startTurn resolved: attribute
     // usage_update observations to this turn only from here on (spec 7.1.1).
     synthesizer.markPromptWritten()
+    const isPrimaryTurn = requestKind === "primary" && !isCompaction
+    let parentTurnEnded = false
+    const notifyParentTurnEnd = (outcome: "completed" | "cancelled" | "failed"): void => {
+      if (!isPrimaryTurn || !sessionID || parentTurnEnded) return
+      parentTurnEnded = true
+      try {
+        subagentSessions?.onParentTurnEnd?.({ openCodeSessionID: sessionID, outcome })
+      } catch (error) {
+        this.config.onDiagnostic?.("debug", "ACP: shadow subagent onParentTurnEnd failed", {
+          openCodeSessionID: sessionID,
+          outcome,
+          error: error instanceof Error ? error.message : String(error),
+        })
+      }
+    }
     handle.done.then((outcome) => {
       synthesizer.onTurnDone(outcome.result ?? { stopReason: "end_turn" })
+      notifyParentTurnEnd(turnEndOutcome(outcome.result?.stopReason))
     }).catch((error) => {
       synthesizer.fail(error)
+      notifyParentTurnEnd(isAbortOrCancelError(error) ? "cancelled" : "failed")
     })
 
     if (stream) {
@@ -573,6 +590,7 @@ export class AcpTransport {
     }
     const outcome = await handle.done
     synthesizer.onTurnDone(outcome.result ?? { stopReason: "end_turn" })
+    notifyParentTurnEnd(turnEndOutcome(outcome.result?.stopReason))
     await synthesizer.flush()
     const chunks = synthesizer.chunks()
     let text = ""
@@ -601,6 +619,16 @@ export class AcpTransport {
       { headers: { "content-type": "application/json" } },
     )
   }
+}
+
+function turnEndOutcome(stopReason: string | undefined): "completed" | "cancelled" {
+  return stopReason === "cancelled" || stopReason === "canceled" ? "cancelled" : "completed"
+}
+
+function isAbortOrCancelError(error: unknown): boolean {
+  if (!(error instanceof Error)) return false
+  if (error.name === "AbortError") return true
+  return /\b(abort|aborted|cancel|canceled|cancelled)\b/i.test(error.message)
 }
 
 function createMemorySessionStore(): SessionStore {

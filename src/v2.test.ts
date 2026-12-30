@@ -114,6 +114,7 @@ vi.mock("./plugin/profiles/runtime-manager", () => ({
     this.hasLiveRuntime = vi.fn(() => false)
     this.hasLiveTurn = vi.fn(() => false)
     this.setNativeSubagentBridged = vi.fn()
+    this.clearSession = vi.fn(async () => undefined)
     this.dispose = vi.fn(async () => undefined)
   }),
 }))
@@ -509,6 +510,38 @@ describe("AntigravityV2Plugin ACP-only setup", () => {
     const adapter = await host()
     await adapter.cleanup()
     expect(adapter.rpcDispose).toHaveBeenCalledTimes(1)
+  })
+
+  it("disposes shadow subagent bridge on cleanup and cancels parent turns on session.deleted and session.archived", async () => {
+    state.sessionToolPart = {
+      start: vi.fn(async () => true),
+      complete: vi.fn(async () => true),
+      fail: vi.fn(async () => true),
+    }
+    const adapter = await host()
+    const managerArgs = vi.mocked(ProfileRuntimeManager).mock.calls[0]?.[0] as {
+      transportConfig?: {
+        subagentSessions?: {
+          onParentTurnEnd?: (meta: { openCodeSessionID: string; outcome: "completed" | "cancelled" | "failed" }) => void
+          dispose?: () => void
+        }
+      }
+    }
+    const bridge = managerArgs?.transportConfig?.subagentSessions
+    expect(bridge).toBeDefined()
+    expect(typeof bridge?.onParentTurnEnd).toBe("function")
+    expect(typeof bridge?.dispose).toBe("function")
+    const endSpy = vi.spyOn(bridge!, "onParentTurnEnd")
+    const disposeSpy = vi.spyOn(bridge!, "dispose")
+
+    adapter.emit({ type: "session.deleted", data: { sessionID: "ses_del" } } as unknown as V2Event)
+    adapter.emit({ type: "session.archived", data: { sessionID: "ses_arch" } } as unknown as V2Event)
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    expect(endSpy).toHaveBeenCalledWith({ openCodeSessionID: "ses_del", outcome: "cancelled" })
+    expect(endSpy).toHaveBeenCalledWith({ openCodeSessionID: "ses_arch", outcome: "cancelled" })
+
+    await adapter.cleanup()
+    expect(disposeSpy).toHaveBeenCalledTimes(1)
   })
 
   function transportOptions() {

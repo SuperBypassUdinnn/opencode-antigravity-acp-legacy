@@ -168,6 +168,11 @@ export interface EditAttributionBridge {
  */
 export interface SubagentSessionBridge {
   record(observation: AcpToolCallObservation, meta: { openCodeSessionID: string }): void
+  onParentTurnEnd?(meta: {
+    openCodeSessionID: string
+    outcome: "completed" | "cancelled" | "failed"
+  }): void
+  dispose?(): void
 }
 
 export interface PromptPolicy {

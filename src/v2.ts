@@ -808,6 +808,7 @@ export const AntigravityV2Plugin = Plugin.define({
       // drop it.
       clearActiveRouter(routerGeneration, locationKey)
       lifetime.abort(new Error("Antigravity plugin disposed"))
+      subagentSessions.dispose?.()
       await bridgeServer?.close()
       for (const reg of registrations) {
         await reg.dispose?.().catch((error: unknown) => {
@@ -820,13 +821,14 @@ export const AntigravityV2Plugin = Plugin.define({
       await dashboardRpc.dispose()
     }
 
-    // Session disposal: forget agy-side state and cancel pending forms when an
-    // OpenCode session is deleted or archived.
+    // Session disposal: forget agy-side state, finalize shadow subagents, and
+    // cancel pending forms when an OpenCode session is deleted or archived.
     void (async () => {
       for await (const event of ctx.event.subscribe({ signal: lifetime.signal })) {
         if (event.type !== "session.deleted" && event.type !== "session.archived") continue
         const sessionID = event.data?.sessionID
         if (typeof sessionID !== "string") continue
+        subagentSessions.onParentTurnEnd?.({ openCodeSessionID: sessionID, outcome: "cancelled" })
         await activeManager.clearSession(sessionID)
         await acpFormGateway.cancelAll(sessionID).catch((error) => {
           onDiagnostic("warn", "ACP: failed to cancel pending forms", {
