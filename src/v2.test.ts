@@ -481,6 +481,30 @@ describe("AntigravityV2Plugin ACP-only setup", () => {
     expect(adapter.rpcRegister).toHaveBeenCalledWith(AntigravityDashboardRpc, expect.any(Object))
   })
 
+  it("wires ProfileModelCatalogService to ProfileRuntimeManager.onAvailableModels and dashboardRpc.profileModels", async () => {
+    const adapter = await host()
+    const managerArgs = vi.mocked(ProfileRuntimeManager).mock.calls[0]?.[0] as {
+      onAvailableModels?: (profileID: string, models: ReadonlyArray<{ modelId: string; name: string }>) => void
+    }
+    expect(typeof managerArgs?.onAvailableModels).toBe("function")
+    managerArgs.onAvailableModels!("free-tier", [
+      { modelId: "gemini-helium-low", name: "Gemini Helium (Low)" },
+      { modelId: "gemini-helium-high", name: "Gemini Helium (High)" },
+    ])
+    const [, handlers] = vi.mocked(adapter.rpcRegister).mock.calls[0]! as [
+      unknown,
+      { profileModels: (input: { profileID?: string }) => Promise<{ ok: boolean; profileID: string; available: boolean; models: Array<{ modelId: string; tiers: string[] }>; wireModelIds: string[] }> },
+    ]
+    const result = await handlers.profileModels({ profileID: "free-tier" })
+    expect(result.ok).toBe(true)
+    expect(result.profileID).toBe("free-tier")
+    expect(result.available).toBe(true)
+    expect(result.models).toEqual([
+      { modelId: "gemini-helium", name: "Gemini Helium", tiers: ["low", "high"] },
+    ])
+    expect(result.wireModelIds).toEqual(["gemini-helium-low", "gemini-helium-high"])
+  })
+
   it("disposes the dashboard RPC registration on cleanup", async () => {
     const adapter = await host()
     await adapter.cleanup()

@@ -52,6 +52,7 @@ import { createProfileHealthStore, ProfileHealthService } from "./plugin/profile
 import { runCommand } from "./plugin/profiles/command-runner"
 import { QuotaService } from "./plugin/profiles/quota"
 import { createAgyAuthService } from "./plugin/profiles/auth"
+import { ProfileModelCatalogService } from "./plugin/profiles/model-catalog"
 import { SettingsService } from "./plugin/settings-service"
 import { registerDashboardRpc } from "./plugin/dashboard-rpc"
 
@@ -451,6 +452,17 @@ export const AntigravityV2Plugin = Plugin.define({
       formsAvailable,
       onDiagnostic,
     }
+    let resolveProfileForCatalog: ((profileID: string) => Promise<ProfileInfo>) | undefined
+    const modelCatalogService = new ProfileModelCatalogService({
+      getProfile: (profileID) => {
+        if (resolveProfileForCatalog === undefined) {
+          return Promise.reject(new Error(`profile "${profileID}" not found`))
+        }
+        return resolveProfileForCatalog(profileID)
+      },
+      run: runCommand,
+      agyPath: acpConfig.agy_path,
+    })
     manager = new ProfileRuntimeManager({
       sessionBindings,
       storage: ctx.storage,
@@ -462,6 +474,9 @@ export const AntigravityV2Plugin = Plugin.define({
       mcp: acpMcp,
       forms: acpFormGateway,
       onDiagnostic,
+      onAvailableModels: (profileID, models) => {
+        modelCatalogService.observe(profileID, models)
+      },
       buildProfileRuntimeEnvironment,
       baseEnv: process.env,
       blockedVariables: S1_BLOCKED_ENV_VARIABLES,
@@ -547,6 +562,7 @@ export const AntigravityV2Plugin = Plugin.define({
       if (found === undefined) throw new Error(`profile "${profileID}" not found`)
       return found
     }
+    resolveProfileForCatalog = getProfile
     const quotaService = new QuotaService({ getProfile, run: runCommand, agyPath: acpConfig.agy_path })
     const authService = createAgyAuthService({ getProfile, run: runCommand, agyPath: acpConfig.agy_path })
     const settingsService = new SettingsService({
@@ -634,6 +650,7 @@ export const AntigravityV2Plugin = Plugin.define({
       health: healthService,
       quota: quotaService,
       auth: authService,
+      modelCatalog: modelCatalogService,
       settings: settingsService,
       doctor: async () => {
         try {

@@ -125,6 +125,7 @@ function rpcClient(overrides: Partial<RpcClient<typeof AntigravityDashboardRpc>>
     profileLoginStart: vi.fn(),
     profileLoginComplete: vi.fn(),
     profileLoginStatus: vi.fn(),
+    profileModels: vi.fn(),
     quotaGet: vi.fn(),
     settingsList: vi.fn(),
     settingsSave: vi.fn(),
@@ -160,11 +161,14 @@ interface MockUi {
   }
   toast: { show: Mock }
   router: { current: Mock<() => { type: "home" } | { type: "session"; sessionID: string }> }
-  model: { current: Mock<() => { providerID: string; modelID: string } | undefined> }
+  model: {
+    current: Mock<() => { providerID: string; modelID: string; variant?: string } | undefined>
+    set?: Mock<(model: { providerID: string; modelID: string; variant?: string }, options?: { recent?: boolean }) => boolean>
+  }
   slot: Mock<(claim: SlotClaim) => () => void>
 }
 
-function uiHost(): MockUi {
+function uiHost(overrides: { withModelSet?: boolean } = {}): MockUi {
   return {
     dialog: {
       show: vi.fn((_render: () => unknown, onClose?: () => void) => { onClose?.() }),
@@ -177,7 +181,10 @@ function uiHost(): MockUi {
     },
     toast: { show: vi.fn() },
     router: { current: vi.fn((): { type: "home" } | { type: "session"; sessionID: string } => ({ type: "home" })) },
-    model: { current: vi.fn((): { providerID: string; modelID: string } | undefined => ({ providerID: "antigravity-acp", modelID: "gemini-helium" })) },
+    model: {
+      current: vi.fn((): { providerID: string; modelID: string; variant?: string } | undefined => ({ providerID: "antigravity-acp", modelID: "gemini-helium" })),
+      ...(overrides.withModelSet === true ? { set: vi.fn(() => true) } : {}),
+    },
     slot: vi.fn((_claim: SlotClaim) => () => {}),
   }
 }
@@ -200,9 +207,12 @@ function makeContext(overrides: {
   rpc?: Partial<RpcClient<typeof AntigravityDashboardRpc>>
   currentSessionID?: string
   now?: () => number
+  model?: { providerID: string; modelID: string; variant?: string } | undefined
+  withModelSet?: boolean
 } = {}): { ctx: DashboardContext; ui: MockUi; rpc: RpcClient<typeof AntigravityDashboardRpc> } {
   const rpc = rpcClient(overrides.rpc)
-  const ui = uiHost()
+  const ui = uiHost({ withModelSet: overrides.withModelSet })
+  if ("model" in overrides) ui.model.current.mockReturnValue(overrides.model)
   const context = {
     rpc,
     ui: ui as unknown as DashboardContext["ui"],
@@ -228,6 +238,11 @@ interface MockProviderUiRegistration {
     bind?: string
     run: (input: { providerID: string; modelID: string }) => void | Promise<void>
   }
+  filterModel?: (input: {
+    providerID: string
+    modelID: string
+    sessionID?: string
+  }) => boolean
   onSessionCreated?: (input: {
     sessionID: string
     model: { providerID: string; modelID: string }
@@ -237,13 +252,14 @@ interface MockProviderUiRegistration {
 function host(overrides: {
   rpc?: Partial<RpcClient<typeof AntigravityDashboardRpc>>
   route?: { type: "home" } | { type: "session"; sessionID: string }
-  model?: { providerID: string; modelID: string } | undefined
+  model?: { providerID: string; modelID: string; variant?: string } | undefined
   width?: number
   withProviderUi?: boolean
+  withModelSet?: boolean
   initialPendingProfileID?: string
 } = {}) {
   const rpc = rpcClient(overrides.rpc)
-  const ui = uiHost()
+  const ui = uiHost({ withModelSet: overrides.withModelSet })
   if (overrides.route !== undefined) ui.router.current.mockReturnValue(overrides.route)
   if ("model" in overrides) ui.model.current.mockReturnValue(overrides.model)
   const pendingState: { pendingProfileID?: string } = overrides.initialPendingProfileID !== undefined
@@ -2215,5 +2231,253 @@ describe("stock OpenCode session.created fallback", () => {
       return (opts.message?.includes("Turn 1 started") ?? false) && opts.variant === "info"
     })
     expect(raceToast).toBeDefined()
+  })
+})
+
+describe("per-profile filterModel and auto-fallback on incompatible profile switch", () => {
+  const freeTierCatalog = {
+    ok: true,
+    profileID: "free-tier",
+    available: true,
+    models: [
+      { modelId: "gemini-helium", name: "Gemini Helium", tiers: ["low", "medium", "high"] },
+      { modelId: "gemini-4-hydrogen", name: "Gemini 4 Hydrogen", tiers: ["low", "medium", "high"] },
+    ],
+    wireModelIds: [
+      "gemini-helium-low",
+      "gemini-helium-medium",
+      "gemini-helium-high",
+      "gemini-4-hydrogen-low",
+      "gemini-4-hydrogen-medium",
+      "gemini-4-hydrogen-high",
+    ],
+    fetchedAt: now,
+  }
+
+  it("hides unsupported paid models for active session profile and fails open on mismatched sessionID or non-ACP provider", async () => {
+    const h = host({
+      withProviderUi: true,
+      route: { type: "session", sessionID: "sess-free" },
+      rpc: {
+        status: vi.fn().mockResolvedValue({
+          activeProfile: profile("free-tier"),
+          defaultProfile: profile("pro"),
+          login: { signedIn: true, message: "ok" },
+        }),
+        profileModels: vi.fn().mockResolvedValue(freeTierCatalog),
+      },
+    })
+    const reg = h.getRegistration()!
+    expect(typeof reg.filterModel).toBe("function")
+
+    // Before catalog resolves, filterModel fails open.
+    expect(reg.filterModel!({ providerID: "antigravity-acp", modelID: "gemini-4-neon", sessionID: "sess-free" })).toBe(true)
+
+    await vi.waitFor(() => {
+      expect(h.rpc.profileModels).toHaveBeenCalledWith({ profileID: "free-tier" })
+      expect(reg.filterModel!({ providerID: "antigravity-acp", modelID: "gemini-4-neon", sessionID: "sess-free" })).toBe(false)
+    })
+
+    expect(reg.filterModel!({ providerID: "antigravity-acp", modelID: "claude-sonnet-5-5", sessionID: "sess-free" })).toBe(false)
+    expect(reg.filterModel!({ providerID: "antigravity-acp", modelID: "gemini-helium", sessionID: "sess-free" })).toBe(true)
+    expect(reg.filterModel!({ providerID: "antigravity-acp", modelID: "gemini-4-hydrogen", sessionID: "sess-free" })).toBe(true)
+    // Mismatched sessionID fails open so another session's profile is never leaked.
+    expect(reg.filterModel!({ providerID: "antigravity-acp", modelID: "gemini-4-neon", sessionID: "sess-other" })).toBe(true)
+    // Non-ACP provider is never filtered.
+    expect(reg.filterModel!({ providerID: "openai", modelID: "gpt-5", sessionID: "sess-free" })).toBe(true)
+    // Concurrent lookups are deduplicated to one RPC call.
+    expect(h.rpc.profileModels).toHaveBeenCalledTimes(1)
+  })
+
+  it("filters by pendingProfile on Home and fails open when profileModels reports available: false", async () => {
+    const h = host({
+      withProviderUi: true,
+      route: { type: "home" },
+      initialPendingProfileID: "free-tier",
+      rpc: {
+        profiles: vi.fn().mockResolvedValue({ profiles: [profile("pro"), profile("free-tier")] }),
+        profileLoginStatus: vi.fn().mockResolvedValue({ signedIn: true, message: "ok" }),
+        profileModels: vi.fn().mockResolvedValueOnce(freeTierCatalog),
+      },
+    })
+    const reg = h.getRegistration()!
+
+    await vi.waitFor(() => {
+      expect(reg.filterModel!({ providerID: "antigravity-acp", modelID: "gemini-4-neon" })).toBe(false)
+    })
+    expect(reg.filterModel!({ providerID: "antigravity-acp", modelID: "gemini-helium" })).toBe(true)
+
+    const unavailableHost = host({
+      withProviderUi: true,
+      route: { type: "home" },
+      rpc: {
+        status: vi.fn().mockResolvedValue({
+          defaultProfile: profile("signed-out"),
+          login: { signedIn: false, message: "not signed in" },
+        }),
+        profileModels: vi.fn().mockResolvedValueOnce({
+          ok: false,
+          profileID: "signed-out",
+          available: false,
+          models: [],
+          wireModelIds: [],
+          fetchedAt: now,
+          error: "signed out",
+        }),
+      },
+    })
+    await vi.waitFor(() => {
+      expect(unavailableHost.rpc.profileModels).toHaveBeenCalledWith({ profileID: "signed-out" })
+    })
+    expect(
+      unavailableHost.getRegistration()!.filterModel!({ providerID: "antigravity-acp", modelID: "gemini-4-neon" }),
+    ).toBe(true)
+  })
+
+  it("auto-switches model and emits info toast when switching to an incompatible profile", async () => {
+    const h = host({
+      withProviderUi: true,
+      withModelSet: true,
+      route: { type: "session", sessionID: "sess-1" },
+      model: { providerID: "antigravity-acp", modelID: "gemini-4-neon", variant: "high" },
+      rpc: {
+        status: vi.fn().mockResolvedValue({
+          activeProfile: profile("pro"),
+          defaultProfile: profile("pro"),
+          login: { signedIn: true, message: "ok" },
+        }),
+        profiles: vi.fn().mockResolvedValue({ profiles: [profile("pro"), profile("free-tier")] }),
+        profileSelect: vi.fn().mockResolvedValueOnce({ ok: true, previous: "pro", continuedConversation: true }),
+        profileModels: vi.fn().mockResolvedValue(freeTierCatalog),
+      },
+    })
+    h.ui.dialog.select.mockResolvedValueOnce("free-tier")
+    await h.getRegistration()!.modelPickerAction!.run({ providerID: "antigravity-acp", modelID: "gemini-4-neon" })
+
+    expect(h.rpc.profileSelect).toHaveBeenCalledWith({ sessionID: "sess-1", profileID: "free-tier" })
+    expect(h.ui.model.set).toHaveBeenCalledWith(
+      { providerID: "antigravity-acp", modelID: "gemini-helium", variant: "high" },
+      { recent: true },
+    )
+    const switchToast = findCall(h.ui.toast.show, (o) => {
+      const opts = o as { message?: string; variant?: string }
+      return opts.variant === "info" &&
+        opts.message === "Switched model from gemini-4-neon#high to gemini-helium#high because profile free-tier does not support gemini-4-neon."
+    })
+    expect(switchToast).toBeDefined()
+  })
+
+  it("leaves model untouched when switching to a compatible profile", async () => {
+    const { ctx, ui, rpc } = makeContext({
+      withModelSet: true,
+      model: { providerID: "antigravity-acp", modelID: "gemini-helium", variant: "high" },
+      rpc: {
+        profiles: vi.fn().mockResolvedValue({ profiles: [profile("pro"), profile("free-tier")] }),
+        profileSelect: vi.fn().mockResolvedValueOnce({ ok: true, previous: "pro" }),
+        profileModels: vi.fn().mockResolvedValueOnce(freeTierCatalog),
+      },
+    })
+    ui.dialog.select.mockResolvedValueOnce("free-tier").mockResolvedValueOnce("select").mockResolvedValueOnce(undefined)
+    await showProfiles(ctx)
+
+    expect(rpc.profileModels).toHaveBeenCalledWith({ profileID: "free-tier" })
+    expect(ui.model.set).not.toHaveBeenCalled()
+  })
+
+  it("emits a warning toast without throwing on stock hosts lacking ui.model.set", async () => {
+    const { ctx, ui, rpc } = makeContext({
+      withModelSet: false,
+      model: { providerID: "antigravity-acp", modelID: "gemini-4-neon", variant: "high" },
+      rpc: {
+        profiles: vi.fn().mockResolvedValue({ profiles: [profile("pro"), profile("free-tier")] }),
+        profileSelect: vi.fn().mockResolvedValueOnce({ ok: true, previous: "pro" }),
+        profileModels: vi.fn().mockResolvedValueOnce(freeTierCatalog),
+      },
+    })
+    ui.dialog.select.mockResolvedValueOnce("free-tier").mockResolvedValueOnce("select").mockResolvedValueOnce(undefined)
+    await expect(showProfiles(ctx)).resolves.toBeUndefined()
+
+    expect(rpc.profileSelect).toHaveBeenCalledWith({ sessionID: "sess-1", profileID: "free-tier" })
+    const warnToast = findCall(ui.toast.show, (o) => {
+      const opts = o as { message?: string; variant?: string }
+      return opts.variant === "warning" && (opts.message?.includes("gemini-helium#high") ?? false)
+    })
+    expect(warnToast).toBeDefined()
+  })
+
+  it("emits a warning toast when ui.model.set returns false", async () => {
+    const { ctx, ui, rpc } = makeContext({
+      withModelSet: true,
+      model: { providerID: "antigravity-acp", modelID: "gemini-4-neon", variant: "high" },
+      rpc: {
+        profiles: vi.fn().mockResolvedValue({ profiles: [profile("pro"), profile("free-tier")] }),
+        profileSelect: vi.fn().mockResolvedValueOnce({ ok: true, previous: "pro" }),
+        profileModels: vi.fn().mockResolvedValueOnce(freeTierCatalog),
+      },
+    })
+    ui.model.set!.mockReturnValueOnce(false)
+    ui.dialog.select.mockResolvedValueOnce("free-tier").mockResolvedValueOnce("select").mockResolvedValueOnce(undefined)
+    await expect(showProfiles(ctx)).resolves.toBeUndefined()
+
+    expect(rpc.profileSelect).toHaveBeenCalledWith({ sessionID: "sess-1", profileID: "free-tier" })
+    expect(ui.model.set).toHaveBeenCalledWith(
+      { providerID: "antigravity-acp", modelID: "gemini-helium", variant: "high" },
+      { recent: true },
+    )
+    const warnToast = findCall(ui.toast.show, (o) => {
+      const opts = o as { message?: string; variant?: string }
+      return opts.variant === "warning" && (opts.message?.includes("gemini-helium#high") ?? false)
+    })
+    expect(warnToast).toBeDefined()
+  })
+
+  it("fails open without blocking profile switch when profileModels rejects", async () => {
+    const { ctx, ui, rpc } = makeContext({
+      withModelSet: true,
+      model: { providerID: "antigravity-acp", modelID: "gemini-4-neon", variant: "high" },
+      rpc: {
+        profiles: vi.fn().mockResolvedValue({ profiles: [profile("pro"), profile("free-tier")] }),
+        profileSelect: vi.fn().mockResolvedValueOnce({ ok: true, previous: "pro" }),
+        profileModels: vi.fn().mockRejectedValueOnce(new Error("probe timeout")),
+      },
+    })
+    ui.dialog.select.mockResolvedValueOnce("free-tier").mockResolvedValueOnce("select").mockResolvedValueOnce(undefined)
+    await expect(showProfiles(ctx)).resolves.toBeUndefined()
+
+    expect(rpc.profileSelect).toHaveBeenCalledWith({ sessionID: "sess-1", profileID: "free-tier" })
+    expect(ui.model.set).not.toHaveBeenCalled()
+    expect(ui.dialog.alert).not.toHaveBeenCalled()
+  })
+
+  it("auto-switches model when queueing an incompatible pending profile on Home", async () => {
+    const h = host({
+      withProviderUi: true,
+      withModelSet: true,
+      route: { type: "home" },
+      model: { providerID: "antigravity-acp", modelID: "gemini-4-neon", variant: "high" },
+      rpc: {
+        status: vi.fn().mockResolvedValue({
+          defaultProfile: profile("pro"),
+          login: { signedIn: true, message: "ok" },
+        }),
+        profiles: vi.fn().mockResolvedValue({ profiles: [profile("pro"), profile("free-tier")] }),
+        profileLoginStatus: vi.fn().mockResolvedValue({ signedIn: true, message: "ok" }),
+        profileModels: vi.fn().mockResolvedValue(freeTierCatalog),
+      },
+    })
+    h.ui.dialog.select.mockResolvedValueOnce("free-tier")
+    await h.getRegistration()!.modelPickerAction!.run({ providerID: "antigravity-acp", modelID: "gemini-4-neon" })
+
+    expect(h.pendingState.pendingProfileID).toBe("free-tier")
+    expect(h.ui.model.set).toHaveBeenCalledWith(
+      { providerID: "antigravity-acp", modelID: "gemini-helium", variant: "high" },
+      { recent: true },
+    )
+    const switchToast = findCall(h.ui.toast.show, (o) => {
+      const opts = o as { message?: string; variant?: string }
+      return opts.variant === "info" &&
+        opts.message === "Switched model from gemini-4-neon#high to gemini-helium#high because profile free-tier does not support gemini-4-neon."
+    })
+    expect(switchToast).toBeDefined()
   })
 })

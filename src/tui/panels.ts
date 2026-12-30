@@ -23,6 +23,7 @@ import type { ConfigDiagnostic, LoadedConfig } from "../plugin/config/loader"
 import type { DoctorReport } from "../plugin/doctor"
 import type { BackupInfo } from "../plugin/config/writer"
 import type { SettingView } from "../plugin/settings-service"
+import { pickCompatibleFallbackModel } from "../plugin/profiles/model-catalog"
 
 export type DashboardArea = "status" | "profiles" | "quota" | "settings" | "doctor" | "migrate"
 
@@ -37,10 +38,18 @@ export const DASHBOARD_AREAS: ReadonlyArray<{ id: DashboardArea; label: string; 
   { id: "migrate", label: "Migrate", description: "Rewrite user config as v2 with backup and removed-key report" },
 ]
 
+interface DashboardModelApi {
+  current?(): { readonly providerID: string; readonly modelID: string; readonly variant?: string } | undefined
+  set?(
+    model: { readonly providerID: string; readonly modelID: string; readonly variant?: string },
+    options?: { readonly recent?: boolean },
+  ): boolean
+}
+
 /** The narrow injected context every dashboard action runs over. */
 export interface DashboardContext {
   rpc: RpcClient<typeof AntigravityDashboardRpc>
-  ui: Pick<UI, "dialog" | "toast">
+  ui: Pick<UI, "dialog" | "toast"> & { model?: DashboardModelApi }
   location: { directory: string }
   currentSessionID?: string
   now?: () => number
@@ -51,6 +60,7 @@ export interface DashboardContext {
   onStateChanged?: () => void
 }
 
+const ACP_PROVIDER_ID = "antigravity-acp"
 const QUOTA_CACHE_TTL_MS = 60_000
 const CLEAR_PENDING_VALUE = "__clear_pending__"
 const CREATE_PROFILE_VALUE = "__create__"
@@ -452,6 +462,64 @@ async function createProfileAction(ctx: DashboardContext): Promise<void> {
   }
 }
 
+function formatModelRef(modelID: string, variant?: string): string {
+  return variant !== undefined && variant !== "" ? `${modelID}#${variant}` : modelID
+}
+
+async function checkAndApplyModelFallback(ctx: DashboardContext, profileID: string): Promise<void> {
+  const { rpc, ui } = ctx
+  const current = ui.model?.current?.()
+  if (current?.providerID !== ACP_PROVIDER_ID) return
+  if (typeof rpc.profileModels !== "function") return
+
+  let res: Awaited<ReturnType<typeof rpc.profileModels>>
+  try {
+    res = await rpc.profileModels({ profileID })
+  } catch (error) {
+    // Fail open: never block or fail a profile switch because model probing failed.
+    void error
+    return
+  }
+  if (!res || !res.ok || !res.available || res.wireModelIds.length === 0) return
+
+  const supportedModels = res.wireModelIds.map((modelId) => ({ modelId, name: modelId }))
+  const check = pickCompatibleFallbackModel({
+    currentModelID: current.modelID,
+    currentVariant: current.variant,
+    supportedModels,
+  })
+  if (check.compatible || check.fallback === undefined) return
+
+  const fromRef = formatModelRef(current.modelID, current.variant)
+  const toRef = formatModelRef(check.fallback.modelID, check.fallback.variant)
+  const setModel = ui.model?.set
+  if (typeof setModel === "function") {
+    const applied = setModel.call(
+      ui.model,
+      {
+        providerID: ACP_PROVIDER_ID,
+        modelID: check.fallback.modelID,
+        ...(check.fallback.variant !== undefined ? { variant: check.fallback.variant } : {}),
+      },
+      { recent: true },
+    )
+    if (applied) {
+      await ui.toast.show({
+        title: "Model switched",
+        message: `Switched model from ${fromRef} to ${toRef} because profile ${profileID} does not support ${current.modelID}.`,
+        variant: "info",
+      })
+      return
+    }
+  }
+
+  await ui.toast.show({
+    title: "Model incompatible with profile",
+    message: `Profile ${profileID} does not support ${fromRef}. Switch manually to ${toRef}.`,
+    variant: "warning",
+  })
+}
+
 async function selectProfileForTarget(ctx: DashboardContext, profile: ProfileEntry): Promise<void> {
   const { rpc, ui, currentSessionID } = ctx
   if (currentSessionID === undefined) {
@@ -470,6 +538,7 @@ async function selectProfileForTarget(ctx: DashboardContext, profile: ProfileEnt
         message: `Profile ${profile.id} selected for the next Antigravity session.`,
         variant: "success",
       })
+      await checkAndApplyModelFallback(ctx, profile.id)
       return
     }
     await ui.dialog.alert({
@@ -513,6 +582,7 @@ async function selectProfileForTarget(ctx: DashboardContext, profile: ProfileEnt
         variant: "success",
       })
     }
+    await checkAndApplyModelFallback(ctx, profile.id)
     return
   }
   await ui.dialog.alert({

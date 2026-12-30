@@ -77,6 +77,11 @@ interface ExperimentalProviderUiRegistration {
       readonly modelID: string
     }) => void | Promise<void>
   }
+  readonly filterModel?: (input: {
+    readonly providerID: string
+    readonly modelID: string
+    readonly sessionID?: string
+  }) => boolean
   readonly onSessionCreated?: (input: {
     readonly sessionID: string
     readonly model: { readonly providerID: string; readonly modelID: string }
@@ -262,11 +267,45 @@ export const AntigravityTuiPlugin = {
     }
 
     const [badge, setBadge] = createSignal<BadgeSnapshot | undefined>(undefined)
+    const [allowedModelIdsByProfile, setAllowedModelIdsByProfile] = createSignal<
+      Readonly<Record<string, ReadonlySet<string>>>
+    >({})
+    const modelFetchInFlight = new Set<string>()
+    const modelFetchAttempted = new Set<string>()
+    let badgeForSessionID: string | undefined
     let refreshSeq = 0
     let inFlight = false
     let scheduled = false
     let scheduledAllowNonAcp = false
     let lastRefreshKey: string | undefined
+
+    const fetchProfileModels = async (profileID: string, opts: { force?: boolean } = {}): Promise<void> => {
+      if (typeof rpc.profileModels !== "function") return
+      if (!opts.force && (modelFetchInFlight.has(profileID) || modelFetchAttempted.has(profileID))) return
+      modelFetchInFlight.add(profileID)
+      modelFetchAttempted.add(profileID)
+      try {
+        const res = opts.force
+          ? await rpc.profileModels({ profileID, force: true })
+          : await rpc.profileModels({ profileID })
+        if (res?.ok && res.available && res.models.length > 0) {
+          const allowed = new Set(res.models.map((model) => model.modelId))
+          setAllowedModelIdsByProfile((prev) => ({ ...prev, [profileID]: allowed }))
+        } else {
+          setAllowedModelIdsByProfile((prev) => {
+            if (!(profileID in prev)) return prev
+            const next = { ...prev }
+            delete next[profileID]
+            return next
+          })
+        }
+      } catch (error) {
+        // Fail open on transient RPC errors; never block startup or hide models.
+        void error
+      } finally {
+        modelFetchInFlight.delete(profileID)
+      }
+    }
 
     const refreshBadge = async (opts: { force?: boolean; allowNonAcp?: boolean } = {}): Promise<void> => {
       const { force = false, allowNonAcp = false } = opts
@@ -288,6 +327,7 @@ export const AntigravityTuiPlugin = {
           if (seq !== refreshSeq) return
           const entry = profilesRes.profiles.find((p) => p.id === pendingID)
           if (entry !== undefined) {
+            badgeForSessionID = undefined
             setBadge({
               profileID: entry.id,
               ...(loginRes.accountEmail !== undefined ? { accountEmail: loginRes.accountEmail } : {}),
@@ -295,6 +335,7 @@ export const AntigravityTuiPlugin = {
               signedIn: loginRes.signedIn,
               benched: entry.bench !== undefined,
             })
+            void fetchProfileModels(entry.id)
             return
           }
           pendingProfile.set(undefined)
@@ -305,6 +346,7 @@ export const AntigravityTuiPlugin = {
           : await rpc.status({ sessionID })
         if (seq !== refreshSeq) return
         const profile = status.activeProfile ?? status.defaultProfile
+        badgeForSessionID = sessionID
         setBadge({
           profileID: profile.id,
           ...(status.login.accountEmail !== undefined ? { accountEmail: status.login.accountEmail } : {}),
@@ -312,6 +354,7 @@ export const AntigravityTuiPlugin = {
           signedIn: status.login.signedIn,
           benched: status.bench !== undefined,
         })
+        void fetchProfileModels(profile.id)
       } catch (error) {
         // Keep the previous snapshot on transient RPC failure; never log accountEmail.
         if (seq !== refreshSeq) return
@@ -342,10 +385,14 @@ export const AntigravityTuiPlugin = {
         get: () => pendingProfile.get(),
         set: (id) => {
           pendingProfile.set(id)
+          if (id !== undefined) {
+            void fetchProfileModels(id)
+          }
           void refreshBadge({ allowNonAcp: true })
         },
       },
       onStateChanged: () => {
+        modelFetchAttempted.clear()
         void refreshBadge({ allowNonAcp: true })
       },
     })
@@ -479,6 +526,35 @@ export const AntigravityTuiPlugin = {
           run: async () => {
             await showQuickProfilePicker(makeDashboardContext())
           },
+        },
+        filterModel: ({ providerID, modelID, sessionID }) => {
+          if (providerID !== ACP_PROVIDER_ID) return true
+          const snapshot = badge()
+          let targetProfileID: string | undefined
+          if (sessionID !== undefined) {
+            // Never leak another session's or Home pending profile's filter.
+            if (badgeForSessionID !== sessionID) return true
+            targetProfileID = snapshot?.profileID
+          } else {
+            const route = ctx.ui.router.current()
+            if (route.type === "home") {
+              targetProfileID = pendingProfile.get() ?? snapshot?.profileID
+            } else if (route.type === "session") {
+              if (badgeForSessionID !== route.sessionID) return true
+              targetProfileID = snapshot?.profileID
+            } else {
+              targetProfileID = snapshot?.profileID
+            }
+          }
+          if (targetProfileID === undefined) return true
+          const allowed = allowedModelIdsByProfile()[targetProfileID]
+          if (allowed === undefined) {
+            if (!modelFetchAttempted.has(targetProfileID) && !modelFetchInFlight.has(targetProfileID)) {
+              void fetchProfileModels(targetProfileID)
+            }
+            return true
+          }
+          return allowed.has(modelID)
         },
         onSessionCreated: async (input) => {
           const pending = pendingProfile.get()
