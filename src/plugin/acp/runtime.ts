@@ -191,11 +191,16 @@ export interface AcpRuntimeOptions {
   // prompt is delivered. Uses the S7 deny-all mechanism so aux sessions execute
   // no workspace tools.
   auxiliaryTools?: AuxiliaryToolGuard
-  // The plugin-managed auxiliary gemini dir this stack's dedicated auxiliary
-  // agy child is spawned with (`--gemini-dir`). The guard seeds the same
-  // directory with deny-all settings, so aux sessions are tool-free while
-  // sharing the profile's HOME credentials (S7).
+  // The auxiliary gemini dir this stack's dedicated auxiliary agy child is
+  // spawned with (`--gemini-dir`), paired with `--cli_dir_name`
+  // (`auxCliDirName`, default `"aux"`). The guard seeds
+  // `<auxGeminiDir>/antigravity-cli/<auxCliDirName>/settings.json` with
+  // deny-all settings so aux sessions share the profile's single primary login
+  // while remaining tool-free (S7, R9).
   auxGeminiDir?: string
+  // CLI settings subdir passed via `--cli_dir_name` for the dedicated
+  // auxiliary child. Defaults to `"aux"`.
+  auxCliDirName?: string
   // Outbound deid transform (system prompt + contents masking) applied to every
   // turn in establishAndDispatch. Undefined when deid is not active: zero
   // behavior change.
@@ -359,6 +364,7 @@ export class AcpRuntime {
   private connection: AcpConnection | null = null
   private auxiliaryConnection: AcpConnection | null = null
   private auxGeminiDir: string | undefined
+  private readonly auxCliDirName: string
   private slot: Slot | null = null
   private auxiliarySlot: Slot | null = null
   private idleTimer: ReturnType<typeof setTimeout> | null = null
@@ -466,6 +472,8 @@ export class AcpRuntime {
     this.verifiedWindowStore = opts.verifiedWindowStore
     this.auxiliaryTools = opts.auxiliaryTools
     this.auxGeminiDir = opts.auxGeminiDir
+    this.auxCliDirName =
+      opts.auxCliDirName && opts.auxCliDirName.length > 0 ? opts.auxCliDirName : "aux"
     this.deid = opts.deid
     this.inboundTransform = opts.inboundTransform
     this.postTurn = opts.postTurn
@@ -2948,9 +2956,10 @@ export class AcpRuntime {
   /**
    * Lazily spawn (or reuse) the dedicated auxiliary agy connection for this
    * profile stack. Mirrors `spawnConnection` but uses this stack's
-   * `auxGeminiDir` as `--gemini-dir` and answers every server-side permission
-   * or elicitation request cancelled, because auxiliary sessions must never
-   * execute tools or be approved on the wire (S7 defense-in-depth).
+   * `auxGeminiDir` as `--gemini-dir` and `auxCliDirName` as `--cli_dir_name`,
+   * and answers every server-side permission or elicitation request cancelled,
+   * because auxiliary sessions must never execute tools or be approved on the
+   * wire (S7 defense-in-depth, R9).
    */
   private async spawnAuxiliaryConnection(): Promise<AcpConnection> {
     const slot = await this.registry.acquire()
@@ -2967,6 +2976,7 @@ export class AcpRuntime {
         sandbox: this.config.sandbox,
         autoApprove: this.config.autoApprove,
         geminiDir: this.auxGeminiDir,
+        cliDirName: this.auxCliDirName,
         disableTelemetry: this.config.disableTelemetry,
         // The profile-specific spawn env (HOME set to the profile home,
         // credential variables stripped) is used as-is; real HOME is never

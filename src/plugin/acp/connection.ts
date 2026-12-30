@@ -43,6 +43,7 @@ export interface AcpConnectionOptions {
   sandbox: boolean
   autoApprove: boolean
   geminiDir?: string
+  cliDirName?: string
   disableTelemetry: boolean
   // The fully-built child environment (e.g. a profile-specific spawn env with
   // HOME set and credential variables stripped). Used as-is; real HOME is never
@@ -111,6 +112,7 @@ export class AcpConnection {
           ...(opts.autoApprove ? ["--dangerously-skip-permissions"] : []),
           ...(opts.sandbox ? ["--sandbox"] : []),
           ...(opts.geminiDir ? ["--gemini-dir", opts.geminiDir] : []),
+          ...(opts.cliDirName ? ["--cli_dir_name", opts.cliDirName] : []),
           ...(opts.disableTelemetry ? ["--disable-telemetry"] : []),
         ],
         cwd: opts.cwd,

@@ -321,16 +321,18 @@ export class ProfileRuntimeManager {
     const runtimePermission: PermissionGateway = this.permission ?? {
       request: async () => "cancel" as const,
     }
-    // The dedicated auxiliary connection (S7) runs with the profile's spawn
-    // env (shared HOME credentials) but its own plugin-managed gemini dir,
-    // seeded with deny-all settings by the per-stack guard below. The aux dir
-    // is <profile.home>/aux-home/.gemini so that an aux login run with
-    // HOME=<profile.home>/aux-home writes its token into
-    // <auxGeminiDir>/antigravity-cli/, exactly what --gemini-dir <auxGeminiDir>
-    // reads (verified against agy 1.6.1: agy login uses $HOME/.gemini and
-    // agy acp --gemini-dir X redirects its state dir to X/antigravity-cli).
-    const auxGeminiDir = join(profile.home, "aux-home", ".gemini")
-    const auxiliaryTools = createAuxiliaryToolGuard({ onDiagnostic: this.onDiagnostic, auxGeminiDir })
+    // The dedicated auxiliary connection (S7, R9) shares the profile's single
+    // primary login under <profile.home>/.gemini and isolates its deny-all
+    // settings.json under antigravity-cli/aux/ via --cli_dir_name aux.
+    // Primary settings at <profile.home>/.gemini/antigravity-cli/settings.json
+    // are never modified; legacy <profile.home>/aux-home dirs are left untouched.
+    const auxGeminiDir = join(profile.home, ".gemini")
+    const auxCliDirName = "aux"
+    const auxiliaryTools = createAuxiliaryToolGuard({
+      onDiagnostic: this.onDiagnostic,
+      auxGeminiDir,
+      auxCliDirName,
+    })
     const runtime = new AcpRuntime({
       config,
       cwd: this.cwd,
@@ -345,6 +347,7 @@ export class ProfileRuntimeManager {
       verifiedWindowStore,
       auxiliaryTools,
       auxGeminiDir,
+      auxCliDirName,
       deid: activation?.transformOutbound,
       inboundTransform: activation?.transformInbound,
       postTurn: activation?.postTurn,
