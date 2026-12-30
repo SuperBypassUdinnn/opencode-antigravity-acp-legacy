@@ -12,6 +12,7 @@ import { writeUserConfig } from "../config/writer";
 import { DEFAULT_CONFIG, type AntigravityConfig } from "../config/schema";
 import type { PluginPaths } from "../paths";
 import { createSessionProfileStore } from "./store";
+import { createProfileHealthStore, type BenchRecord } from "./health";
 import { ProfileService, type ProfileServiceDeps } from "./service";
 
 const roots: string[] = [];
@@ -38,7 +39,7 @@ interface Fixture {
   diagnostics: string[];
   activity: { hasLiveRuntime: ReturnType<typeof vi.fn>; hasLiveTurn: ReturnType<typeof vi.fn> };
   writeConfig: (config: AntigravityConfig) => void;
-  newService: (overrides?: Partial<Pick<ProfileServiceDeps, "parentSessionID">>) => ProfileService;
+  newService: (overrides?: Partial<Pick<ProfileServiceDeps, "parentSessionID" | "healthStore" | "disposeProfileStack" | "activity">>) => ProfileService;
 }
 
 function createFixture(): Fixture {
@@ -85,31 +86,17 @@ function createFixture(): Fixture {
     hasLiveTurn: vi.fn(() => false),
   };
 
-  const newService = (overrides?: Partial<Pick<ProfileServiceDeps, "parentSessionID">>): ProfileService =>
+  const newService = (overrides?: Partial<Pick<ProfileServiceDeps, "parentSessionID" | "healthStore" | "disposeProfileStack" | "activity">>): ProfileService =>
     new ProfileService({
       paths,
       realHome,
-      loadState: (directory: string) => {
-        const loaded = loadConfigState(directory, env);
-        // Until Task 6 updates ProfileService to read builtin_profile_name ("system"),
-        // pin the schema-defaulted value to the legacy built-in "default".
-        if (loaded.provenance.default_profile === "default") {
-          return {
-            ...loaded,
-            config: { ...loaded.config, default_profile: "default" },
-          };
-        }
-        return loaded;
-      },
+      loadState: (directory: string) => loadConfigState(directory, env),
       writeUserConfig: (input) =>
         writeUserConfig({
           ...input,
           directory: configDir,
           env,
-          updates:
-            existsSync(configPath) || Object.prototype.hasOwnProperty.call(input.updates, "default_profile")
-              ? input.updates
-              : { default_profile: "default", ...input.updates },
+          updates: input.updates,
         }),
       sessionBindings,
       activity,
@@ -127,7 +114,7 @@ function readConfigFile(path: string): AntigravityConfig {
 }
 
 describe("ProfileService.list", () => {
-  it("lists only the builtin default profile when no named profiles exist", async () => {
+  it("lists only the builtin system profile when no named profiles exist", async () => {
     const f = createFixture();
     const service = f.newService();
 
@@ -135,7 +122,7 @@ describe("ProfileService.list", () => {
 
     expect(infos).toEqual([
       {
-        id: "default",
+        id: "system",
         home: f.realHome,
         builtin: true,
         ownership: "builtin",
@@ -169,7 +156,7 @@ describe("ProfileService.list", () => {
     const infos = await service.list();
 
     expect(infos).toEqual([
-      { id: "default", home: f.realHome, builtin: true, ownership: "builtin", currentDefault: true },
+      { id: "system", home: f.realHome, builtin: true, ownership: "builtin", currentDefault: true },
       { id: "alpha", home: alphaHome, builtin: false, ownership: "plugin", currentDefault: false },
       { id: "beta", home: betaHome, builtin: false, ownership: "user", currentDefault: false },
     ]);
@@ -206,7 +193,8 @@ describe("ProfileService.create", () => {
     const config = readConfigFile(f.paths.userConfigPath);
     expect(config.config_version).toBe(2);
     expect(config.profiles).toEqual({ alpha: { home: info.home } });
-    expect(config.default_profile).toBe("default");
+    expect(config.default_profile).toBe("system");
+    expect(config.builtin_profile_name).toBe("system");
   });
 
   it("accepts a pre-existing custom absolute directory as user-owned without a marker", async () => {
@@ -301,8 +289,22 @@ describe("ProfileService.setDefault", () => {
 
     const infos = await service.list();
     expect(infos.find((info) => info.id === "alpha")?.currentDefault).toBe(true);
-    expect(infos.find((info) => info.id === "default")?.currentDefault).toBe(false);
+    expect(infos.find((info) => info.id === "system")?.currentDefault).toBe(false);
     expect(readConfigFile(f.paths.userConfigPath).default_profile).toBe("alpha");
+  });
+
+  it("setDefault to legacy default aliases to the built-in system profile", async () => {
+    const f = createFixture();
+    const service = f.newService();
+    await service.create({ id: "alpha" });
+    await service.setDefault("alpha");
+
+    await service.setDefault("default");
+
+    const infos = await service.list();
+    expect(infos.find((info) => info.id === "system")?.currentDefault).toBe(true);
+    expect(infos.find((info) => info.id === "alpha")?.currentDefault).toBe(false);
+    expect(readConfigFile(f.paths.userConfigPath).default_profile).toBe("default");
   });
 });
 
@@ -314,13 +316,13 @@ describe("ProfileService.resolveForSession", () => {
     const info = await service.resolveForSession("session-1");
 
     expect(info).toEqual({
-      id: "default",
+      id: "system",
       home: f.realHome,
       builtin: true,
       ownership: "builtin",
       currentDefault: true,
     });
-    expect(await f.sessionBindings.bindings()).toEqual({ "session-1": "default" });
+    expect(await f.sessionBindings.bindings()).toEqual({ "session-1": "system" });
   });
 
   it("keeps an existing binding after the default changes", async () => {
@@ -338,8 +340,8 @@ describe("ProfileService.resolveForSession", () => {
     expect(await f.sessionBindings.bindings()).toEqual({ "session-1": "alpha" });
 
     const third = await service.resolveForSession("session-2");
-    expect(third.id).toBe("default");
-    expect(await f.sessionBindings.bindings()).toEqual({ "session-1": "alpha", "session-2": "default" });
+    expect(third.id).toBe("system");
+    expect(await f.sessionBindings.bindings()).toEqual({ "session-1": "alpha", "session-2": "system" });
   });
 
   it("removes a stale binding, binds the current default, and calls onDiagnostic", async () => {
@@ -352,12 +354,23 @@ describe("ProfileService.resolveForSession", () => {
     f.writeConfig({ ...DEFAULT_CONFIG, default_profile: "default" });
 
     const info = await service.resolveForSession("session-1");
-    expect(info.id).toBe("default");
+    expect(info.id).toBe("system");
     expect(info.home).toBe(f.realHome);
-    expect(await f.sessionBindings.bindings()).toEqual({ "session-1": "default" });
+    expect(await f.sessionBindings.bindings()).toEqual({ "session-1": "system" });
     expect(f.diagnostics).toHaveLength(1);
     expect(f.diagnostics[0]).toContain("session-1");
     expect(f.diagnostics[0]).toContain("alpha");
+  });
+
+  it("legacy default session binding resolves to the built-in system profile", async () => {
+    const f = createFixture();
+    const service = f.newService();
+    await service.bindSession("session-1", "default");
+
+    const info = await service.resolveForSession("session-1");
+    expect(info.id).toBe("system");
+    expect(info.builtin).toBe(true);
+    expect(await f.sessionBindings.bindings()).toEqual({ "session-1": "default" });
   });
 
   it("inherits parent named profile for direct child and persists binding", async () => {
@@ -408,8 +421,8 @@ describe("ProfileService.resolveForSession", () => {
 
     const info = await service.resolveForSession("a");
 
-    expect(info.id).toBe("default");
-    expect(await f.sessionBindings.bindings()).toEqual({ a: "default" });
+    expect(info.id).toBe("system");
+    expect(await f.sessionBindings.bindings()).toEqual({ a: "system" });
   });
 
   it("terminates cleanly when ancestor depth exceeds 8 and inherits at depth 8", async () => {
@@ -426,8 +439,8 @@ describe("ProfileService.resolveForSession", () => {
 
     // s0 -> ... -> s9 is 9 hops (> 8): falls back to default_profile.
     const tooDeep = await service.resolveForSession("s0");
-    expect(tooDeep.id).toBe("default");
-    expect(await f.sessionBindings.get("s0")).toBe("default");
+    expect(tooDeep.id).toBe("system");
+    expect(await f.sessionBindings.get("s0")).toBe("system");
 
     // s1 -> ... -> s9 is 8 hops (== 8): inherits alpha.
     const atLimit = await service.resolveForSession("s1");
@@ -455,8 +468,8 @@ describe("ProfileService.resolveForSession", () => {
 
     const info = await service.resolveForSession("child");
 
-    expect(info.id).toBe("default");
-    expect(await f.sessionBindings.get("child")).toBe("default");
+    expect(info.id).toBe("system");
+    expect(await f.sessionBindings.get("child")).toBe("system");
   });
 
   it("fails open to default_profile when parentSessionID throws", async () => {
@@ -469,8 +482,8 @@ describe("ProfileService.resolveForSession", () => {
 
     const info = await service.resolveForSession("child");
 
-    expect(info.id).toBe("default");
-    expect(await f.sessionBindings.get("child")).toBe("default");
+    expect(info.id).toBe("system");
+    expect(await f.sessionBindings.get("child")).toBe("system");
   });
 });
 
@@ -496,10 +509,13 @@ describe("ProfileService.bindSession", () => {
 });
 
 describe("ProfileService.deleteProfile", () => {
-  it("rejects the builtin default profile", async () => {
+  it("rejects the builtin system profile", async () => {
     const f = createFixture();
     const service = f.newService();
 
+    await expect(service.deleteProfile("system", { deleteHome: true })).rejects.toThrow(
+      /cannot be deleted/i,
+    );
     await expect(service.deleteProfile("default", { deleteHome: true })).rejects.toThrow(
       /cannot be deleted/i,
     );
@@ -546,7 +562,8 @@ describe("ProfileService.deleteProfile", () => {
     expect(existsSync(info.home)).toBe(false);
     const config = readConfigFile(f.paths.userConfigPath);
     expect(config.profiles).toEqual({});
-    expect(config.default_profile).toBe("default");
+    expect(config.default_profile).toBe("system");
+    // bindSession stores the raw profile id passed ("default" alias preserved).
     expect(await f.sessionBindings.bindings()).toEqual({ "session-3": "default" });
   });
 
@@ -581,6 +598,307 @@ describe("ProfileService.deleteProfile", () => {
     await service.create({ id: "alpha" });
 
     await service.deleteProfile("alpha", { deleteHome: true });
-    expect(readConfigFile(f.paths.userConfigPath).default_profile).toBe("default");
+    expect(readConfigFile(f.paths.userConfigPath).default_profile).toBe("system");
   });
 });
+
+function makeRenameFixture(): {
+  f: ReturnType<typeof createFixture>;
+  service: ProfileService;
+  healthStore: ReturnType<typeof createProfileHealthStore>;
+  storage: Map<string, unknown>;
+  disposedStacks: string[];
+  activity: { hasLiveRuntime: ReturnType<typeof vi.fn>; hasLiveTurn: ReturnType<typeof vi.fn> };
+} {
+  const f = createFixture();
+  const storage: Map<string, unknown> = new Map();
+  const healthStore = createProfileHealthStore({
+    get: async (key: string) => storage.get(key),
+    set: async (key: string, value: unknown) => {
+      storage.set(key, value);
+    },
+    remove: async (key: string) => {
+      storage.delete(key);
+    },
+  });
+  const disposedStacks: string[] = [];
+  const activity = {
+    hasLiveRuntime: vi.fn(() => false),
+    hasLiveTurn: vi.fn(() => false),
+  };
+  const service = f.newService({
+    healthStore,
+    disposeProfileStack: async (profileID: string) => {
+      disposedStacks.push(profileID);
+    },
+    activity,
+  });
+  return { f, service, healthStore, storage, disposedStacks, activity };
+}
+
+const benchRecord = (overrides: Partial<BenchRecord> = {}): BenchRecord => ({
+  kind: "tos_disabled",
+  message: "account disabled",
+  appealUrl: "https://antigravity.google.com/appeal",
+  recordedAt: new Date().toISOString(),
+  ...overrides,
+});
+
+describe("ProfileService.renameProfile", () => {
+  it("renames a named profile, moving the config key without moving home", async () => {
+    const { f, service, disposedStacks } = makeRenameFixture();
+    const alphaHome = join(f.paths.profilesDir, "alpha-storage", "home");
+    mkdirSync(alphaHome, { recursive: true });
+    writeFileSync(join(alphaHome, ".opencode-antigravity-acp-owner.json"), JSON.stringify({ version: 2, storageId: "alpha-storage", profileId: "pro-old" }), "utf8");
+
+    f.writeConfig({
+      ...DEFAULT_CONFIG,
+      default_profile: "system",
+      profiles: { "pro-old": { home: alphaHome } },
+    });
+
+    await service.bindSession("ses-1", "pro-old");
+    await service.bindSession("ses-2", "system");
+
+    const result = await service.renameProfile({ fromID: "pro-old", toID: "pro" });
+
+    expect(result.unchanged).toBe(false);
+    expect(result.previousID).toBe("pro-old");
+    expect(result.profile).toMatchObject({ id: "pro", builtin: false, currentDefault: false });
+    expect(result.updatedSessions).toEqual(["ses-1"]);
+
+    const config = readConfigFile(f.paths.userConfigPath);
+    expect(config.profiles).toEqual({ pro: { home: alphaHome } });
+    expect(config.default_profile).toBe("system");
+    // Home directory was not moved.
+    expect(existsSync(alphaHome)).toBe(true);
+    const marker = JSON.parse(readFileSync(join(alphaHome, ".opencode-antigravity-acp-owner.json"), "utf8"));
+    expect(marker.profileId).toBe("pro");
+    // Idle stack was not disposed (none live), no disposals recorded.
+    expect(disposedStacks).toEqual([]);
+    // Session binding migrated.
+    expect(await f.sessionBindings.bindings()).toEqual({ "ses-1": "pro", "ses-2": "system" });
+  });
+
+  it("renames a named profile that is the default_profile, updating default_profile", async () => {
+    const { f, service } = makeRenameFixture();
+    const alphaHome = join(f.paths.profilesDir, "alpha-storage", "home");
+    mkdirSync(alphaHome, { recursive: true });
+    writeFileSync(join(alphaHome, ".opencode-antigravity-acp-owner.json"), JSON.stringify({ version: 1, profileId: "alpha" }), "utf8");
+
+    f.writeConfig({
+      ...DEFAULT_CONFIG,
+      default_profile: "alpha",
+      profiles: { alpha: { home: alphaHome } },
+    });
+
+    const result = await service.renameProfile({ fromID: "alpha", toID: "omega" });
+
+    expect(result.unchanged).toBe(false);
+    expect(result.profile).toMatchObject({ id: "omega", builtin: false, currentDefault: true });
+    expect(readConfigFile(f.paths.userConfigPath).default_profile).toBe("omega");
+    expect(readConfigFile(f.paths.userConfigPath).profiles).toEqual({ omega: { home: alphaHome } });
+  });
+
+  it("renames the built-in system profile to work-local", async () => {
+    const { f, service, storage, disposedStacks } = makeRenameFixture();
+    f.writeConfig({ ...DEFAULT_CONFIG, default_profile: "system" });
+
+    await service.bindSession("ses-1", "default");
+    await healthStoreBench(storage, "system", benchRecord({ message: "system bench" }));
+
+    const result = await service.renameProfile({ fromID: "system", toID: "work-local" });
+
+    expect(result.unchanged).toBe(false);
+    expect(result.previousID).toBe("system");
+    expect(result.profile).toMatchObject({ id: "work-local", builtin: true, ownership: "builtin", currentDefault: true });
+    expect(result.updatedSessions).toEqual(["ses-1"]);
+
+    const config = readConfigFile(f.paths.userConfigPath);
+    expect(config.builtin_profile_name).toBe("work-local");
+    expect(config.default_profile).toBe("work-local");
+    expect(config.profiles).toEqual({});
+
+    // Session binding migrated from legacy "default" to work-local.
+    expect(await f.sessionBindings.bindings()).toEqual({ "ses-1": "work-local" });
+    // Health bench migrated from "system" to work-local.
+    const store = createProfileHealthStore({
+      get: async (key: string) => storage.get(key),
+      set: async (key: string, value: unknown) => { storage.set(key, value); },
+      remove: async (key: string) => { storage.delete(key); },
+    });
+    expect((await store.getBench("work-local"))?.message).toBe("system bench");
+    expect(await store.getBench("system")).toBeUndefined();
+    expect(await store.getBench("default")).toBeUndefined();
+    expect(disposedStacks).toEqual([]);
+  });
+
+  it("renames the built-in via legacy default alias to work-local", async () => {
+    const { f, service, storage, disposedStacks } = makeRenameFixture();
+    f.writeConfig({ ...DEFAULT_CONFIG, default_profile: "default" });
+
+    await service.bindSession("ses-1", "default");
+    await healthStoreBench(storage, "default", benchRecord({ message: "legacy default bench" }));
+
+    const result = await service.renameProfile({ fromID: "default", toID: "work-local" });
+
+    expect(result.unchanged).toBe(false);
+    expect(result.previousID).toBe("system");
+    expect(result.profile).toMatchObject({ id: "work-local", builtin: true, ownership: "builtin", currentDefault: true });
+
+    const config = readConfigFile(f.paths.userConfigPath);
+    expect(config.builtin_profile_name).toBe("work-local");
+    expect(config.default_profile).toBe("work-local");
+
+    // Session binding migrated from legacy "default" to work-local.
+    expect(await f.sessionBindings.bindings()).toEqual({ "ses-1": "work-local" });
+    // Health bench migrated from legacy "default" to work-local and cleared.
+    const store = createProfileHealthStore({
+      get: async (key: string) => storage.get(key),
+      set: async (key: string, value: unknown) => { storage.set(key, value); },
+      remove: async (key: string) => { storage.delete(key); },
+    });
+    expect((await store.getBench("work-local"))?.message).toBe("legacy default bench");
+    expect(await store.getBench("default")).toBeUndefined();
+    expect(await store.getBench("system")).toBeUndefined();
+    expect(disposedStacks).toEqual([]);
+  });
+
+  it("disposes the idle runtime stack before mutating config", async () => {
+    const { f, service, disposedStacks, activity } = makeRenameFixture();
+    const alphaHome = join(f.paths.profilesDir, "alpha-storage", "home");
+    mkdirSync(alphaHome, { recursive: true });
+    writeFileSync(join(alphaHome, ".opencode-antigravity-acp-owner.json"), JSON.stringify({ version: 2, storageId: "alpha-storage", profileId: "pro-old" }), "utf8");
+
+    f.writeConfig({
+      ...DEFAULT_CONFIG,
+      default_profile: "system",
+      profiles: { "pro-old": { home: alphaHome } },
+    });
+
+    // Simulate a live (but idle) runtime on pro-old.
+    activity.hasLiveRuntime.mockReturnValueOnce(true);
+    activity.hasLiveTurn.mockReturnValueOnce(false);
+
+    const result = await service.renameProfile({ fromID: "pro-old", toID: "pro" });
+
+    expect(result.unchanged).toBe(false);
+    expect(disposedStacks).toEqual(["pro-old"]);
+  });
+
+  it("returns unchanged: true when fromID equals toID", async () => {
+    const { f, service } = makeRenameFixture();
+    const alphaHome = join(f.paths.profilesDir, "alpha-storage", "home");
+    mkdirSync(alphaHome, { recursive: true });
+    writeFileSync(join(alphaHome, ".opencode-antigravity-acp-owner.json"), JSON.stringify({ version: 2, storageId: "alpha-storage", profileId: "pro-old" }), "utf8");
+
+    f.writeConfig({
+      ...DEFAULT_CONFIG,
+      default_profile: "system",
+      profiles: { "pro-old": { home: alphaHome } },
+    });
+
+    const result = await service.renameProfile({ fromID: "pro-old", toID: "pro-old" });
+
+    expect(result.unchanged).toBe(true);
+    expect(result.previousID).toBe("pro-old");
+    expect(result.profile).toMatchObject({ id: "pro-old", builtin: false });
+    expect(result.updatedSessions).toEqual([]);
+    expect(readConfigFile(f.paths.userConfigPath).profiles).toEqual({ "pro-old": { home: alphaHome } });
+  });
+
+  it.each([
+    ["pro", "default"],
+    ["pro", "system"],
+  ])("rejects renaming to reserved id: toID=%s", async (fromID, toID) => {
+    const { f, service } = makeRenameFixture();
+    f.writeConfig({ ...DEFAULT_CONFIG, profiles: { [fromID]: { home: join(f.root, "h") } } });
+    mkdirSync(join(f.root, "h"), { recursive: true });
+
+    await expect(service.renameProfile({ fromID, toID })).rejects.toThrow();
+    expect(readConfigFile(f.paths.userConfigPath).profiles).toEqual({ [fromID]: { home: join(f.root, "h") } });
+  });
+
+  it("rejects renaming to a duplicate target id", async () => {
+    const { f, service } = makeRenameFixture();
+    const alphaHome = join(f.paths.profilesDir, "alpha-storage", "home");
+    const betaHome = join(f.paths.profilesDir, "beta-storage", "home");
+    mkdirSync(alphaHome, { recursive: true });
+    mkdirSync(betaHome, { recursive: true });
+    writeFileSync(join(alphaHome, ".opencode-antigravity-acp-owner.json"), JSON.stringify({ version: 2, storageId: "alpha-storage", profileId: "pro-old" }), "utf8");
+    writeFileSync(join(betaHome, ".opencode-antigravity-acp-owner.json"), JSON.stringify({ version: 2, storageId: "beta-storage", profileId: "pro" }), "utf8");
+
+    f.writeConfig({
+      ...DEFAULT_CONFIG,
+      profiles: { "pro-old": { home: alphaHome }, pro: { home: betaHome } },
+    });
+
+    await expect(service.renameProfile({ fromID: "pro-old", toID: "pro" })).rejects.toThrow(/already exists/);
+    expect(readConfigFile(f.paths.userConfigPath).profiles).toEqual({
+      "pro-old": { home: alphaHome },
+      pro: { home: betaHome },
+    });
+  });
+
+  it("rejects an invalid regex toID", async () => {
+    const { f, service } = makeRenameFixture();
+    f.writeConfig({ ...DEFAULT_CONFIG, profiles: { "pro-old": { home: join(f.root, "h") } } });
+    mkdirSync(join(f.root, "h"), { recursive: true });
+
+    await expect(service.renameProfile({ fromID: "pro-old", toID: "Bad Id" })).rejects.toThrow(/invalid profile id/);
+  });
+
+  it("rejects an unknown fromID", async () => {
+    const { f, service } = makeRenameFixture();
+    f.writeConfig({ ...DEFAULT_CONFIG });
+
+    await expect(service.renameProfile({ fromID: "nope", toID: "pro" })).rejects.toThrow(/not found/);
+  });
+
+  it("renaming via legacy default alias targets the built-in system profile", async () => {
+    const { f, service } = makeRenameFixture();
+    f.writeConfig({ ...DEFAULT_CONFIG, default_profile: "default" });
+
+    const result = await service.renameProfile({ fromID: "default", toID: "work-local" });
+
+    expect(result.unchanged).toBe(false);
+    expect(result.previousID).toBe("system");
+    expect(result.profile).toMatchObject({ id: "work-local", builtin: true, currentDefault: true });
+    expect(readConfigFile(f.paths.userConfigPath).builtin_profile_name).toBe("work-local");
+    expect(readConfigFile(f.paths.userConfigPath).default_profile).toBe("work-local");
+  });
+
+  it("rejects renaming while a live turn is in progress", async () => {
+    const { f, service, activity } = makeRenameFixture();
+    f.writeConfig({ ...DEFAULT_CONFIG, profiles: { alpha: { home: join(f.root, "h") } } });
+    mkdirSync(join(f.root, "h"), { recursive: true });
+
+    activity.hasLiveTurn.mockReturnValueOnce(true);
+
+    await expect(service.renameProfile({ fromID: "alpha", toID: "omega" })).rejects.toThrow(
+      /has an active turn; wait for the turn to finish before renaming/,
+    );
+  });
+
+  it("rejects renaming the built-in while a legacy default live turn is in progress", async () => {
+    const { f, service, activity } = makeRenameFixture();
+    f.writeConfig({ ...DEFAULT_CONFIG });
+
+    // hasLiveTurn("system") -> false, hasLiveTurn("default") -> true
+    activity.hasLiveTurn.mockReturnValueOnce(false);
+    activity.hasLiveTurn.mockReturnValueOnce(true);
+
+    await expect(service.renameProfile({ fromID: "default", toID: "work-local" })).rejects.toThrow(
+      /has an active turn; wait for the turn to finish before renaming/,
+    );
+  });
+});
+
+async function healthStoreBench(storage: Map<string, unknown>, profileID: string, record: BenchRecord): Promise<void> {
+  const store = createProfileHealthStore({
+    get: async (key: string) => storage.get(key),
+    set: async (key: string, value: unknown) => { storage.set(key, value); },
+    remove: async (key: string) => { storage.delete(key); },
+  });
+  await store.bench(profileID, record);
+}

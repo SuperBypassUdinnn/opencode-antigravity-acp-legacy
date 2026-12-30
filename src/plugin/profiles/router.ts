@@ -26,8 +26,6 @@ function requestHeaders(input: string | URL | Request, init?: RequestInit): Head
   return init?.headers !== undefined ? new Headers(init.headers) : new Headers()
 }
 
-const DEFAULT_PROFILE_ID = "default"
-
 /** Extracts the ACP model id from a `models/<id>:streamGenerateContent|generateContent` URL. */
 function modelIdFromUrl(input: string | URL | Request): string | undefined {
   const url = input instanceof URL ? input : input instanceof Request ? new URL(input.url) : new URL(String(input))
@@ -203,9 +201,9 @@ export class ProfileRequestRouter {
       return this.profileService.resolveForSession(sessionID)
     }
     const profiles = await this.profileService.list()
-    const profile = profiles.find((p) => p.id === DEFAULT_PROFILE_ID)
+    const profile = profiles.find((p) => p.builtin === true)
     if (profile === undefined) {
-      throw new Error(`the built-in "${DEFAULT_PROFILE_ID}" profile is not available`)
+      throw new Error("the built-in profile is not available")
     }
     return profile
   }

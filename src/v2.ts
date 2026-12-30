@@ -466,6 +466,7 @@ export const AntigravityV2Plugin = Plugin.define({
       baseEnv: process.env,
       blockedVariables: S1_BLOCKED_ENV_VARIABLES,
       sharedConversationsDir: paths.sharedConversationsDir,
+      builtinProfileID: () => loadConfigState(ctx.location.directory).config.builtin_profile_name,
       provisionSubagentReporter: subagentShadowEnabled && shadowSessionApi !== undefined,
       policyEnforcer: {
         enabled: bridgeServer !== undefined,
@@ -487,6 +488,8 @@ export const AntigravityV2Plugin = Plugin.define({
       loadState: loadConfigState,
       writeUserConfig,
       sessionBindings,
+      healthStore,
+      disposeProfileStack: (profileID: string) => activeManager.disposeProfileStack(profileID),
       activity: {
         hasLiveRuntime: (profileID: string) => activeManager.hasLiveRuntime(profileID),
         hasLiveTurn: (profileID: string) => activeManager.hasLiveTurn(profileID),
@@ -515,6 +518,7 @@ export const AntigravityV2Plugin = Plugin.define({
       manager: activeManager,
       sessionBindings,
       storage: ctx.storage,
+      builtinName: () => loadConfigState(ctx.location.directory).config.builtin_profile_name,
     })
     const router = new ProfileRequestRouter({
       manager: activeManager,

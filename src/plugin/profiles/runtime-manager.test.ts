@@ -2,7 +2,7 @@
 // Data & Logic Flow: vitest suites use fake agy and assert one stack per profile, HOME/profile env, blocked variable removal, registry concurrency, stored record clearing on override change, and per-profile isolation.
 // Key Components: ProfileRuntimeManager, ProfileStack, makeManager, stackInfo
 
-import { afterEach, describe, expect, it, vi } from "vitest"
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { tmpdir } from "node:os"
@@ -35,7 +35,24 @@ vi.mock("../deid/activation", () => ({
 }))
 
 const roots: string[] = []
+let savedXdgDataHome: string | undefined
+
+function restoreXdgDataHome(previous: string | undefined): void {
+  if (previous === undefined) {
+    delete process.env.XDG_DATA_HOME
+  } else {
+    process.env.XDG_DATA_HOME = previous
+  }
+}
+
+beforeEach(() => {
+  savedXdgDataHome = process.env.XDG_DATA_HOME
+  process.env.XDG_DATA_HOME = makeRoot()
+})
+
 afterEach(() => {
+  restoreXdgDataHome(savedXdgDataHome)
+  savedXdgDataHome = undefined
   for (const root of roots) {
     rmSync(root, { recursive: true, force: true })
   }
@@ -73,6 +90,7 @@ function makeManager(overrides: {
   blockedVariables?: readonly string[]
   transportConfig?: Partial<AcpTransportConfig>
   sharedConversationsDir?: string
+  builtinProfileID?: string | (() => string)
   policyEnforcer?: {
     enabled?: boolean
     provisionHook?: boolean
@@ -128,6 +146,7 @@ function makeManager(overrides: {
     baseEnv: overrides.baseEnv,
     blockedVariables: overrides.blockedVariables,
     sharedConversationsDir,
+    builtinProfileID: overrides.builtinProfileID ?? "system",
     buildProfileRuntimeEnvironment,
     ...(overrides.policyEnforcer !== undefined ? { policyEnforcer: overrides.policyEnforcer } : {}),
     onDiagnostic: overrides.onDiagnostic,
@@ -409,7 +428,7 @@ describe("ProfileRuntimeManager mcp scope for named profiles (P-20261230-02)", (
       expect(getSpawnedEnvs()[0]!.HOME).toBe("/real/home")
       expect(getSpawnedEnvs()[0]!.AGY_CLI_FORCE_FILE_TOKEN_STORAGE).toBeUndefined()
     } finally {
-      process.env.XDG_DATA_HOME = previous
+      restoreXdgDataHome(previous)
       await manager?.dispose()
     }
   })
@@ -818,7 +837,7 @@ describe("ProfileRuntimeManager shared conversations (Batch A Task 2)", () => {
       expect(realpathSync(alphaTarget)).toBe(realpathSync(sharedConversationsDir))
       expect(manager.usesSharedConversations("default", "alpha")).toBe(true)
     } finally {
-      process.env.XDG_DATA_HOME = previous
+      restoreXdgDataHome(previous)
       await manager.dispose()
     }
   })
@@ -846,7 +865,7 @@ describe("ProfileRuntimeManager shared conversations (Batch A Task 2)", () => {
       expect(explicitMgr.manager.usesSharedConversations("alpha")).toBe(false)
       expect(explicitMgr.manager.usesSharedConversations("default", "alpha")).toBe(false)
     } finally {
-      process.env.XDG_DATA_HOME = previous
+      restoreXdgDataHome(previous)
       await isolatedMgr.manager.dispose()
       await inheritMgr.manager.dispose()
       await explicitMgr.manager.dispose()
@@ -1001,6 +1020,108 @@ describe("ProfileRuntimeManager shared conversations (Batch A Task 2)", () => {
     } finally {
       await manager.dispose()
     }
+  })
+
+  describe("ProfileRuntimeManager disposeProfileStack", () => {
+    it("disposes an idle stack without clearing session bindings or persisted records", async () => {
+      const home = tempProfileHome()
+      const { manager, storage, sessionBindings, rawStorage } = makeManager({
+        transportConfig: { mcpScope: "managed", geminiDir: "" },
+      })
+      try {
+        const stack = manager.getStack(profile("alpha", home))
+        await stack.transport.ensureConnection()
+        expect(manager.hasLiveRuntime("alpha")).toBe(true)
+
+        await sessionBindings.set("ses_1", "alpha")
+        rawStorage.set("acp/session/shared/primary:ses_1", {
+          v: 1,
+          keyID: "primary:ses_1",
+          openCodeSessionID: "ses_1",
+          agySessionID: "agy-shared-1",
+          modelID: "gemini-4-neon-high",
+          fingerprints: [],
+          mcpServers: [],
+          mcpSignature: "",
+          updatedAt: new Date().toISOString(),
+        })
+
+        await manager.disposeProfileStack("alpha")
+
+        // Stack is gone.
+        expect(manager.hasLiveRuntime("alpha")).toBe(false)
+        expect(manager.getStack(profile("alpha", home))).not.toBe(stack)
+        // Session bindings are NOT cleared.
+        expect(await sessionBindings.get("ses_1")).toBe("alpha")
+        // Persisted primary record is NOT cleared.
+        expect(rawStorage.has("acp/session/shared/primary:ses_1")).toBe(true)
+        await manager.dispose()
+      } finally {
+        await manager.dispose()
+      }
+    })
+
+    it("renamed built-in profile keeps shared-conversations eligibility via builtinProfileID", async () => {
+      const home = tempProfileHome()
+      const { manager } = makeManager({
+        transportConfig: { mcpScope: "managed", geminiDir: "" },
+      })
+      try {
+        // Create a stack for "system" (builtin) to register it in profileBuiltins.
+        manager.getStack(profile("system", home))
+        expect(manager.usesSharedConversations("system")).toBe(true)
+        expect(manager.usesSharedConversations("system", "alpha")).toBe(true)
+
+        // "default" (legacy alias) is resolved to "system" by callers, not here.
+        await manager.dispose()
+      } finally {
+        await manager.dispose()
+      }
+    })
+
+    it("tracks live built-in rename via dynamic builtinProfileID resolver after disposeProfileStack", async () => {
+      const home = tempProfileHome()
+      let currentBuiltin = "system"
+      const isolated = makeManager({
+        transportConfig: { mcpScope: "isolated", geminiDir: "" },
+        builtinProfileID: () => currentBuiltin,
+      })
+      const managed = makeManager({
+        transportConfig: { mcpScope: "managed", geminiDir: "" },
+        builtinProfileID: () => currentBuiltin,
+      })
+      try {
+        // Seed profileBuiltins cache with the original built-in stack.
+        isolated.manager.getStack({ id: "system", home, builtin: true, ownership: "builtin", currentDefault: true })
+        managed.manager.getStack({ id: "system", home, builtin: true, ownership: "builtin", currentDefault: true })
+        expect(isolated.manager.usesSharedConversations("system")).toBe(false)
+        expect(managed.manager.usesSharedConversations("system")).toBe(true)
+
+        // Simulate renaming the built-in profile from "system" to "work-local".
+        await isolated.manager.disposeProfileStack("system")
+        await managed.manager.disposeProfileStack("system")
+        currentBuiltin = "work-local"
+
+        // New built-in follows built-in eligibility rules per mcpScope.
+        expect(isolated.manager.usesSharedConversations("work-local")).toBe(false)
+        expect(managed.manager.usesSharedConversations("work-local")).toBe(true)
+        // Old id is now treated as a non-built-in named profile.
+        expect(isolated.manager.usesSharedConversations("system")).toBe(true)
+      } finally {
+        await isolated.manager.dispose()
+        await managed.manager.dispose()
+      }
+    })
+
+    it("disposeProfileStack on a non-existent profile is a no-op", async () => {
+      const { manager } = makeManager()
+      try {
+        await expect(manager.disposeProfileStack("nope")).resolves.toBeUndefined()
+        await manager.dispose()
+      } finally {
+        await manager.dispose()
+      }
+    })
   })
 })
 

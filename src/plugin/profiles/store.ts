@@ -1,6 +1,6 @@
 // Purpose: Persistent session-to-profile binding store versioned under profile/session-bindings in the OpenCode session store.
 // Data & Logic Flow: createSessionProfileStore serializes read-modify-write cycles, versions the bindings payload, falls back to an empty map on malformed data, and supports per-profile binding removal.
-// Key Components: SessionProfileStore, createSessionProfileStore, BINDINGS_KEY, BINDINGS_VERSION, BindingsPayload
+// Key Components: SessionProfileStore, createSessionProfileStore, RESERVED_LEGACY_PROFILE_ID, BINDINGS_KEY, BINDINGS_VERSION, BindingsPayload
 
 /**
  * Persistent session -> profile bindings.
@@ -25,6 +25,8 @@ export interface SessionProfileStore {
     extraFromAliases?: readonly string[],
   ): Promise<string[]>
 }
+
+export const RESERVED_LEGACY_PROFILE_ID = "default"
 
 const BINDINGS_KEY = "profile/session-bindings"
 const BINDINGS_VERSION = 1

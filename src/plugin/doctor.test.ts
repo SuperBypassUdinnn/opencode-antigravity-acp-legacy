@@ -151,7 +151,7 @@ describe("collectDoctorReport coverage", () => {
       error: undefined,
     })
     expect(report.acp).toEqual({ available: true, capabilities: ["tools", "mcp"], error: undefined })
-    expect(report.activeProfile).toEqual({ id: "default", home: home, ownership: "builtin" })
+    expect(report.activeProfile).toEqual({ id: "system", home: home, ownership: "builtin" })
     expect(report.benches).toEqual([
       { profileID: "benched", record: { kind: "tos_disabled", message: "Terms of service not accepted", appealUrl: "https://example.com/appeal", recordedAt: "2026-12-20T00:00:00Z" } },
     ])

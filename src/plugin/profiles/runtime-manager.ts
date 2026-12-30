@@ -41,7 +41,7 @@ import { PolicyEnforcerController } from "../policy-enforcer/controller"
 import { provisionPolicyEnforcer } from "../policy-enforcer/provision"
 import { managedGeminiDir } from "../config/schema"
 import { resolvePluginPaths } from "../paths"
-import { createSessionProfileStore, type SessionProfileStore } from "./store"
+import { createSessionProfileStore, RESERVED_LEGACY_PROFILE_ID, type SessionProfileStore } from "./store"
 import { buildProfileRuntimeEnvironment } from "./dotfiles"
 import { ensureSharedConversationsLink } from "./shared-conversations"
 import type { ProfileInfo } from "./service"
@@ -75,6 +75,11 @@ export interface ProfileRuntimeManagerOptions {
   // Canonical OpenCode-scoped directory holding shared agy conversation DBs.
   // Defaults to resolvePluginPaths(baseEnv).sharedConversationsDir.
   sharedConversationsDir?: string
+  // Current built-in profile id (config.builtin_profile_name, default "system"),
+  // or a dynamic resolver returning the latest value after live renames.
+  // Used to recognize the built-in profile before its stack has been created,
+  // so renamed built-in profiles keep correct shared-conversations eligibility.
+  builtinProfileID?: string | (() => string)
   // When true, each profile stack provisions the agy subagent-reporter hook
   // bundle under its persistent gemini root (option 3b). Provisioning is
   // fail-open: a failure degrades the shadow bridge to ACP-only signals.
@@ -115,6 +120,7 @@ export class ProfileRuntimeManager {
   private readonly baseEnv: NodeJS.ProcessEnv
   private readonly blockedVariables: readonly string[]
   private readonly sharedConversationsDir: string
+  private readonly builtinProfileID: string | (() => string)
   private readonly healthStore: ProfileHealthStore | undefined
   private readonly provisionSubagentReporter: boolean
   private readonly policyController: PolicyEnforcerController | undefined
@@ -139,6 +145,7 @@ export class ProfileRuntimeManager {
     this.blockedVariables = opts.blockedVariables ?? []
     this.sharedConversationsDir =
       opts.sharedConversationsDir ?? resolvePluginPaths(this.baseEnv).sharedConversationsDir
+    this.builtinProfileID = opts.builtinProfileID ?? "system"
     this.healthStore = opts.healthStore
     this.provisionSubagentReporter = opts.provisionSubagentReporter ?? false
     const policyEnforcer = opts.policyEnforcer
@@ -190,6 +197,21 @@ export class ProfileRuntimeManager {
     return stack !== undefined && stack.runtime.isActive()
   }
 
+  /**
+   * Dispose an idle runtime stack for `profileID` (and clean its stack map
+   * entry) without clearing session bindings or persisted session records.
+   */
+  async disposeProfileStack(profileID: string): Promise<void> {
+    const stack = this.stacks.get(profileID)
+    if (stack !== undefined) {
+      await stack.dispose()
+      this.stacks.delete(profileID)
+      this.stores.delete(profileID)
+    }
+    this.sharedLinkStatus.delete(profileID)
+    this.profileBuiltins.delete(profileID)
+  }
+
   resolveSessionContext(agySessionId: string): { openCodeSessionID: string; isAux: boolean } | undefined {
     for (const stack of this.stacks.values()) {
       const ctx = stack.runtime.resolveSessionContext(agySessionId)
@@ -211,10 +233,16 @@ export class ProfileRuntimeManager {
     return subagentReporterPaths(root).eventsPath
   }
 
+  private resolveBuiltinProfileID(): string {
+    return typeof this.builtinProfileID === "function"
+      ? this.builtinProfileID()
+      : this.builtinProfileID
+  }
+
   private isProfileBuiltin(profileID: string): boolean {
     const known = this.profileBuiltins.get(profileID)
     if (known !== undefined) return known
-    return profileID === "default"
+    return profileID === this.resolveBuiltinProfileID() || profileID === RESERVED_LEGACY_PROFILE_ID
   }
 
   private isEligibleForSharedConversations(profileID: string): boolean {

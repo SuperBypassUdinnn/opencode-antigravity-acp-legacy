@@ -305,6 +305,7 @@ describe("ProfileHealthService.retryAfterReview", () => {
       manager,
       sessionBindings,
       storage,
+      builtinName: "system",
     })
 
     await service.retryAfterReview("alpha")
@@ -361,6 +362,7 @@ describe("ProfileHealthService.retryAfterReview", () => {
       manager,
       sessionBindings,
       storage,
+      builtinName: "system",
     })
 
     await service.retryAfterReview("alpha")
@@ -368,5 +370,139 @@ describe("ProfileHealthService.retryAfterReview", () => {
     expect(raw.has("acp/session/shared/primary:ses_race")).toBe(true)
     expect(raw.has("acp/session/alpha/aux:ses_race:title")).toBe(false)
     expect(await sessionBindings.get("ses_race")).toBe("beta")
+  })
+})
+
+describe("ProfileHealthService legacy default aliasing (builtinName: system)", () => {
+  function makeService(builtinName: string | (() => string) = "system"): {
+    service: ProfileHealthService
+    store: ReturnType<typeof createProfileHealthStore>
+    raw: Map<string, unknown>
+    manager: ProfileRuntimeManager
+    clearProfileSpy: ReturnType<typeof vi.fn>
+    sessionBindings: ReturnType<typeof createSessionProfileStore>
+  } {
+    const raw = new Map<string, unknown>()
+    const storage: OpencodeStorage = {
+      get: (key: string) => Promise.resolve(raw.get(key)),
+      set: (key: string, value: unknown) => { raw.set(key, value); return Promise.resolve() },
+      remove: (key: string) => { raw.delete(key); return Promise.resolve() },
+    }
+    const store = createProfileHealthStore(storage)
+    const sessionBindings = createSessionProfileStore(storage)
+    const clearProfileSpy = vi.fn(async (profileID: string) => {
+      await sessionBindings.removeProfileBindings(profileID)
+    })
+    const manager = {
+      clearProfile: clearProfileSpy,
+      usesSharedConversations: vi.fn(() => true),
+    } as unknown as ProfileRuntimeManager
+    const service = new ProfileHealthService({
+      store,
+      manager,
+      sessionBindings,
+      storage,
+      builtinName,
+    })
+    return { service, store, raw, manager, clearProfileSpy, sessionBindings }
+  }
+
+  it("get('default') finds a bench stored under the built-in system profile", async () => {
+    const { service, store } = makeService()
+    await store.bench("system", benchRecord({ message: "system bench" }))
+    await expect(service.get("default")).resolves.toMatchObject({ message: "system bench" })
+  })
+
+  it("get('system') finds a bench stored under the legacy default alias", async () => {
+    const { service, store } = makeService()
+    await store.bench("default", benchRecord({ message: "legacy default bench" }))
+    await expect(service.get("system")).resolves.toMatchObject({ message: "legacy default bench" })
+    await expect(service.get("default")).resolves.toMatchObject({ message: "legacy default bench" })
+  })
+
+  it("retryAfterReview('default') clears both default and system benches and sessions bound to either", async () => {
+    const { service, store, sessionBindings, raw } = makeService()
+    await store.bench("system", benchRecord({ message: "system bench" }))
+    await store.bench("default", benchRecord({ message: "legacy bench" }))
+    await sessionBindings.set("ses_builtin", "system")
+    await sessionBindings.set("ses_legacy", "default")
+
+    const primary = {
+      v: 1, keyID: "primary:ses_x", openCodeSessionID: "ses_x",
+      agySessionID: "agy-x", modelID: "gemini-4-neon-high", fingerprints: [],
+      mcpServers: [], mcpSignature: "", updatedAt: new Date().toISOString(),
+    }
+    raw.set("acp/session/shared/primary:ses_builtin", { ...primary, keyID: "primary:ses_builtin", openCodeSessionID: "ses_builtin" })
+    raw.set("acp/session/shared/primary:ses_legacy", { ...primary, keyID: "primary:ses_legacy", openCodeSessionID: "ses_legacy" })
+
+    await service.retryAfterReview("default")
+
+    expect(await store.getBench("system")).toBeUndefined()
+    expect(await store.getBench("default")).toBeUndefined()
+    expect(await sessionBindings.get("ses_builtin")).toBeUndefined()
+    expect(await sessionBindings.get("ses_legacy")).toBeUndefined()
+  })
+
+  it("retryAfterReview('system') clears both system and default benches and sessions bound to either", async () => {
+    const { service, store, sessionBindings, raw } = makeService()
+    await store.bench("system", benchRecord({ message: "system bench" }))
+    await store.bench("default", benchRecord({ message: "legacy bench" }))
+    await sessionBindings.set("ses_builtin", "system")
+    await sessionBindings.set("ses_legacy", "default")
+
+    const primary = {
+      v: 1, keyID: "primary:ses_x", openCodeSessionID: "ses_x",
+      agySessionID: "agy-x", modelID: "gemini-4-neon-high", fingerprints: [],
+      mcpServers: [], mcpSignature: "", updatedAt: new Date().toISOString(),
+    }
+    raw.set("acp/session/shared/primary:ses_builtin", { ...primary, keyID: "primary:ses_builtin", openCodeSessionID: "ses_builtin" })
+    raw.set("acp/session/shared/primary:ses_legacy", { ...primary, keyID: "primary:ses_legacy", openCodeSessionID: "ses_legacy" })
+
+    await service.retryAfterReview("system")
+
+    expect(await store.getBench("system")).toBeUndefined()
+    expect(await store.getBench("default")).toBeUndefined()
+    expect(await sessionBindings.get("ses_builtin")).toBeUndefined()
+    expect(await sessionBindings.get("ses_legacy")).toBeUndefined()
+  })
+
+  it("tracks live built-in rename via dynamic builtinName resolver", async () => {
+    let currentBuiltin = "system"
+    const { service, store, clearProfileSpy, sessionBindings } = makeService(() => currentBuiltin)
+
+    // Rename built-in from "system" to "work-local" after construction.
+    currentBuiltin = "work-local"
+    await store.bench("work-local", benchRecord({ message: "renamed builtin bench" }))
+    await sessionBindings.set("ses_renamed", "work-local")
+
+    await expect(service.get("default")).resolves.toMatchObject({ message: "renamed builtin bench" })
+    await expect(service.get("system")).resolves.toBeUndefined()
+
+    await service.retryAfterReview("default")
+
+    expect(await store.getBench("work-local")).toBeUndefined()
+    expect(clearProfileSpy).toHaveBeenCalledWith("work-local")
+    expect(clearProfileSpy).toHaveBeenCalledWith("default")
+    expect(clearProfileSpy).not.toHaveBeenCalledWith("system")
+    expect(await sessionBindings.get("ses_renamed")).toBeUndefined()
+  })
+
+  it("keeps named profiles isolated from built-in and legacy default benches", async () => {
+    const { service, store, clearProfileSpy, sessionBindings } = makeService("system")
+    await store.bench("default", benchRecord({ message: "legacy default bench" }))
+    await store.bench("system", benchRecord({ message: "system bench" }))
+    await sessionBindings.set("ses_default", "default")
+    await sessionBindings.set("ses_system", "system")
+
+    await expect(service.get("work")).resolves.toBeUndefined()
+
+    await service.retryAfterReview("work")
+
+    expect(await store.getBench("default")).toMatchObject({ message: "legacy default bench" })
+    expect(await store.getBench("system")).toMatchObject({ message: "system bench" })
+    expect(clearProfileSpy).toHaveBeenCalledTimes(1)
+    expect(clearProfileSpy).toHaveBeenCalledWith("work")
+    expect(await sessionBindings.get("ses_default")).toBe("default")
+    expect(await sessionBindings.get("ses_system")).toBe("system")
   })
 })
