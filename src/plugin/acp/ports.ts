@@ -11,6 +11,14 @@ export type AcpSessionKey =
   | { kind: "primary"; openCodeSessionID: string }
   | { kind: "aux"; openCodeSessionID: string; requestKind: "title" | "compaction" | "generate" }
 
+/** Parsed `x-opencode-compaction-epoch` header: non-authoritative (stock host,
+ * keep the legacy `<conversation-checkpoint>` tag fallback) or authoritative
+ * (fork host), where `epoch === undefined` means the fork sent `"none"` /
+ * `""` and the session is back at pre-compaction history. */
+export type CompactionEpochSignal =
+  | { readonly authoritative: false }
+  | { readonly authoritative: true; readonly epoch: string | undefined }
+
 export interface AcpCheckpoint {
   agySessionID: string
   fingerprints: string[]
@@ -25,6 +33,7 @@ export interface AcpSessionRecord {
   modelID: string
   fingerprints: string[]
   fingerprintVersion?: FingerprintVersion
+  compactionEpoch?: string
   checkpoints?: AcpCheckpoint[]
   pendingPruneSessionIDs?: string[]
   mcpServers: string[]

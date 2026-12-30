@@ -3,6 +3,7 @@
 // Key Components: BOUNDED_HANDOFF_BUDGET_BYTES, CHECKPOINT_CARVE_OUT_CHARS, AGY_MAX_PROMPT_BYTES, MAX_PREFIX_CHUNKS, COMPACTION_CHECKPOINT_TAG, isCompactionCheckpoint, blockBytes, totalTextBytes, utf8TrimToBytes, splitTextIntoUtf8Chunks, planChunkedPrefix, boundedPrefixBlocks, GeminiPart tool shapes, contentFingerprint (versioned), geminiPartsToAcpBlocks, TurnPlan, AcpSessionMap.
 
 import type { AcpContentBlock } from "./types"
+import type { CompactionEpochSignal } from "./ports"
 
 /**
  * Bounded handoff (spec 7.1.1, adopted C2).
@@ -481,6 +482,8 @@ export interface MappedSession {
   modelId: string
   /** Fingerprint formula the stored arrays were computed with (1 = legacy text/image only, 2 = includes tool parts). */
   fingerprintVersion?: FingerprintVersion
+  /** Persisted compaction epoch from the authoritative `x-opencode-compaction-epoch` header. */
+  compactionEpoch?: string
   /** Frozen prior user-turn agy session checkpoints ordered oldest to newest. */
   checkpoints?: AcpSessionCheckpoint[]
   /** Evicted/abandoned checkpoint session ids awaiting opt-in prune on recycle. */
@@ -521,15 +524,56 @@ function checkpointsMatchPrefix(
 export class AcpSessionMap {
   private readonly sessions = new Map<string, MappedSession>()
 
-  planTurn(key: string, contents: GeminiContent[]): TurnPlan {
+  planTurn(
+    key: string,
+    contents: GeminiContent[],
+    compactionEpoch?: CompactionEpochSignal,
+  ): TurnPlan {
     const mapped = this.sessions.get(key)
     const fp = fingerprintForVersion(mapped?.fingerprintVersion)
     const fingerprints = contents.map(fp)
+    const promptBlocks = geminiPartsToAcpBlocks(partsOf(contents))
 
-    const checkpoint =
-      contents.length > 0 && contents[0] !== undefined && isCompactionCheckpoint(contents[0])
-    if (checkpoint && (mapped === undefined || mapped.fingerprints[0] !== fingerprints[0])) {
-      return { kind: "freshCompaction", promptBlocks: geminiPartsToAcpBlocks(partsOf(contents)) }
+    // Authoritative compaction-epoch header from the fork host (Part 1). Never
+    // run the legacy <conversation-checkpoint> text matching on this path: the
+    // header is authoritative, so user messages beginning with the tag must not
+    // trigger false resets, and upstream wrapper format changes cannot break it.
+    if (compactionEpoch !== undefined && compactionEpoch.authoritative) {
+      if (mapped === undefined) {
+        // Cold start: a non-"none" epoch establishes a fresh compacted session;
+        // "none" (epoch undefined) normalizes to a delta with zero sent count so
+        // pre-upgrade records (compactionEpoch: undefined) stay on delta.
+        if (compactionEpoch.epoch !== undefined) {
+          return { kind: "freshCompaction", promptBlocks }
+        }
+        return { kind: "delta", promptBlocks, sentCount: 0 }
+      }
+      if (compactionEpoch.epoch !== mapped.compactionEpoch) {
+        if (compactionEpoch.epoch !== undefined) {
+          // New compaction or revert to an earlier compaction epoch.
+          return { kind: "freshCompaction", promptBlocks }
+        }
+        // Reverted past compaction back to pre-compaction history: replay the
+        // surviving prefix fresh and deliver only the last message.
+        const last = contents[contents.length - 1]
+        const prefixContents = contents.slice(0, -1)
+        return {
+          kind: "replayFresh",
+          prefixBlocks: boundedPrefixBlocks(geminiPartsToAcpBlocks(partsOf(prefixContents))),
+          promptBlocks: last ? geminiPartsToAcpBlocks(last.parts) : [],
+        }
+      }
+      // Same epoch (including undefined === undefined when "none" lands on a
+      // pre-upgrade record): fall through to normal LCP / delta /
+      // restoreCheckpoint / replayFresh logic without tag checking.
+    } else {
+      // Stock OpenCode fallback (no header): legacy leading compaction
+      // checkpoint detection.
+      const checkpoint =
+        contents.length > 0 && contents[0] !== undefined && isCompactionCheckpoint(contents[0])
+      if (checkpoint && (mapped === undefined || mapped.fingerprints[0] !== fingerprints[0])) {
+        return { kind: "freshCompaction", promptBlocks }
+      }
     }
 
     // first turn (no mapping) -> delta with all contents
@@ -593,6 +637,7 @@ export class AcpSessionMap {
     nextState?: {
       agySessionId?: string
       modelId?: string
+      compactionEpoch?: string
       checkpoints?: AcpSessionCheckpoint[]
       pendingPruneSessionIDs?: string[]
     },
@@ -604,10 +649,16 @@ export class AcpSessionMap {
     const fp = fingerprintForVersion(mapped.fingerprintVersion)
     const checkpoints = nextState?.checkpoints ?? mapped.checkpoints
     const pendingPrune = nextState?.pendingPruneSessionIDs ?? mapped.pendingPruneSessionIDs
+    // `compactionEpoch` is applied only when the key is present so an explicit
+    // `undefined` clears a previously stored epoch while an absent key
+    // preserves it (mirrors how modelId / checkpoints are updated).
     this.sessions.set(key, {
       ...mapped,
       ...(nextState?.agySessionId !== undefined ? { agySessionId: nextState.agySessionId } : {}),
       ...(nextState?.modelId !== undefined ? { modelId: nextState.modelId } : {}),
+      ...(nextState !== undefined && "compactionEpoch" in nextState
+        ? { compactionEpoch: nextState.compactionEpoch }
+        : {}),
       fingerprints: [...mapped.fingerprints, ...newTail.map(fp)],
       ...(checkpoints !== undefined ? { checkpoints: checkpoints.map((cp) => ({ ...cp, fingerprints: [...cp.fingerprints] })) } : {}),
       ...(pendingPrune !== undefined ? { pendingPruneSessionIDs: [...pendingPrune] } : {}),
@@ -622,6 +673,7 @@ export class AcpSessionMap {
     nextState?: {
       checkpoints?: AcpSessionCheckpoint[]
       pendingPruneSessionIDs?: string[]
+      compactionEpoch?: string
     },
   ): void {
     this.sessions.set(key, {
@@ -629,6 +681,9 @@ export class AcpSessionMap {
       fingerprints: contents.map(contentFingerprint),
       modelId,
       fingerprintVersion: 2,
+      ...(nextState !== undefined && "compactionEpoch" in nextState
+        ? { compactionEpoch: nextState.compactionEpoch }
+        : {}),
       ...(nextState?.checkpoints !== undefined
         ? { checkpoints: nextState.checkpoints.map((cp) => ({ ...cp, fingerprints: [...cp.fingerprints] })) }
         : {}),
@@ -679,12 +734,14 @@ export class AcpSessionMap {
     fingerprintVersion: FingerprintVersion = 1,
     checkpoints?: AcpSessionCheckpoint[],
     pendingPruneSessionIDs?: string[],
+    compactionEpoch?: string,
   ): void {
     this.sessions.set(key, {
       agySessionId,
       fingerprints: [...fingerprints],
       modelId,
       fingerprintVersion,
+      ...(compactionEpoch !== undefined ? { compactionEpoch } : {}),
       ...(checkpoints !== undefined
         ? { checkpoints: checkpoints.map((cp) => ({ ...cp, fingerprints: [...cp.fingerprints] })) }
         : {}),

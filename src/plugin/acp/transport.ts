@@ -50,6 +50,7 @@ import type {
   AcpRequestKind,
   AcpSessionRecord,
   AcpToolCallObservation,
+  CompactionEpochSignal,
   EditAttributionBridge,
   FormGateway,
   McpCatalog,
@@ -210,6 +211,20 @@ export function composeAcpModelId(modelId: string, variantTier: string | undefin
 export function resolveAcpMode(agentHeader: string | undefined, kind: AcpRequestKind): string | undefined {
   if (agentHeader === "plan" && kind === "primary") return "plan"
   return undefined
+}
+
+/**
+ * Parse the `x-opencode-compaction-epoch` request header into a compaction
+ * epoch signal. Absent header (`null`) means a stock OpenCode host: keep the
+ * legacy `<conversation-checkpoint>` tag fallback. An authoritative fork host
+ * always sends the header: `""` / `"none"` means pre-compaction history
+ * (`epoch: undefined`), any other trimmed value is the compaction epoch id.
+ */
+export function parseCompactionEpochHeader(header: string | null): CompactionEpochSignal {
+  if (header === null) return { authoritative: false }
+  const trimmed = header.trim()
+  if (trimmed === "" || trimmed.toLowerCase() === "none") return { authoritative: true, epoch: undefined }
+  return { authoritative: true, epoch: trimmed }
 }
 
 /**
@@ -443,6 +458,10 @@ export class AcpTransport {
     const turnModelId = composeAcpModelId(modelId, thoughtLevel)
     const sessionID = headers.get("x-opencode-session-id") ?? headers.get("x-opencode-session") ?? undefined
     const requestKind = requestKindFromHeader(headers.get("x-opencode-acp-kind") ?? undefined)
+    // The compaction epoch is authoritative only on primary requests from a
+    // fork host; auxiliary requests (title/compaction/generate) never carry it.
+    const compactionEpoch =
+      requestKind === "primary" ? parseCompactionEpochHeader(headers.get("x-opencode-compaction-epoch")) : undefined
     const key = this.identity.resolve({ sessionID, requestKind })
     // With acp_aux_requests=skip, auxiliary request kinds are rejected locally
     // before any agy session is established or spawned. Primary requests are
@@ -532,6 +551,7 @@ export class AcpTransport {
         mode,
         profile: this.profile,
         cwd: sessionCwd,
+        ...(compactionEpoch !== undefined ? { compactionEpoch } : {}),
         ...(signal ? { signal } : {}),
       },
       { onUpdate: (update) => synthesizer.onUpdate(update) },

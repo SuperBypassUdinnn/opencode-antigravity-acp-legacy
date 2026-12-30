@@ -130,7 +130,7 @@ describe("createOpencodeShadowSubagentBridge", () => {
     expect(sessions).toHaveLength(1)
     expect(sessions[0]!.parentID).toBe("ses_parent")
     expect(sessions[0]!.title).toBe("self subagent: alpha")
-    expect(sessions[0]!.metadata).toMatchObject({ source: "subagent", agent: "self", state: "running", external: "agy" })
+    expect(sessions[0]!.metadata).toMatchObject({ source: "subagent", agent: "self", state: "running", external: "agy", readOnly: true })
     // Repeat observations are idempotent.
     instance.record(invokeObservation(), { openCodeSessionID: "ses_parent" })
     await settle()
@@ -177,7 +177,8 @@ describe("createOpencodeShadowSubagentBridge", () => {
     await settle()
     instance.record(invokeObservation({ status: "failed" }), { openCodeSessionID: "ses_parent" })
     await settle(80)
-    expect(sessions[0]!.updates.some((metadata) => metadata?.state === "failed")).toBe(true)
+    expect(sessions[0]!.updates.some((metadata) => metadata?.state === "failed" && metadata?.readOnly === true)).toBe(true)
+    expect(sessions[0]!.updates.some((metadata) => metadata?.source === "subagent" && metadata?.external === "agy")).toBe(true)
     expect(sessions[0]!.synthetics).toHaveLength(0)
   })
 

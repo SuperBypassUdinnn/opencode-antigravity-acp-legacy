@@ -76,6 +76,7 @@ import type {
   AcpRequestKind,
   AcpSessionKey,
   AcpSessionRecord,
+  CompactionEpochSignal,
   FormGateway,
   McpCatalog,
   PermissionGateway,
@@ -260,6 +261,11 @@ export interface AcpTurnInput {
   // `session/new` cwd so agy operates where the session lives (Phase 2c,
   // spec 8.2). Undefined falls back to the runtime's cwd (the host location).
   cwd?: string
+  // Parsed `x-opencode-compaction-epoch` header for primary turns; auxiliary
+  // turns never carry it. Authoritative signals drive the compaction-epoch
+  // planning path in AcpSessionMap; non-authoritative preserves the legacy
+  // `<conversation-checkpoint>` tag fallback.
+  compactionEpoch?: CompactionEpochSignal
   // Optional caller abort signal forwarded from HTTP fetch/stream cancellation.
   signal?: AbortSignal
 }
@@ -1168,6 +1174,7 @@ export class AcpRuntime {
           record.fingerprintVersion ?? 1,
           record.checkpoints,
           record.pendingPruneSessionIDs,
+          record.compactionEpoch,
         )
         for (const staleId of record.pendingPruneSessionIDs ?? []) {
           this.pendingPruneIDs.add(staleId)
@@ -1181,7 +1188,7 @@ export class AcpRuntime {
       })
     }
 
-    let plan = this.sessionMap.planTurn(key, deidTurn.contents)
+    let plan = this.sessionMap.planTurn(key, deidTurn.contents, input.compactionEpoch)
     // Resolve live MCP servers per primary turn so toggles and config edits
     // take effect without restarting agy. Auxiliary turns always receive []
     // and never call mcp.list() or inject opencode-tools.
@@ -1237,7 +1244,7 @@ export class AcpRuntime {
         priorMapped = this.sessionMap.get(key)
         nextCheckpoints = priorMapped?.checkpoints
         nextPendingPrune = priorMapped?.pendingPruneSessionIDs
-        plan = this.sessionMap.planTurn(key, deidTurn.contents)
+        plan = this.sessionMap.planTurn(key, deidTurn.contents, input.compactionEpoch)
         promptBlocks = plan.promptBlocks
       }
     }
@@ -1717,7 +1724,9 @@ export class AcpRuntime {
         const plannedChunks = planChunkedPrefix(prefixBlocks, {
           maxChunkBytes: AGY_MAX_PROMPT_BYTES - 256,
           maxChunks: MAX_PREFIX_CHUNKS,
-          preserveHead: first !== undefined && isCompactionCheckpoint(first),
+          preserveHead:
+            first !== undefined &&
+            (isCompactionCheckpoint(first) || input.compactionEpoch?.authoritative === true),
         })
         prefixChunks = plannedChunks.chunks
         promptBlocks = geminiPartsToAcpBlocks(last.parts)
@@ -1929,6 +1938,12 @@ export class AcpRuntime {
       ...(cleanPendingPrune !== undefined && cleanPendingPrune.length > 0
         ? { pendingPruneSessionIDs: cleanPendingPrune }
         : {}),
+      // Commit compactionEpoch only on a successful turn (commitTurn runs only
+      // after the prompt settles). Authoritative: persist the epoch (undefined
+      // for "none" clears a previously stored epoch). Non-authoritative:
+      // absent key preserves the existing compactionEpoch. Never committed on
+      // failure because commitTurn is not reached then.
+      ...(input.compactionEpoch?.authoritative === true ? { compactionEpoch: input.compactionEpoch.epoch } : {}),
     }
     if (plan.kind === "delta" && !committed) {
       const mapped = this.sessionMap.get(key)
@@ -1972,6 +1987,7 @@ export class AcpRuntime {
         ...(mapped.pendingPruneSessionIDs !== undefined && mapped.pendingPruneSessionIDs.length > 0
           ? { pendingPruneSessionIDs: [...mapped.pendingPruneSessionIDs] }
           : {}),
+        ...(mapped.compactionEpoch !== undefined ? { compactionEpoch: mapped.compactionEpoch } : {}),
         // Only server names and the signature are persisted: environment
         // values, headers, and URLs never reach plugin storage.
         mcpServers: mcpServers.map((server) => server.name),

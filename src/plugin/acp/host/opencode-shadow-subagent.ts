@@ -166,7 +166,11 @@ export function createOpencodeShadowSubagentBridge(
     patch: { state?: string; childID?: string },
   ): Promise<void> {
     if (sessionApi?.update === undefined) return
-    const metadata: Record<string, unknown> = { source: "subagent", external: "agy" }
+    const metadata: Record<string, unknown> = {
+      source: "subagent",
+      external: "agy",
+      readOnly: true,
+    }
     if (patch.state !== undefined) metadata.state = patch.state
     if (patch.childID !== undefined) metadata.childID = patch.childID
     metadata.agent = entry.agent
@@ -262,7 +266,7 @@ export function createOpencodeShadowSubagentBridge(
       const created = await sessionApi!.create({
         parentID: parentSessionID,
         title,
-        metadata: { source: "subagent", agent: typeName, state: "running", external: "agy" },
+        metadata: { source: "subagent", agent: typeName, state: "running", external: "agy", readOnly: true },
       })
       shadows.set(toolCallId, {
         parentSessionID,
