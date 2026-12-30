@@ -48,17 +48,19 @@ export function mapPermissionRequest(request: AcpPermissionRequest): AcpPermissi
   }
 
   // Edit: tool name first, then tool kind.
-  if (name === "write_file" || name === "edit" || kind === "edit") {
+  if (name === "write_file" || name === "edit" || name === "edit_file" || kind === "edit") {
     return {
       action: "edit",
       resource: argString(["Path", "path"]) ?? name,
     }
   }
 
-  // Bash / command execution: tool name first, then tool kind.
+  // Shell / command execution: tool name first, then tool kind. OpenCode V2
+  // evaluates command execution under the canonical `shell` action (agents
+  // like `explore` deny `*` and allow `shell` explicitly).
   if (name === "run_command" || kind === "execute") {
     return {
-      action: "bash",
+      action: "shell",
       resource: argString(["CommandLine", "commandLine"]) ?? name,
     }
   }
@@ -70,13 +72,21 @@ export function mapPermissionRequest(request: AcpPermissionRequest): AcpPermissi
     return { action: "mcp", resource: `${server}/${tool}` }
   }
 
-  // Web fetch / web search.
+  // Web search: distinct OpenCode V2 action from webfetch.
   if (
-    name === "webfetch" ||
     name === "websearch" ||
-    kind === "webfetch" ||
+    name === "search_web" ||
+    name === "web_search" ||
     kind === "websearch"
   ) {
+    return {
+      action: "websearch",
+      resource: argString(["query", "Query", "Path", "path"]) ?? name,
+    }
+  }
+
+  // Web fetch.
+  if (name === "webfetch" || kind === "webfetch") {
     return { action: "webfetch", resource: argString(["Path", "path", "url"]) ?? name }
   }
 
