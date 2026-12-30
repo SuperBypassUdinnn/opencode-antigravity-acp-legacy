@@ -179,6 +179,7 @@ function buildRuntime(
     verifiedWindowStore: { read(modelId: string): Promise<{ used: number; size: number } | undefined>; write(modelId: string, window: { used: number; size: number }): Promise<void> }
     auxiliaryTools?: { prepare(input: { conn: unknown; sessionId: string; profile: unknown }): Promise<void> } | undefined
     auxGeminiDir?: string
+    auxCliDirName?: string
     deid?: (systemPrompt: string | undefined, contents: GeminiContent[]) => { systemPrompt: string | undefined; contents: GeminiContent[] }
     postTurn?: (sessionId: string, emitUpdate: (update: AcpUpdate) => void) => void
     toolExposure?: {
@@ -213,6 +214,7 @@ function buildRuntime(
     verifiedWindowStore: overrides.verifiedWindowStore,
     auxiliaryTools: overrides.auxiliaryTools,
     auxGeminiDir: overrides.auxGeminiDir,
+    auxCliDirName: overrides.auxCliDirName,
     deid: overrides.deid,
     postTurn: overrides.postTurn,
     toolExposure: overrides.toolExposure,
@@ -2042,9 +2044,12 @@ describe("AcpRuntime auxiliary session isolation", () => {
       const auxSpawn = spawned.find((s) => s.args.includes("--gemini-dir"))
       expect(auxSpawn).toBeDefined()
       expect(auxSpawn!.args).toContain(auxGeminiDir)
+      expect(auxSpawn!.args).toContain("--cli_dir_name")
+      expect(auxSpawn!.args[auxSpawn!.args.indexOf("--cli_dir_name") + 1]).toBe("aux")
       expect(auxSpawn!.env.HOME).toBe(profile.home)
       const primarySpawn = spawned.find((s) => !s.args.includes("--gemini-dir"))
       expect(primarySpawn).toBeDefined()
+      expect(primarySpawn!.args).not.toContain("--cli_dir_name")
       expect(primarySpawn!.env.HOME).toBe(profile.home)
       expect(primarySpawn).not.toBe(auxSpawn)
     } finally {
@@ -2129,9 +2134,12 @@ describe("AcpRuntime auxiliary tool guard", () => {
     }
   })
 
-  it("writes the deny-all settings to the aux gemini dir before the aux prompt and re-verifies after tampering", async () => {
+  it("writes the deny-all settings to the aux cli_dir_name subdir before the aux prompt and re-verifies after tampering", async () => {
     const auxGeminiDir = mkdtempSync(join(tmpdir(), "agy-acp-aux-"))
-    const settingsPath = join(auxGeminiDir, "antigravity-cli", "settings.json")
+    const settingsPath = join(auxGeminiDir, "antigravity-cli", "aux", "settings.json")
+    const primarySettingsPath = join(auxGeminiDir, "antigravity-cli", "settings.json")
+    mkdirSync(join(auxGeminiDir, "antigravity-cli"), { recursive: true })
+    writeFileSync(primarySettingsPath, "{\"primary\":true}\n")
     const guard = createAuxiliaryToolGuard({ onDiagnostic: () => undefined, auxGeminiDir })
     const spawns: Array<{ args: string[] }> = []
     const holds: FakeAgy[] = []
@@ -2160,16 +2168,20 @@ describe("AcpRuntime auxiliary tool guard", () => {
       // window after prepare ran and before/while the prompt is in flight.
       const handle = await runtime.startTurn({ key: auxKey("title"), modelId: modelA, contents, profile }, sink)
       const hold = holds[0]!
-      // The aux connection was spawned with --gemini-dir pointing at the aux dir
-      // that the guard seeds.
+      // The aux connection was spawned with --gemini-dir and --cli_dir_name aux
+      // pointing at the subdir that the guard seeds.
       const auxSpawn = spawns[spawns.length - 1]!
       expect(auxSpawn.args).toContain("--gemini-dir")
       expect(auxSpawn.args).toContain(auxGeminiDir)
-      // prepare runs before conn.prompt: the deny-all settings file is seeded.
+      expect(auxSpawn.args).toContain("--cli_dir_name")
+      expect(auxSpawn.args[auxSpawn.args.indexOf("--cli_dir_name") + 1]).toBe("aux")
+      // prepare runs before conn.prompt: the deny-all settings file is seeded
+      // and the primary settings.json is untouched.
       expect(existsSync(settingsPath)).toBe(true)
       expect(JSON.parse(readFileSync(settingsPath, "utf8"))).toEqual({
         permissions: { deny: [...AUX_PERMISSIONS_DENY] },
       })
+      expect(readFileSync(primarySettingsPath, "utf8")).toBe("{\"primary\":true}\n")
       // Tampering between prompts is re-corrected on the next aux turn.
       writeFileSync(settingsPath, JSON.stringify({ permissions: { allow: ["command(*)"] } }))
       hold.releasePrompt()
@@ -2178,6 +2190,27 @@ describe("AcpRuntime auxiliary tool guard", () => {
       expect(JSON.parse(readFileSync(settingsPath, "utf8"))).toEqual({
         permissions: { deny: [...AUX_PERMISSIONS_DENY] },
       })
+    } finally {
+      await runtime.dispose()
+      rmSync(auxGeminiDir, { recursive: true, force: true })
+    }
+  })
+
+  it("forwards a custom auxCliDirName to the auxiliary child spawn", async () => {
+    const auxGeminiDir = mkdtempSync(join(tmpdir(), "agy-acp-aux-custom-"))
+    const { spawned, spawnProcess } = spawnRecorder()
+    const runtime = buildRuntime(createFakeAgy("pong"), {
+      spawnProcess,
+      auxGeminiDir,
+      auxCliDirName: "aux-custom",
+    })
+    const sink = { onUpdate: (update: AcpUpdate): void => {} }
+    try {
+      await (await runtime.startTurn({ key: auxKey("title"), modelId: modelA, contents, profile }, sink)).done
+      expect(spawned).toHaveLength(1)
+      const args = spawned[0]!.args
+      expect(args).toContain("--cli_dir_name")
+      expect(args[args.indexOf("--cli_dir_name") + 1]).toBe("aux-custom")
     } finally {
       await runtime.dispose()
       rmSync(auxGeminiDir, { recursive: true, force: true })

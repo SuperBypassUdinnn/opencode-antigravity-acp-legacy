@@ -92,7 +92,7 @@ credential files. `opencode auth login google` remains owned by OpenCode core; a
 owns its own sign-in through `agy login`. No token, account identifier, or
 credential backup content is logged by the plugin.
 
-## Named profiles: sign in twice (primary and auxiliary)
+## Named profiles: single-stage login
 
 agy resolves its state and OAuth credentials under the directory given by
 `--gemini-dir` (which also redirects credential lookup; agy offers no separate
@@ -102,12 +102,16 @@ profile works out of the box with its own sign-in.
 
 Consequences when upgrading an existing named profile:
 
-- Sign in again through the dashboard (`/antigravity` -> Profiles -> Login).
-  The login runs twice: once for the profile's primary HOME and once for its
-  auxiliary home (`<profile.home>/aux-home`), which backs the auxiliary
-  title/compaction/generate connection. Both sign-ins use the same Google
-  account; the auxiliary one can be skipped later via the same Login action if
-  it is ever missing.
+- Sign in once through the dashboard (`/antigravity` -> Profiles -> Login).
+  Auxiliary connections (`title`, `generate`, and fallback/override
+  `compaction`) pass `--cli_dir_name aux` so they share that single primary
+  login while isolating deny-all settings under
+  `<profile.home>/.gemini/antigravity-cli/aux/settings.json` (no second
+  `aux-home` sign-in is required). Legacy `<profile.home>/aux-home`
+  directories are left untouched at runtime and removed only when deleting the
+  profile with `deleteHome: true`.
+- Re-running Login on an already-signed-in profile prompts to overwrite the
+  existing credentials without deleting them first.
 - agy conversation state from the previous layout does not migrate; the first
   turn after the sign-in starts a fresh agy session. OpenCode-side transcripts
   are unaffected.

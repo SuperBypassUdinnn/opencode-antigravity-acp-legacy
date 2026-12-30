@@ -13,9 +13,11 @@
  * persistent, owner-authenticated HOME (you run `agy login` inside it; the
  * harness never copies credentials). The harness then creates the `live`
  * profile, aligns acp_gemini_dir to <home>/.gemini, and forces
- * acp_mcp_scope=inherit (managed scope ignores acp_gemini_dir). Named
- * profiles sign in twice: primary in the profile HOME plus aux under
- * <home>/aux-home/.gemini (each stage skips when already signed in).
+ * acp_mcp_scope=inherit (managed scope ignores acp_gemini_dir). A single
+ * primary login under the profile HOME authorizes both primary and auxiliary
+ * turns; auxiliary children run with `--cli_dir_name aux` and deny-all
+ * settings under `<home>/.gemini/antigravity-cli/aux/settings.json` (no
+ * `aux-home` second login is required).
  * KEEP_ACP_INTEGRATION_FIXTURE=1 keeps the fixture config dir;
  * ACP_INTEGRATION_AGY overrides the agy binary (default /usr/bin/agy);
  * OPENCODE_BIN overrides the opencode binary.

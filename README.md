@@ -129,13 +129,17 @@ status, profiles, quota, settings, doctor, migrate.
   removed and preserved keys; refuses on invalid JSON and never writes the project
   file.
 
-Login runs in two stages under the profile environment: the primary
-`agy login --no-browser` inside the profile home, then the auxiliary login under
-`<profile home>/aux-home/.gemini` (required for auxiliary RPC sessions). Each
-stage skips when already signed in and uses bounded output capture, sign-in URL
-extraction, pasted-code completion, and `agy login --status` verification. A
-failed or cancelled login never deletes the profile home; home removal happens
-only on explicit profile deletion. The manual command
+Login runs in a single stage under the profile environment using
+`agy login --no-browser`. Auxiliary connections (`title`, `generate`, and
+fallback/override `compaction`) pass `--cli_dir_name aux` so they share that
+single primary login while isolating deny-all settings under
+`<profile home>/.gemini/antigravity-cli/aux/settings.json` (no second
+`aux-home` sign-in is required). Re-running Login on an already-signed-in
+profile prompts to overwrite existing credentials without deleting them first;
+cancelling leaves the existing login intact. Login uses bounded output capture,
+sign-in URL extraction, pasted-code completion, and `agy login --status`
+verification. A failed or cancelled login never deletes the profile home; home
+removal happens only on explicit profile deletion. The manual command
 `HOME=<profile home> agy login --no-browser` remains the degraded fallback.
 
 A profile benched by a TOS, verification, or license notice stops without automatic

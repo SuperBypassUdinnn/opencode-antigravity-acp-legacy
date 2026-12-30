@@ -477,6 +477,23 @@ export const AntigravityV2Plugin = Plugin.define({
         hasLiveRuntime: (profileID: string) => activeManager.hasLiveRuntime(profileID),
         hasLiveTurn: (profileID: string) => activeManager.hasLiveTurn(profileID),
       },
+      parentSessionID: async (sessionID: string) => {
+        const getSession = (ctx.session as
+          | { get?: (input: { sessionID: string }) => Promise<{ parentID?: string }> }
+          | undefined)?.get
+        if (typeof getSession !== "function") return undefined
+        try {
+          const session = await getSession.call(ctx.session, { sessionID })
+          const parentID = session?.parentID
+          return typeof parentID === "string" && parentID.length > 0 ? parentID : undefined
+        } catch (error) {
+          onDiagnostic("debug", "ACP: failed to resolve parent session id", {
+            openCodeSessionID: sessionID,
+            error: error instanceof Error ? error.message : String(error),
+          })
+          return undefined
+        }
+      },
       onDiagnostic: (message: string) => log.debug(message),
     })
     const healthService = new ProfileHealthService({

@@ -8,7 +8,7 @@ import { join } from "node:path"
 import { tmpdir } from "node:os"
 import type { CommandResult, CommandRunInput } from "./command-runner"
 import type { ProfileInfo } from "./service"
-import { createAgyAuthService, type AgyAuthService } from "./auth"
+import { createAgyAuthService, parseSignedInEmail, type AgyAuthService } from "./auth"
 
 const roots: string[] = []
 afterEach(() => {
@@ -29,6 +29,8 @@ function profile(home: string, builtin = false): ProfileInfo {
 function makeDeps(overrides: {
   run?: NonNullable<Parameters<typeof createAgyAuthService>[0]["run"]>
   getProfile?: (profileID: string) => Promise<ProfileInfo>
+  now?: () => number
+  statusCacheTtlMs?: number
 } = {}): { deps: Parameters<typeof createAgyAuthService>[0]; runCalls: Array<{ command: string; args: string[]; env: NodeJS.ProcessEnv }> } {
   const runCalls: Array<{ command: string; args: string[]; env: NodeJS.ProcessEnv }> = []
   const defaultRun: Parameters<typeof createAgyAuthService>[0]["run"] = async (input: CommandRunInput): Promise<CommandResult> => {
@@ -42,6 +44,8 @@ function makeDeps(overrides: {
     getProfile: overrides.getProfile ?? (async () => profile(makeRoot())),
     run,
     agyPath: "agy",
+    ...(overrides.now ? { now: overrides.now } : {}),
+    ...(overrides.statusCacheTtlMs !== undefined ? { statusCacheTtlMs: overrides.statusCacheTtlMs } : {}),
   }
   return { deps, runCalls }
 }
@@ -80,6 +84,140 @@ describe("AgyAuthService.status", () => {
     const serialized = JSON.stringify(result)
     expect(serialized).not.toContain("abc-123-secret")
     expect(serialized).not.toContain("token=")
+  })
+
+  it("parses Signed in as email into accountEmail without logging it", async () => {
+    const home = makeRoot()
+    const logSpy = vi.spyOn(console, "log").mockImplementation(() => undefined)
+    const infoSpy = vi.spyOn(console, "info").mockImplementation(() => undefined)
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => undefined)
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => undefined)
+    try {
+      const run = vi.fn(async (): Promise<CommandResult> => ({
+        code: 0,
+        stdout: "Signed in as user@example.com (Google OAuth).\n",
+        stderr: "",
+      }))
+      const { deps } = makeDeps({ getProfile: async () => profile(home), run })
+      const service: AgyAuthService = createAgyAuthService(deps)
+      const result = await service.status("alpha")
+      expect(result).toEqual({
+        signedIn: true,
+        message: "signed in",
+        accountEmail: "user@example.com",
+      })
+      for (const spy of [logSpy, infoSpy, warnSpy, errorSpy]) {
+        const flattened = spy.mock.calls.flat().map(String).join(" ")
+        expect(flattened).not.toContain("user@example.com")
+      }
+    } finally {
+      logSpy.mockRestore()
+      infoSpy.mockRestore()
+      warnSpy.mockRestore()
+      errorSpy.mockRestore()
+    }
+  })
+
+  it("omits accountEmail when signed out or status output is unrecognized", async () => {
+    const home = makeRoot()
+    const signedOutRun = vi.fn(async (): Promise<CommandResult> => ({
+      code: 1,
+      stdout: "Signed in as user@example.com (Google OAuth).",
+      stderr: "",
+    }))
+    const unrecognizedRun = vi.fn(async (): Promise<CommandResult> => ({
+      code: 0,
+      stdout: "authenticated ok",
+      stderr: "",
+    }))
+    const signedOut = createAgyAuthService(makeDeps({ getProfile: async () => profile(home), run: signedOutRun }).deps)
+    const unrecognized = createAgyAuthService(makeDeps({ getProfile: async () => profile(home), run: unrecognizedRun }).deps)
+
+    const outResult = await signedOut.status("alpha")
+    expect(outResult.signedIn).toBe(false)
+    expect(outResult.accountEmail).toBeUndefined()
+    expect("accountEmail" in outResult).toBe(false)
+
+    const unknownResult = await unrecognized.status("alpha")
+    expect(unknownResult.signedIn).toBe(true)
+    expect(unknownResult.accountEmail).toBeUndefined()
+    expect("accountEmail" in unknownResult).toBe(false)
+  })
+
+  it("returns cached status within 30s without re-spawning agy login --status", async () => {
+    const home = makeRoot()
+    let clock = 1_000
+    const run = vi.fn(async (): Promise<CommandResult> => ({
+      code: 0,
+      stdout: "Signed in as cached@example.com (Google OAuth).",
+      stderr: "",
+    }))
+    const { deps, runCalls } = makeDeps({
+      getProfile: async () => profile(home),
+      run,
+      now: () => clock,
+    })
+    const service = createAgyAuthService(deps)
+
+    const first = await service.status("alpha")
+    clock += 29_999
+    const second = await service.status("alpha")
+
+    expect(first).toEqual(second)
+    expect(runCalls).toHaveLength(1)
+  })
+
+  it("bypasses cache on force, after TTL expires, and after invalidate", async () => {
+    const home = makeRoot()
+    let clock = 1_000
+    let callNum = 0
+    const run = vi.fn(async (): Promise<CommandResult> => {
+      callNum += 1
+      return {
+        code: 0,
+        stdout: `Signed in as user${callNum}@example.com (Google OAuth).`,
+        stderr: "",
+      }
+    })
+    const { deps, runCalls } = makeDeps({
+      getProfile: async () => profile(home),
+      run,
+      now: () => clock,
+      statusCacheTtlMs: 30_000,
+    })
+    const service = createAgyAuthService(deps)
+
+    expect((await service.status("alpha")).accountEmail).toBe("user1@example.com")
+    expect(runCalls).toHaveLength(1)
+
+    // force bypasses cache
+    expect((await service.status("alpha", { force: true })).accountEmail).toBe("user2@example.com")
+    expect(runCalls).toHaveLength(2)
+
+    // TTL expiry refreshes cache
+    clock += 30_000
+    expect((await service.status("alpha")).accountEmail).toBe("user3@example.com")
+    expect(runCalls).toHaveLength(3)
+
+    // invalidate(profileID) clears just that profile
+    service.invalidate("alpha")
+    expect((await service.status("alpha")).accountEmail).toBe("user4@example.com")
+    expect(runCalls).toHaveLength(4)
+
+    // invalidate() with no args clears all cached profiles
+    service.invalidate()
+    expect((await service.status("alpha")).accountEmail).toBe("user5@example.com")
+    expect(runCalls).toHaveLength(5)
+  })
+})
+
+describe("parseSignedInEmail", () => {
+  it("extracts email from Signed in as output and ignores unrecognized text", () => {
+    expect(parseSignedInEmail("Signed in as user@example.com (Google OAuth).")).toBe("user@example.com")
+    expect(parseSignedInEmail("Signed in as alice+dev@corp.org.")).toBe("alice+dev@corp.org")
+    expect(parseSignedInEmail("Not signed in")).toBeUndefined()
+    expect(parseSignedInEmail("Signed in as not-an-email")).toBeUndefined()
+    expect(parseSignedInEmail("")).toBeUndefined()
   })
 })
 
@@ -149,5 +287,45 @@ describe("AgyAuthService.login", () => {
     const defaultEnv = defaultRunCalls[0]!.env
     expect(namedEnv.AGY_CLI_FORCE_FILE_TOKEN_STORAGE).toBe("true")
     expect(defaultEnv.AGY_CLI_FORCE_FILE_TOKEN_STORAGE).toBeUndefined()
+  })
+
+  it("invalidates cached status in finally even if a concurrent status check cached signedIn false mid-login", async () => {
+    const home = makeRoot()
+    let releaseLogin: (() => void) | undefined
+    let statusCalls = 0
+    const run = vi.fn(async (input: CommandRunInput): Promise<CommandResult> => {
+      if (input.args[0] === "login" && input.args.length === 1) {
+        await new Promise<void>((resolve) => {
+          releaseLogin = resolve
+        })
+        return { code: 0, stdout: "", stderr: "" }
+      }
+      statusCalls += 1
+      if (statusCalls === 1) {
+        return { code: 1, stdout: "", stderr: "not signed in" }
+      }
+      return { code: 0, stdout: "Signed in as fresh@example.com (Google OAuth).", stderr: "" }
+    })
+    const { deps } = makeDeps({ getProfile: async () => profile(home), run })
+    const service = createAgyAuthService(deps)
+
+    const loginPromise = service.login("alpha")
+    await Promise.resolve()
+    // Simulate a concurrent status() probe caching { signedIn: false } while login is in flight.
+    const midLoginStatus = await service.status("alpha")
+    expect(midLoginStatus.signedIn).toBe(false)
+
+    releaseLogin?.()
+    const loginResult = await loginPromise
+    expect(loginResult.ok).toBe(true)
+
+    // The finally block must have cleared the stale signedIn: false cache entry.
+    const afterLogin = await service.status("alpha")
+    expect(afterLogin).toEqual({
+      signedIn: true,
+      message: "signed in",
+      accountEmail: "fresh@example.com",
+    })
+    expect(statusCalls).toBe(3)
   })
 })

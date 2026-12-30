@@ -3,11 +3,11 @@
 // Key Components: createAuxiliaryToolGuard, AUX_PERMISSIONS_DENY, settings.json writes, profile-home dir derivation.
 
 import { afterEach, describe, expect, it } from "vitest"
-import { mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync } from "node:fs"
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { tmpdir } from "node:os"
 import type { AcpConnection } from "./connection"
-import { createAuxiliaryToolGuard } from "./aux-guard"
+import { AUX_PERMISSIONS_DENY, createAuxiliaryToolGuard } from "./aux-guard"
 
 const profile = {
   id: "alpha",
@@ -32,21 +32,29 @@ describe("AuxiliaryToolGuard (S7 tool-free enforcement)", () => {
     dirs = []
   })
 
-  it("writes the deny-all permissions settings into the auxiliary gemini dir", async () => {
+  it("writes the deny-all permissions settings (mode 0600) into antigravity-cli/aux/settings.json", async () => {
     const dir = tempDir()
     dirs.push(dir)
+    const primaryDir = join(dir, "antigravity-cli")
+    mkdirSync(primaryDir, { recursive: true })
+    const primarySettings = join(primaryDir, "settings.json")
+    const primaryContent = JSON.stringify({ permissions: { allow: ["command(*)"] } }) + "\n"
+    writeFileSync(primarySettings, primaryContent)
+
     const guard = createAuxiliaryToolGuard({ onDiagnostic: () => undefined, auxGeminiDir: dir })
     await guard.prepare({ conn, sessionId: "agy-1", profile })
 
-    const settings = join(dir, "antigravity-cli", "settings.json")
+    const settings = join(dir, "antigravity-cli", "aux", "settings.json")
     expect(existsSync(settings)).toBe(true)
-    const content = readFileSync(settings, "utf8")
-    const parsed = JSON.parse(content)
+    expect(statSync(settings).mode & 0o777).toBe(0o600)
+    const parsed = JSON.parse(readFileSync(settings, "utf8"))
+    expect(AUX_PERMISSIONS_DENY).toContain("mcp(*)")
     expect(parsed).toEqual({
       permissions: {
-        deny: ["command(*)", "read_file(*)", "write_file(*)", "read_url(*)", "execute_url(*)", "mcp(*)"],
+        deny: [...AUX_PERMISSIONS_DENY],
       },
     })
+    expect(readFileSync(primarySettings, "utf8")).toBe(primaryContent)
   })
 
   it("is idempotent: re-preparing leaves the settings unchanged", async () => {
@@ -54,38 +62,62 @@ describe("AuxiliaryToolGuard (S7 tool-free enforcement)", () => {
     dirs.push(dir)
     const guard = createAuxiliaryToolGuard({ onDiagnostic: () => undefined, auxGeminiDir: dir })
     await guard.prepare({ conn, sessionId: "agy-1", profile })
-    const first = readFileSync(join(dir, "antigravity-cli", "settings.json"), "utf8")
+    const settings = join(dir, "antigravity-cli", "aux", "settings.json")
+    const first = readFileSync(settings, "utf8")
     await guard.prepare({ conn, sessionId: "agy-2", profile })
-    const second = readFileSync(join(dir, "antigravity-cli", "settings.json"), "utf8")
+    const second = readFileSync(settings, "utf8")
     expect(second).toBe(first)
   })
 
-  it("re-writes the settings when the gemini dir is recreated or tampered", async () => {
+  it("re-writes the settings when the aux settings dir is recreated or tampered", async () => {
     const dir = tempDir()
     dirs.push(dir)
     const guard = createAuxiliaryToolGuard({ onDiagnostic: () => undefined, auxGeminiDir: dir })
     await guard.prepare({ conn, sessionId: "agy-1", profile })
-    const settingsPath = join(dir, "antigravity-cli", "settings.json")
+    const settingsPath = join(dir, "antigravity-cli", "aux", "settings.json")
     writeFileSync(settingsPath, "{ \"permissions\": { \"allow\": [\"command(*)\"] } }")
     await guard.prepare({ conn, sessionId: "agy-1", profile })
     const parsed = JSON.parse(readFileSync(settingsPath, "utf8"))
     expect(parsed).toEqual({
       permissions: {
-        deny: ["command(*)", "read_file(*)", "write_file(*)", "read_url(*)", "execute_url(*)", "mcp(*)"],
+        deny: [...AUX_PERMISSIONS_DENY],
       },
     })
   })
 
-  it("derives the auxiliary gemini dir from the profile home when none is overridden", async () => {
+  it("supports overriding auxCliDirName", async () => {
     const dir = tempDir()
     dirs.push(dir)
-    const guard = createAuxiliaryToolGuard({ onDiagnostic: () => undefined })
-    // No auxGeminiDir: the dir is derived from profile.home as
-    // <profile.home>/aux-home/.gemini.
-    await guard.prepare({ conn, sessionId: "agy-1", profile: { ...profile, home: dir } })
-    const settings = join(dir, "aux-home", ".gemini", "antigravity-cli", "settings.json")
+    const guard = createAuxiliaryToolGuard({
+      onDiagnostic: () => undefined,
+      auxGeminiDir: dir,
+      auxCliDirName: "aux-custom",
+    })
+    await guard.prepare({ conn, sessionId: "agy-1", profile })
+    const settings = join(dir, "antigravity-cli", "aux-custom", "settings.json")
     expect(existsSync(settings)).toBe(true)
+    expect(existsSync(join(dir, "antigravity-cli", "aux", "settings.json"))).toBe(false)
+    expect(JSON.parse(readFileSync(settings, "utf8"))).toEqual({
+      permissions: { deny: [...AUX_PERMISSIONS_DENY] },
+    })
+  })
+
+  it("derives the auxiliary gemini dir from <profile.home>/.gemini when none is overridden", async () => {
+    const dir = tempDir()
+    dirs.push(dir)
+    const primaryDir = join(dir, ".gemini", "antigravity-cli")
+    mkdirSync(primaryDir, { recursive: true })
+    const primarySettings = join(primaryDir, "settings.json")
+    writeFileSync(primarySettings, "{\"primary\":true}\n")
+
+    const guard = createAuxiliaryToolGuard({ onDiagnostic: () => undefined })
+    await guard.prepare({ conn, sessionId: "agy-1", profile: { ...profile, home: dir } })
+    const settings = join(dir, ".gemini", "antigravity-cli", "aux", "settings.json")
+    expect(existsSync(settings)).toBe(true)
+    expect(existsSync(join(dir, "aux-home"))).toBe(false)
+    expect(readFileSync(primarySettings, "utf8")).toBe("{\"primary\":true}\n")
     const parsed = JSON.parse(readFileSync(settings, "utf8"))
     expect(parsed.permissions.deny).toContain("command(*)")
+    expect(parsed.permissions.deny).toContain("mcp(*)")
   })
 })

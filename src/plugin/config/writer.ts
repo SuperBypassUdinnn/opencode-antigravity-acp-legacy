@@ -240,7 +240,11 @@ export async function writeUserConfig(input: {
       }
     }
     for (const [key, value] of Object.entries(updates)) {
-      merged[key] = value
+      if (value === null || value === undefined) {
+        delete merged[key]
+      } else {
+        merged[key] = value
+      }
     }
 
     const removedKeys: string[] = []

@@ -100,7 +100,7 @@ function extractStructuredBuckets(parsed: unknown): QuotaBucket[] {
             : undefined
       const remaining_fraction = b.remaining_fraction
       const remainingPercent =
-        typeof remaining_fraction === "number" ? Math.round(remaining_fraction * 100) : undefined
+        typeof remaining_fraction === "number" ? Math.round(remaining_fraction * 10_000) / 100 : undefined
       const resetsAt = typeof b.reset_time === "string" ? b.reset_time : undefined
       const window = typeof b.window === "string" ? b.window : undefined
       buckets.push({ label: label ?? "bucket", group: groupName, window, remainingPercent, resetsAt })
@@ -128,7 +128,7 @@ function parseTextBuckets(text: string): QuotaBucket[] {
     const match = line.match(TEXT_BUCKET)
     if (!match) continue
     const label = (match[1] ?? "bucket").trim()
-    const remainingPercent = Math.round(Number(match[2] ?? "0"))
+    const remainingPercent = Math.round(Number(match[2] ?? "0") * 100) / 100
     const resetsAt = match[3] ?? undefined
     buckets.push({ label, remainingPercent, resetsAt })
   }

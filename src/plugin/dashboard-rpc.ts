@@ -1,5 +1,5 @@
-// Purpose: Defines the antigravity.dashboard RPC (status, profiles, login, quota, settings, doctor) and registers handlers routing to backing services while never leaking tokens, identity, or backup contents.
-// Data & Logic Flow: registerDashboardRpc wires methods to profiles/list/create/delete, router.selectSessionProfile, health, quota, auth, settings, and doctor; login stages hold one agy login child per stage/profile in pendingLogins and paste the code into the same child on complete, with timeouts and no respawn after expiry.
+// Purpose: Defines the antigravity.dashboard RPC (status, profiles, single-stage login, quota, settings, doctor) and registers handlers routing to backing services while never leaking tokens, raw stderr, or backup contents.
+// Data & Logic Flow: registerDashboardRpc wires methods to profiles/list/create/delete, router.selectSessionProfile, health, quota, auth (with TTL cache invalidation on mutations), settings, and doctor; login holds one agy login child per profile in pendingLogins and pastes the code into the same child on complete, with force overwrite, timeouts, and no respawn after expiry.
 // Key Components: AntigravityDashboardRpc, registerDashboardRpc, DashboardRpcServices, PendingLogin, pendingLogins, startAgyLogin, loginFailure
 
 /**
@@ -7,25 +7,25 @@
  *
  * Every method routes to its backing service with parsed input and returns an
  * error-shaped output that preserves messages without ever including tokens,
- * raw login identity, or backup contents. Refusals from the profile router
- * (replay-required / profile-not-found) pass through unchanged; there is no
- * silent fallback.
+ * raw stderr, or backup contents. `accountEmail` is returned only as an
+ * ephemeral in-memory field for TUI display and is never logged or persisted.
+ * Refusals from the profile router (replay-required / profile-not-found /
+ * profile-benched) pass through unchanged; there is no silent fallback.
  *
- * `profileLoginPrimaryStart` / `profileLoginPrimaryComplete` run the primary
- * sign-in stage under the profile's own HOME: `agy login --no-browser` with
- * bounded output capture, sign-in URL extraction, pasted-code completion, and
- * `auth.status` verification. `profileLoginAuxiliaryStart` /
- * `profileLoginAuxiliaryComplete` run the auxiliary stage under the profile's
- * `aux-home` (created via `ensureAuxHome`) with `AGY_CLI_DISABLE_AUTO_UPDATE`,
- * sign-in URL extraction, pasted-code completion, and `auxLoginStatus`
- * verification. `loginFailure` builds `{ ok: false, message, manualCommand,
- * url? }` without inspecting ownership or removing any home.
+ * `profileLoginStart` / `profileLoginComplete` run the single-stage sign-in
+ * flow under the profile's own HOME: `agy login --no-browser` with bounded
+ * output capture, sign-in URL extraction, pasted-code completion, and forced
+ * `auth.status` verification after invalidating the cache. Passing `force: true`
+ * to `profileLoginStart` bypasses the `alreadySignedIn` short-circuit so a new
+ * authorization code can overwrite existing credentials without deleting them
+ * first. `loginFailure` builds `{ ok: false, message, manualCommand, url? }`
+ * without inspecting ownership or removing any home.
  *
  * Start keeps the spawned `agy login --no-browser` child alive after
  * capturing the sign-in URL, and complete pastes the authorization code into
  * that same child's stdin. A fresh process can never exchange a code printed
- * by a different process, so one child per stage/profile ("<stage>:<profileID>")
- * is held in `pendingLogins` until completion or failure.
+ * by a different process, so one child per profile is held in `pendingLogins`
+ * until completion or failure.
  */
 
 import { spawn, type ChildProcess } from "node:child_process"
@@ -35,26 +35,22 @@ import { Rpc } from "@opencode/schema/rpc"
 import type { RpcHandlers } from "@opencode/plugin/promise/rpc"
 
 import type { DoctorReport } from "./doctor"
-import type { ProfileHealthService } from "./profiles/health"
+import type { BenchRecord, ProfileHealthService } from "./profiles/health"
 import type { ProfileInfo } from "./profiles/service"
-import type { ProfileRequestRouter, ProfileSelectResult } from "./profiles/router"
+import type { ProfileRequestRouter } from "./profiles/router"
 import type { QuotaService } from "./profiles/quota"
 import type { AgyAuthService } from "./profiles/auth"
 import type { SettingsService, SaveResult, MigrateResult } from "./settings-service"
 import { buildProfileEnvironment, S1_BLOCKED_ENV_VARIABLES } from "./profiles/dotfiles"
-import { ensureAuxHome } from "./profiles/home"
-import { runCommand, type CommandResult } from "./profiles/command-runner"
 
 const LOGIN_OUTPUT_CAP = 64 * 1024
 const LOGIN_START_TIMEOUT_MS = 30_000
 const LOGIN_COMPLETION_TIMEOUT_MS = 120_000
-const LOGIN_STATUS_TIMEOUT_MS = 60_000
 
 // Matches a sign-in URL emitted by `agy login --no-browser` on stdout or stderr.
 const SIGN_IN_URL = /https?:\/\/[^\s]+/
 
-// One live `agy login --no-browser` child per login stage/profile, keyed by
-// "<stage>:<profileID>" (for example "primary:work" and "auxiliary:work").
+// One live `agy login --no-browser` child per profile, keyed by profileID.
 // Start keeps the child alive after capturing the URL; complete writes the
 // code into that same child's stdin. `exit` resolves when the child exits.
 interface PendingLogin {
@@ -63,15 +59,17 @@ interface PendingLogin {
 }
 const pendingLogins = new Map<string, PendingLogin>()
 
-function loginKey(stage: "primary" | "auxiliary", profileID: string): string {
-  return `${stage}:${profileID}`
-}
-
 function removePendingLogin(key: string, pending: PendingLogin): void {
   if (pendingLogins.get(key) !== pending) return
   pendingLogins.delete(key)
   pending.child.kill()
 }
+
+const Bench = z.object({
+  kind: z.enum(["tos_disabled", "verification_required", "license_required"]),
+  message: z.string(),
+  appealUrl: z.string().optional(),
+})
 
 const Profile = z.object({
   id: z.string(),
@@ -79,12 +77,8 @@ const Profile = z.object({
   builtin: z.boolean(),
   ownership: z.enum(["builtin", "plugin", "user"]),
   currentDefault: z.boolean(),
-})
-
-const Bench = z.object({
-  kind: z.enum(["tos_disabled", "verification_required", "license_required"]),
-  message: z.string(),
-  appealUrl: z.string().optional(),
+  bench: Bench.optional(),
+  accountEmail: z.string().optional(),
 })
 
 export const AntigravityDashboardRpc = Rpc.define({
@@ -94,11 +88,18 @@ export const AntigravityDashboardRpc = Rpc.define({
     status: {
       // An empty session id is meaningless: the schema rejects it (contract
       // C-17) so callers cannot silently resolve the default profile with "".
-      input: z.object({ sessionID: z.string().min(1).optional() }),
+      input: z.object({
+        sessionID: z.string().min(1).optional(),
+        force: z.boolean().optional(),
+      }),
       output: z.object({
         activeProfile: Profile.optional(),
         defaultProfile: Profile,
-        login: z.object({ signedIn: z.boolean(), message: z.string() }),
+        login: z.object({
+          signedIn: z.boolean(),
+          message: z.string(),
+          accountEmail: z.string().optional(),
+        }),
         bench: Bench.optional(),
       }),
     },
@@ -144,47 +145,40 @@ export const AntigravityDashboardRpc = Rpc.define({
       input: z.object({ profileID: z.string() }),
       output: z.object({ ok: z.boolean() }),
     },
-    profileLoginPrimaryStart: {
-      input: z.object({ profileID: z.string() }),
+    profileLoginStart: {
+      input: z.object({
+        profileID: z.string(),
+        force: z.boolean().optional(),
+      }),
       output: z.object({
         ok: z.boolean(),
         message: z.string(),
         alreadySignedIn: z.boolean().optional(),
+        accountEmail: z.string().optional(),
         manualCommand: z.string().optional(),
         url: z.string().optional(),
       }),
     },
-    profileLoginPrimaryComplete: {
+    profileLoginComplete: {
       input: z.object({ profileID: z.string(), code: z.string().min(1) }),
       output: z.object({
         ok: z.boolean(),
         message: z.string(),
         alreadySignedIn: z.boolean().optional(),
-        manualCommand: z.string().optional(),
-      }),
-    },
-    profileLoginAuxiliaryStart: {
-      input: z.object({ profileID: z.string() }),
-      output: z.object({
-        ok: z.boolean(),
-        message: z.string(),
-        alreadySignedIn: z.boolean().optional(),
-        manualCommand: z.string().optional(),
-        url: z.string().optional(),
-      }),
-    },
-    profileLoginAuxiliaryComplete: {
-      input: z.object({ profileID: z.string(), code: z.string().min(1) }),
-      output: z.object({
-        ok: z.boolean(),
-        message: z.string(),
-        alreadySignedIn: z.boolean().optional(),
+        accountEmail: z.string().optional(),
         manualCommand: z.string().optional(),
       }),
     },
     profileLoginStatus: {
-      input: z.object({ profileID: z.string() }),
-      output: z.object({ signedIn: z.boolean(), message: z.string() }),
+      input: z.object({
+        profileID: z.string(),
+        force: z.boolean().optional(),
+      }),
+      output: z.object({
+        signedIn: z.boolean(),
+        message: z.string(),
+        accountEmail: z.string().optional(),
+      }),
     },
     quotaGet: {
       input: z.object({ profileID: z.string(), force: z.boolean().optional() }),
@@ -275,21 +269,34 @@ export function registerDashboardRpc(
       const defaultProfile = list.find((p) => p.id === "default")
       if (defaultProfile === undefined) throw new Error("the built-in default profile is not available")
       const activeProfile = input.sessionID !== undefined ? await profiles.resolveForSession(input.sessionID) : defaultProfile
-      const login = await auth.status(defaultProfile.id)
+      const login = input.force === true
+        ? await auth.status(defaultProfile.id, { force: true })
+        : await auth.status(defaultProfile.id)
       const bench = activeProfile.id !== defaultProfile.id ? await health.get(activeProfile.id) : undefined
       return {
         activeProfile: activeProfile.id === "default" ? undefined : pickProfile(activeProfile),
         defaultProfile: pickProfile(defaultProfile),
-        login: { signedIn: login.signedIn, message: login.message },
-        ...(bench === undefined
-          ? {}
-          : { bench: { kind: bench.kind, message: bench.message, ...(bench.appealUrl !== undefined ? { appealUrl: bench.appealUrl } : {}) } }),
+        login: {
+          signedIn: login.signedIn,
+          message: login.message,
+          ...(login.accountEmail !== undefined ? { accountEmail: login.accountEmail } : {}),
+        },
+        ...(bench === undefined ? {} : { bench: shapeBench(bench) }),
       }
     },
 
     profiles: async () => {
       const list = await profiles.list()
-      return { profiles: list.map(pickProfile) }
+      const enriched = await Promise.all(
+        list.map(async (profile) => {
+          const [bench, authStatus] = await Promise.all([
+            health.get(profile.id),
+            readCachedAuthStatus(auth, profile.id),
+          ])
+          return pickProfile(profile, bench, authStatus?.accountEmail)
+        }),
+      )
+      return { profiles: enriched }
     },
 
     profileCreate: async (input) => {
@@ -309,34 +316,42 @@ export function registerDashboardRpc(
 
     profileDelete: async (input) => {
       const result = await profiles.deleteProfile(input.profileID, { deleteHome: input.deleteHome })
+      auth.invalidate(input.profileID)
       return { deleted: true, clearedSessions: result.clearedSessions, homeStatus: result.homeStatus }
     },
 
     profileRetryAfterReview: async (input) => {
       await health.retryAfterReview(input.profileID)
+      auth.invalidate(input.profileID)
       return { ok: true }
     },
 
-    profileLoginPrimaryStart: async (input) => {
+    profileLoginStart: async (input) => {
       const list = await profiles.list()
       const profile = list.find((p) => p.id === input.profileID)
       if (profile === undefined) {
         return { ok: false, message: `profile "${input.profileID}" not found` }
       }
 
-      const already = await auth.status(input.profileID)
-      if (already.signedIn) {
-        return { ok: true, message: `profile ${input.profileID} is already signed in`, alreadySignedIn: true }
+      if (input.force !== true) {
+        const already = await auth.status(input.profileID)
+        if (already.signedIn) {
+          return {
+            ok: true,
+            message: `profile ${input.profileID} is already signed in`,
+            alreadySignedIn: true,
+            ...(already.accountEmail !== undefined ? { accountEmail: already.accountEmail } : {}),
+          }
+        }
       }
 
       if (!existsSync(profile.home)) {
         return loginFailure(profile.home, `profile home missing or unreadable for profile ${input.profileID}`)
       }
 
-      const key = loginKey("primary", input.profileID)
-      const existing = pendingLogins.get(key)
+      const existing = pendingLogins.get(input.profileID)
       if (existing !== undefined) {
-        removePendingLogin(key, existing)
+        removePendingLogin(input.profileID, existing)
       }
 
       let capture: { child: ChildProcess; exit: Promise<number>; url?: string }
@@ -353,14 +368,14 @@ export function registerDashboardRpc(
 
       if (capture.url === undefined || capture.url === "") {
         capture.child.kill()
-        return loginFailure(profile.home, `primary login did not produce a sign-in URL for profile ${input.profileID}`)
+        return loginFailure(profile.home, `login did not produce a sign-in URL for profile ${input.profileID}`)
       }
 
-      pendingLogins.set(key, { child: capture.child, exit: capture.exit })
+      pendingLogins.set(input.profileID, { child: capture.child, exit: capture.exit })
       return { ok: true, message: `sign-in URL ready for profile ${input.profileID}`, url: capture.url }
     },
 
-    profileLoginPrimaryComplete: async (input) => {
+    profileLoginComplete: async (input) => {
       const list = await profiles.list()
       const profile = list.find((p) => p.id === input.profileID)
       if (profile === undefined) {
@@ -371,8 +386,7 @@ export function registerDashboardRpc(
         return loginFailure(profile.home, `profile home missing or unreadable for profile ${input.profileID}`)
       }
 
-      const key = loginKey("primary", input.profileID)
-      const pending = pendingLogins.get(key)
+      const pending = pendingLogins.get(input.profileID)
       if (pending === undefined) {
         return loginFailure(profile.home, "login session expired; start again")
       }
@@ -380,7 +394,7 @@ export function registerDashboardRpc(
       const child = pending.child
       const stdin = child.stdin
       if (stdin === null || !stdin.writable) {
-        removePendingLogin(key, pending)
+        removePendingLogin(input.profileID, pending)
         return loginFailure(profile.home, "login session expired; start again")
       }
 
@@ -402,123 +416,39 @@ export function registerDashboardRpc(
         clearTimeout(completionTimeout)
       }
 
-      removePendingLogin(key, pending)
+      removePendingLogin(input.profileID, pending)
 
       if (exitCode === -1) {
         return loginFailure(profile.home, "login session expired; start again")
       }
 
-      const primaryVerified = await auth.status(input.profileID)
-      if (!primaryVerified.signedIn) {
-        return loginFailure(profile.home, `primary login did not complete for profile ${input.profileID}`)
+      auth.invalidate(input.profileID)
+      if (exitCode !== 0) {
+        return loginFailure(profile.home, `login did not complete for profile ${input.profileID}`)
       }
 
-      return { ok: true, message: `signed in to profile ${input.profileID}`, alreadySignedIn: false }
-    },
-
-    profileLoginAuxiliaryStart: async (input) => {
-      const list = await profiles.list()
-      const profile = list.find((p) => p.id === input.profileID)
-      if (profile === undefined) {
-        return { ok: false, message: `profile "${input.profileID}" not found` }
+      const verified = await auth.status(input.profileID, { force: true })
+      if (!verified.signedIn) {
+        return loginFailure(profile.home, `login did not complete for profile ${input.profileID}`)
       }
 
-      let auxHome: string
-      try {
-        auxHome = await ensureAuxHome(profile.home)
-      } catch {
-        return loginFailure(profile.home, `profile home missing or unreadable for profile ${input.profileID}`, undefined)
+      return {
+        ok: true,
+        message: `signed in to profile ${input.profileID}`,
+        alreadySignedIn: false,
+        ...(verified.accountEmail !== undefined ? { accountEmail: verified.accountEmail } : {}),
       }
-
-      const auxSignedIn = await auxLoginStatus(buildAuxEnvironment(auxHome), auxHome)
-      if (auxSignedIn) {
-        return { ok: true, message: `auxiliary profile ${input.profileID} is already signed in`, alreadySignedIn: true }
-      }
-
-      const key = loginKey("auxiliary", input.profileID)
-      const existing = pendingLogins.get(key)
-      if (existing !== undefined) {
-        removePendingLogin(key, existing)
-      }
-
-      let capture: { child: ChildProcess; exit: Promise<number>; url?: string }
-      try {
-        capture = await startAgyLogin(auxHome, buildAuxEnvironment(auxHome))
-      } catch (error) {
-        return loginFailure(auxHome, `login process failed: ${error instanceof Error ? error.message : String(error)}`)
-      }
-
-      if (capture.url === undefined || capture.url === "") {
-        capture.child.kill()
-        return loginFailure(auxHome, `auxiliary login did not produce a sign-in URL for profile ${input.profileID}`)
-      }
-
-      pendingLogins.set(key, { child: capture.child, exit: capture.exit })
-      return { ok: true, message: `auxiliary sign-in URL ready for profile ${input.profileID}`, url: capture.url }
-    },
-
-    profileLoginAuxiliaryComplete: async (input) => {
-      const list = await profiles.list()
-      const profile = list.find((p) => p.id === input.profileID)
-      if (profile === undefined) {
-        return { ok: false, message: `profile "${input.profileID}" not found` }
-      }
-
-      let auxHome: string
-      try {
-        auxHome = await ensureAuxHome(profile.home)
-      } catch {
-        return loginFailure(profile.home, `profile home missing or unreadable for profile ${input.profileID}`, undefined)
-      }
-
-      const key = loginKey("auxiliary", input.profileID)
-      const pending = pendingLogins.get(key)
-      if (pending === undefined) {
-        return loginFailure(auxHome, "login session expired; start again")
-      }
-
-      const child = pending.child
-      const stdin = child.stdin
-      if (stdin === null || !stdin.writable) {
-        removePendingLogin(key, pending)
-        return loginFailure(auxHome, "login session expired; start again")
-      }
-
-      stdin.write(`${input.code}\n`)
-      stdin.end()
-
-      let exitCode: number
-      let completionTimeout: NodeJS.Timeout | undefined = undefined
-      exitCode = await Promise.race([
-        pending.exit,
-        new Promise<number>((resolve) => {
-          completionTimeout = setTimeout(() => {
-            child.kill()
-            resolve(-1)
-          }, LOGIN_COMPLETION_TIMEOUT_MS)
-        }),
-      ])
-      if (completionTimeout !== undefined) {
-        clearTimeout(completionTimeout)
-      }
-
-      removePendingLogin(key, pending)
-
-      if (exitCode === -1) {
-        return loginFailure(auxHome, "login session expired; start again")
-      }
-
-      const auxVerified = await auxLoginStatus(buildAuxEnvironment(auxHome), auxHome)
-      if (!auxVerified) {
-        return loginFailure(auxHome, `auxiliary login did not complete for profile ${input.profileID}`)
-      }
-
-      return { ok: true, message: `signed in to auxiliary profile ${input.profileID}`, alreadySignedIn: false }
     },
 
     profileLoginStatus: async (input) => {
-      const status = await auth.status(input.profileID)
-      return { signedIn: status.signedIn, message: status.message }
+      const status = input.force === true
+        ? await auth.status(input.profileID, { force: true })
+        : await auth.status(input.profileID)
+      return {
+        signedIn: status.signedIn,
+        message: status.message,
+        ...(status.accountEmail !== undefined ? { accountEmail: status.accountEmail } : {}),
+      }
     },
 
     quotaGet: async (input) => {
@@ -581,10 +511,8 @@ export function registerDashboardRpc(
     profileSetDefault: wrap("profileSetDefault"),
     profileDelete: wrap("profileDelete"),
     profileRetryAfterReview: wrap("profileRetryAfterReview"),
-    profileLoginPrimaryStart: wrap("profileLoginPrimaryStart"),
-    profileLoginPrimaryComplete: wrap("profileLoginPrimaryComplete"),
-    profileLoginAuxiliaryStart: wrap("profileLoginAuxiliaryStart"),
-    profileLoginAuxiliaryComplete: wrap("profileLoginAuxiliaryComplete"),
+    profileLoginStart: wrap("profileLoginStart"),
+    profileLoginComplete: wrap("profileLoginComplete"),
     profileLoginStatus: wrap("profileLoginStatus"),
     quotaGet: wrap("quotaGet"),
     settingsList: wrap("settingsList"),
@@ -594,13 +522,31 @@ export function registerDashboardRpc(
   })
 }
 
-function pickProfile(profile: ProfileInfo) {
+async function readCachedAuthStatus(auth: AgyAuthService, profileID: string) {
+  try {
+    return await auth.status(profileID)
+  } catch {
+    return undefined
+  }
+}
+
+function shapeBench(bench: BenchRecord) {
+  return {
+    kind: bench.kind,
+    message: bench.message,
+    ...(bench.appealUrl !== undefined ? { appealUrl: bench.appealUrl } : {}),
+  }
+}
+
+function pickProfile(profile: ProfileInfo, bench?: BenchRecord, accountEmail?: string) {
   return {
     id: profile.id,
     home: profile.home,
     builtin: profile.builtin,
     ownership: profile.ownership,
     currentDefault: profile.currentDefault ?? false,
+    ...(bench !== undefined ? { bench: shapeBench(bench) } : {}),
+    ...(accountEmail !== undefined ? { accountEmail } : {}),
   }
 }
 
@@ -610,40 +556,6 @@ function loginFailure(
   url?: string,
 ): { ok: false; message: string; manualCommand: string; url?: string } {
   return { ok: false, message, manualCommand: `HOME="${home}" agy login --no-browser`, ...(url === undefined ? {} : { url }) }
-}
-
-/** Build the aux-home environment: `buildProfileEnvironment` with
- * `isDefaultHome: false`, plus `AGY_CLI_DISABLE_AUTO_UPDATE`. */
-function buildAuxEnvironment(auxHome: string): NodeJS.ProcessEnv {
-  const env = buildProfileEnvironment({
-    baseEnv: process.env,
-    profileHome: auxHome,
-    blockedVariables: S1_BLOCKED_ENV_VARIABLES,
-    isDefaultHome: false,
-  })
-  env.AGY_CLI_DISABLE_AUTO_UPDATE = "true"
-  return env
-}
-
-/** Checks whether the auxiliary gemini dir is already signed in by running
- * `agy login --status` under the aux home environment. `agy login` does not
- * accept --gemini-dir, so HOME must be `<profile.home>/aux-home` so agy reads
- * and writes credentials at `<profile.home>/aux-home/.gemini/antigravity-cli/`
- * — the same dir the auxiliary connection reads with --gemini-dir. */
-async function auxLoginStatus(env: NodeJS.ProcessEnv, cwd: string): Promise<boolean> {
-  let result: CommandResult
-  try {
-    result = await runCommand({
-      command: "agy",
-      args: ["login", "--status"],
-      cwd,
-      env,
-      timeoutMs: LOGIN_STATUS_TIMEOUT_MS,
-    })
-  } catch {
-    return false
-  }
-  return result.code === 0
 }
 
 function shapeSaveResult(result: SaveResult) {

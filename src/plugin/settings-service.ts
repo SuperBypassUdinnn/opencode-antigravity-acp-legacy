@@ -17,6 +17,7 @@
  * through the dashboard settings save.
  */
 
+import { z } from "zod"
 import { type AntigravityConfig, DEFAULT_CONFIG, SETTINGS, settingDefinition, type SettingKey } from "./config/registry"
 import { loadConfigState, type ConfigDiagnostic, type LoadedConfig } from "./config/loader"
 import { writeUserConfig, type BackupInfo } from "./config/writer"
@@ -35,6 +36,9 @@ export interface SettingView {
   key: SettingKey
   effective: unknown
   defaultValue: unknown
+  valueType: "boolean" | "enum" | "number" | "string" | "string-array"
+  enumValues?: readonly string[]
+  optional?: boolean
   provenance: "default" | "user" | "project"
   sourcePath?: string
   validation: "valid" | "invalid-fallback"
@@ -47,6 +51,52 @@ export interface SettingView {
   description: string
   reason?: string
   projectOverride?: { value: unknown; path: string }
+}
+
+/**
+ * Unwrap ZodDefault/ZodOptional wrappers in Zod v4 and describe the setting's
+ * value shape for typed dashboard editing.
+ */
+function describeSettingType(schema: z.ZodType): {
+  valueType: SettingView["valueType"]
+  enumValues?: readonly string[]
+  optional?: boolean
+} {
+  let current: z.ZodType = schema
+  let optional = false
+
+  while (true) {
+    if (current instanceof z.ZodOptional) {
+      optional = true
+      current = current.unwrap() as z.ZodType
+      continue
+    }
+    if (current instanceof z.ZodDefault) {
+      current = current.unwrap() as z.ZodType
+      continue
+    }
+    break
+  }
+
+  const optionalField = optional ? { optional: true } : {}
+  if (current instanceof z.ZodBoolean) {
+    return { valueType: "boolean", ...optionalField }
+  }
+  if (current instanceof z.ZodNumber) {
+    return { valueType: "number", ...optionalField }
+  }
+  if (current instanceof z.ZodEnum) {
+    const enumValues = current.options.filter((value): value is string => typeof value === "string")
+    return { valueType: "enum", enumValues, ...optionalField }
+  }
+  if (current instanceof z.ZodArray && current.element instanceof z.ZodString) {
+    return { valueType: "string-array", ...optionalField }
+  }
+  if (current instanceof z.ZodLiteral) {
+    if (typeof current.value === "number") return { valueType: "number", ...optionalField }
+    if (typeof current.value === "boolean") return { valueType: "boolean", ...optionalField }
+  }
+  return { valueType: "string", ...optionalField }
 }
 
 interface MigrationSummary {
@@ -123,11 +173,13 @@ export class SettingsService {
         provenance === "project"
           ? { value: effective, path: loaded.sources.project.path }
           : undefined
+      const typeInfo = describeSettingType(def.schema)
 
       settings.push({
         key,
         effective,
         defaultValue: def.defaultValue,
+        ...typeInfo,
         provenance,
         sourcePath:
           provenance === "user"
@@ -179,7 +231,8 @@ export class SettingsService {
         notEditableKeys.push(key)
         continue
       }
-      if (configRecord[settingKey] !== value && def.applies === "spawn") {
+      const nextValue = value === null || value === undefined ? def.defaultValue : value
+      if (configRecord[settingKey] !== nextValue && def.applies === "spawn") {
         changedSpawnKeys.push(settingKey)
       }
       if (

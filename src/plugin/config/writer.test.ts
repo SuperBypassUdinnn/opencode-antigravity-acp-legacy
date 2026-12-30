@@ -152,6 +152,48 @@ describe("writeUserConfig normal v2 save", () => {
     expect(JSON.parse(readConfigRaw(dir)).config_version).toBe(2);
     expect(result.backup).toBeUndefined();
   });
+
+  it("removes optional keys when updated to null (JSON-RPC unset sentinel)", async () => {
+    const home = makeRoot();
+    const dir = join(home, ".config", "opencode");
+    const env = injectedEnv(home);
+
+    const setResult = await writeUserConfig({
+      directory: dir,
+      updates: { acp_thought_level: "high" },
+      reason: "settings-save",
+      env,
+    });
+    expect(setResult.config.acp_thought_level).toBe("high");
+    expect(JSON.parse(readConfigRaw(dir)).acp_thought_level).toBe("high");
+
+    const unsetResult = await writeUserConfig({
+      directory: dir,
+      updates: { acp_thought_level: null },
+      reason: "settings-save",
+      env,
+    });
+    const rawAfter = JSON.parse(readConfigRaw(dir)) as Record<string, unknown>;
+    expect("acp_thought_level" in rawAfter).toBe(false);
+    expect(unsetResult.config.acp_thought_level).toBeUndefined();
+    expect(unsetResult.backup).toBeUndefined();
+  });
+
+  it("reverts a defaulted key to its schema default when updated to null", async () => {
+    const home = makeRoot();
+    const dir = join(home, ".config", "opencode");
+    const env = injectedEnv(home);
+    writeConfig(dir, { config_version: 2, acp_idle_ms: 120000 });
+
+    const result = await writeUserConfig({
+      directory: dir,
+      updates: { acp_idle_ms: null },
+      reason: "settings-save",
+      env,
+    });
+    expect(result.config.acp_idle_ms).toBe(600000);
+    expect("acp_idle_ms" in (JSON.parse(readConfigRaw(dir)) as Record<string, unknown>)).toBe(false);
+  });
 });
 
 describe("writeUserConfig backup before legacy rewrite", () => {

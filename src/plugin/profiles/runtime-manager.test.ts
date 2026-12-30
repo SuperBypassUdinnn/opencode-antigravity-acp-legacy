@@ -3,7 +3,7 @@
 // Key Components: ProfileRuntimeManager, ProfileStack, makeManager, stackInfo
 
 import { afterEach, describe, expect, it, vi } from "vitest"
-import { mkdtempSync, rmSync } from "node:fs"
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { tmpdir } from "node:os"
 import type { AcpTransportConfig } from "../acp/transport"
@@ -16,6 +16,7 @@ import { createOpencodeSessionStore } from "../acp/host/opencode-session-store"
 import { buildProfileEnvironment, S1_BLOCKED_ENV_VARIABLES } from "./dotfiles"
 import { createSessionProfileStore } from "./store"
 import type { ProfileInfo } from "./service"
+import { AUX_PERMISSIONS_DENY } from "../acp/aux-guard"
 import { ProfileRuntimeManager, type ProfileStack } from "./runtime-manager"
 import { createDeidActivation } from "../deid/activation"
 
@@ -540,6 +541,79 @@ describe("ProfileRuntimeManager resolveSessionContext", () => {
       expect(spawnedFakes.length).toBeGreaterThan(0)
     } finally {
       newSessionSpy.mockRestore()
+      await manager.dispose()
+    }
+  })
+})
+
+describe("ProfileRuntimeManager single-login auxiliary transport (R9)", () => {
+  it("spawns aux with --gemini-dir <profile.home>/.gemini and --cli_dir_name aux, writing deny-all settings under aux/", async () => {
+    const profileHome = makeRoot()
+    const primaryCliDir = join(profileHome, ".gemini", "antigravity-cli")
+    mkdirSync(primaryCliDir, { recursive: true })
+    const primarySettings = join(primaryCliDir, "settings.json")
+    writeFileSync(primarySettings, "{\"primary\":true}\n")
+
+    const { manager, getSpawnedArgs } = makeManager()
+    const alpha = stackInfo("alpha", profileHome)
+    const stack = manager.getStack(alpha)
+    try {
+      const handle = await stack.runtime.startTurn(
+        {
+          key: { kind: "aux", openCodeSessionID: "ses_aux_r9", requestKind: "title" },
+          modelId: "gemini-4-neon-high",
+          contents: [{ role: "user", parts: [{ text: "hello" }] }],
+          profile: alpha,
+        },
+        { onUpdate: () => undefined },
+      )
+      await handle.done
+
+      const args = getSpawnedArgs()[0]!
+      expect(args).toContain("--gemini-dir")
+      expect(args[args.indexOf("--gemini-dir") + 1]).toBe(join(profileHome, ".gemini"))
+      expect(args).toContain("--cli_dir_name")
+      expect(args[args.indexOf("--cli_dir_name") + 1]).toBe("aux")
+
+      const auxSettings = join(profileHome, ".gemini", "antigravity-cli", "aux", "settings.json")
+      expect(existsSync(auxSettings)).toBe(true)
+      expect(statSync(auxSettings).mode & 0o777).toBe(0o600)
+      expect(JSON.parse(readFileSync(auxSettings, "utf8"))).toEqual({
+        permissions: { deny: [...AUX_PERMISSIONS_DENY] },
+      })
+      expect(AUX_PERMISSIONS_DENY).toContain("mcp(*)")
+      expect(readFileSync(primarySettings, "utf8")).toBe("{\"primary\":true}\n")
+      expect(existsSync(join(profileHome, "aux-home"))).toBe(false)
+    } finally {
+      await manager.dispose()
+    }
+  })
+
+  it("wires the same --gemini-dir <home>/.gemini and --cli_dir_name aux for the builtin default profile", async () => {
+    const defaultHome = makeRoot()
+    const { manager, getSpawnedArgs } = makeManager()
+    const builtin = stackInfo("default", defaultHome)
+    const stack = manager.getStack(builtin)
+    try {
+      const handle = await stack.runtime.startTurn(
+        {
+          key: { kind: "aux", openCodeSessionID: "ses_aux_builtin", requestKind: "title" },
+          modelId: "gemini-4-neon-high",
+          contents: [{ role: "user", parts: [{ text: "hello" }] }],
+          profile: builtin,
+        },
+        { onUpdate: () => undefined },
+      )
+      await handle.done
+
+      const args = getSpawnedArgs()[0]!
+      expect(args).toContain("--gemini-dir")
+      expect(args[args.indexOf("--gemini-dir") + 1]).toBe(join(defaultHome, ".gemini"))
+      expect(args).toContain("--cli_dir_name")
+      expect(args[args.indexOf("--cli_dir_name") + 1]).toBe("aux")
+      expect(existsSync(join(defaultHome, ".gemini", "antigravity-cli", "aux", "settings.json"))).toBe(true)
+      expect(existsSync(join(defaultHome, "aux-home"))).toBe(false)
+    } finally {
       await manager.dispose()
     }
   })

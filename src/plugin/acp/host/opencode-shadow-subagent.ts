@@ -1,5 +1,5 @@
 // Purpose: Shadow external child sessions for agy subagents (option 3b): correlate invoke_subagent ACP tool calls with the reporter hook journal and mirror them into read-only OpenCode child sessions with standard subagent metadata.
-// Data & Logic Flow: record(observation, meta) dispatches by display name and status: a non-terminal invoke_subagent call creates a shadow child session (metadata source subagent, state running); a terminal call updates the state, then a bounded poller reads the reporter events journal for the child conversation id and the child's final send_message report, attaching the childID to the shadow metadata and posting the report into the shadow session and a compact notice line into the parent (queue delivery, resume false). Every failure is a diagnostic; nothing throws; without hook evidence the shadow session degrades to start plus parent-tool completion with no fabricated output.
+// Data & Logic Flow: record(observation, meta) dispatches by display name and status: a non-terminal invoke_subagent call creates a shadow child session (metadata source subagent, state running); a terminal call updates the state, then a bounded poller reads the reporter events journal for the child conversation id and the child's final send_message report, attaching the childID to the shadow metadata and posting the report into the read-only shadow session only (never queuing a synthetic wakeup into the parent session, since agy already delivers subagent completion notices directly). Every failure is a diagnostic; nothing throws; without hook evidence the shadow session degrades to start plus parent-tool completion with no fabricated output.
 // Key Components: ShadowSessionHostAPI, SubagentHookEventReader, createOpencodeShadowSubagentBridge.
 
 import { readFile } from "node:fs/promises"
@@ -243,12 +243,10 @@ export function createOpencodeShadowSubagentBridge(
         childID,
       })
     }
-    await postSynthetic(entry.parentSessionID, `subagent (${entry.agent}, sessionID: ${entry.shadowSessionID})`, {
-      source: "subagent",
-      childID,
-      agent: entry.agent,
-      state: "completed",
-    })
+    // Do NOT post a queued synthetic notice into entry.parentSessionID: agy
+    // already delivers its own completion notice to the parent session, and
+    // OpenCode drains queued inbox items as new parent turns after idle/cancel,
+    // causing duplicate turns and unnecessary quota burn.
   }
 
   async function handleStart(

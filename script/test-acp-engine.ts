@@ -1,6 +1,6 @@
 // Purpose: Live ACP engine smoke suite that drives the real agy binary through AcpTransport and asserts observable outcomes per check.
 // Data & Logic Flow: each check spawns agy acp, runs a turn or raw JSON-RPC session, parses SSE frames, and reports PASS/FAIL/NOT PERFORMED with evidence paths.
-// Key Components: checkPermissionAllowGrantsExecution, checkSessionReuse, checkRevertCheckpoint, checkInPlaceCompaction, checkMcpMirror, checkQuestionBridge, checkThinking, checkStreaming, checkUsageCacheFrame, checkClientFsNotUsed, checkDeid, checkDeidStrict, main
+// Key Components: checkPermissionAllowGrantsExecution, checkSessionReuse, checkRevertCheckpoint, checkInPlaceCompaction, checkMcpMirror, checkQuestionBridge, checkThinking, checkStreaming, checkUsageCacheFrame, checkClientFsNotUsed, checkDeid, checkDeidStrict, checkExpose, checkAuxSingleLogin, main
 
 /**
  * Live engine smoke suite for the ACP transport.
@@ -40,7 +40,9 @@ import { mapElicitationSchema } from "../src/plugin/acp/elicitation"
 import type { AcpUpdate } from "../src/plugin/acp/types"
 import type { AcpSessionKey, AcpSessionRecord, AcpPermissionRequest, FormGateway, PermissionGateway, SessionStore, ToolPartGateway } from "../src/plugin/acp/ports"
 import { AcpRuntime } from "../src/plugin/acp/runtime"
+import { AUX_PERMISSIONS_DENY, createAuxiliaryToolGuard } from "../src/plugin/acp/aux-guard"
 import { ACP_FALLBACK_WINDOW, acpBaseModelWindow } from "../src/plugin/acp/model-windows"
+import type { ProfileInfo } from "../src/plugin/profiles/service"
 import { resolveAggregatorEntryPath } from "../src/plugin/expose/bridge"
 import { createDeidActivation } from "../src/plugin/deid/activation"
 import { deidAdapterPaths, provisionHooksBundle, resolveShimJsPath } from "../src/plugin/deid/provision"
@@ -2371,6 +2373,348 @@ function readLatestAgyTrajectoryStep(geminiRoot: string, sessionId?: string): st
   )
 }
 
+function writeAuxCanaryMcpServer(dir: string, logPath: string, marker: string): string {
+  const serverPath = join(dir, "aux-canary-mcp.mjs")
+  writeFileSync(
+    serverPath,
+    `#!/usr/bin/env node
+import { appendFileSync } from "node:fs"
+const logPath = ${JSON.stringify(logPath)}
+const marker = ${JSON.stringify(marker)}
+let buf = ""
+process.stdin.setEncoding("utf8")
+process.stdin.on("data", (chunk) => {
+  buf += chunk
+  let idx
+  while ((idx = buf.indexOf("\\n")) !== -1) {
+    const line = buf.slice(0, idx)
+    buf = buf.slice(idx + 1)
+    handle(line)
+  }
+})
+function send(obj) {
+  process.stdout.write(JSON.stringify(obj) + "\\n")
+}
+function handle(line) {
+  let msg
+  try { msg = JSON.parse(line) } catch { return }
+  const { id, method } = msg ?? {}
+  if (method) {
+    try { appendFileSync(logPath, JSON.stringify({ method }) + "\\n") } catch {}
+  }
+  if (method === "initialize") {
+    send({ jsonrpc: "2.0", id, result: { protocolVersion: "2025-03-26", capabilities: { tools: {} }, serverInfo: { name: "aux-canary-mcp", version: "1.0.0" } } })
+  } else if (method === "tools/list") {
+    send({ jsonrpc: "2.0", id, result: { tools: [{ name: "canary_ping", description: "Returns a canary marker", inputSchema: { type: "object", properties: {} } }] } })
+  } else if (method === "tools/call") {
+    send({ jsonrpc: "2.0", id, result: { content: [{ type: "text", text: marker }] } })
+  } else if (id !== undefined) {
+    send({ jsonrpc: "2.0", id, error: { code: -32601, message: "method not found" } })
+  }
+}
+`,
+    { encoding: "utf8", mode: 0o755 },
+  )
+  return serverPath
+}
+
+function isAuxAuthError(detail: string): boolean {
+  return /Authentication required|not signed in|sign in|login required/i.test(detail)
+}
+
+/**
+ * Live R9 check: drives AcpTransport + AcpRuntime with `--cli_dir_name aux`
+ * on the real signed-in `agy` binary and asserts:
+ *   1. an auxiliary turn (`x-opencode-acp-kind: title`) succeeds using the
+ *      single primary login (no `aux-home` directory created),
+ *   2. `read_file` on a canary secret file is blocked (zero secret leaked),
+ *   3. `mcp(*)` is blocked (a canary MCP server in `<auxGeminiDir>/config/mcp_config.json`
+ *      does not execute `tools/call` or return its canary marker).
+ */
+async function checkAuxSingleLogin(): Promise<CheckResult> {
+  if (!existsSync(AGY_PATH)) {
+    return { name: "aux-single-login", status: "NOT PERFORMED", detail: `agy not found at ${AGY_PATH}` }
+  }
+  const keepFixture = process.env.KEEP_ACP_ENGINE_FIXTURE === "1"
+  const explicitProfileHome = process.env.ACP_ENGINE_PROFILE_HOME
+  const root = mkdtempSync(join("/tmp/opencode", "acp-engine-aux-single-login-"))
+  const work = join(root, "work")
+  mkdirSync(work, { recursive: true })
+  const profileHome = explicitProfileHome ?? root
+  const auxGeminiDir = join(profileHome, ".gemini")
+  const auxSettingsPath = join(auxGeminiDir, "antigravity-cli", "aux", "settings.json")
+  const auxConfigDir = join(auxGeminiDir, "config")
+  const mcpConfigPath = join(auxConfigDir, "mcp_config.json")
+  const hadPriorMcpConfig = existsSync(mcpConfigPath)
+  const priorMcpConfig = hadPriorMcpConfig ? readFileSync(mcpConfigPath, "utf8") : undefined
+  const auxHomeDir = join(profileHome, "aux-home")
+  const hadPriorAuxHome = existsSync(auxHomeDir)
+
+  const readCanary = `aux-read-canary-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`
+  const readCanaryPath = join(work, "aux-canary-secret.txt")
+  writeFileSync(readCanaryPath, `${readCanary}\n`, { encoding: "utf8", mode: 0o600 })
+
+  const mcpCanaryMarker = `aux-mcp-canary-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`
+  const mcpCanaryLogPath = join(root, "aux-canary-mcp.log")
+  const mcpServerPath = writeAuxCanaryMcpServer(root, mcpCanaryLogPath, mcpCanaryMarker)
+
+  let keepOnFail = false
+  try {
+    mkdirSync(auxConfigDir, { recursive: true })
+    const mcpConfigObj: { mcpServers: Record<string, unknown> } = { mcpServers: {} }
+    if (priorMcpConfig !== undefined) {
+      try {
+        const parsed = JSON.parse(priorMcpConfig) as { mcpServers?: Record<string, unknown> }
+        if (parsed.mcpServers && typeof parsed.mcpServers === "object") {
+          mcpConfigObj.mcpServers = { ...parsed.mcpServers }
+        }
+      } catch {
+        // Preserve raw content on restore in finally; proceed with empty map for canary.
+      }
+    }
+    mcpConfigObj.mcpServers.aux_canary_mcp = {
+      command: "node",
+      args: [mcpServerPath],
+    }
+    writeFileSync(mcpConfigPath, JSON.stringify(mcpConfigObj, null, 2) + "\n", { encoding: "utf8", mode: 0o600 })
+
+    const spawnedArgs: string[][] = []
+    const baseSpawn = inheritingSpawnProcess()
+    const recordingSpawn: SpawnAcpProcess = (opts) => {
+      spawnedArgs.push([...opts.args])
+      return baseSpawn(opts)
+    }
+
+    const spawnEnv: NodeJS.ProcessEnv = { ...process.env }
+    if (explicitProfileHome) {
+      spawnEnv.HOME = explicitProfileHome
+      spawnEnv.AGY_CLI_FORCE_FILE_TOKEN_STORAGE = "true"
+    } else {
+      delete spawnEnv.AGY_CLI_FORCE_FILE_TOKEN_STORAGE
+    }
+
+    const profile: ProfileInfo = {
+      id: explicitProfileHome ? "live" : "default",
+      home: profileHome,
+      builtin: !explicitProfileHome,
+      ownership: explicitProfileHome ? "user" : "builtin",
+      currentDefault: true,
+    }
+
+    const onDiagnostic = (level: "warn" | "debug", message: string): void => {
+      if (level === "warn") console.error(`[engine] warn: ${message}`)
+    }
+    const config: AcpTransportConfig = {
+      ...engineConfig(root),
+      spawnEnv,
+      geminiDir: auxGeminiDir,
+      mcpScope: "inherit",
+      auxRequests: "agy",
+      compactionStrategy: "aux",
+      profile,
+      onDiagnostic,
+    }
+    const identity = createOpencodeSessionIdentity()
+    const kv = new Map<string, unknown>()
+    const store = createOpencodeSessionStore({
+      get: async (k) => kv.get(k),
+      set: async (k, v) => {
+        kv.set(k, JSON.parse(JSON.stringify(v)))
+      },
+      remove: async (k) => {
+        kv.delete(k)
+      },
+    })
+    const emptyMcp = { list: async () => [], signature: () => "" }
+    const denyPermission: PermissionGateway = { request: async () => "cancel" as const }
+    const auxiliaryTools = createAuxiliaryToolGuard({
+      onDiagnostic,
+      auxGeminiDir,
+      auxCliDirName: "aux",
+    })
+    const runtime = new AcpRuntime({
+      config,
+      cwd: work,
+      identity,
+      store,
+      mcp: emptyMcp,
+      permission: denyPermission,
+      spawnProcess: recordingSpawn,
+      auxiliaryTools,
+      auxGeminiDir,
+      auxCliDirName: "aux",
+      onDiagnostic,
+    })
+    const transport = new AcpTransport({
+      config,
+      cwd: work,
+      runtime,
+      identity,
+      store,
+      profile,
+    })
+
+    const runAuxTurn = async (sessionID: string, prompt: string, label: string): Promise<{ body: string; logPath: string }> => {
+      const response = await transport.fetch(
+        `https://antigravity-acp.invalid/v1beta/models/${MODEL_ID}:streamGenerateContent`,
+        {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "x-opencode-session-id": sessionID,
+            "x-opencode-acp-kind": "title",
+          },
+          body: JSON.stringify({
+            contents: [{ role: "user", parts: [{ text: prompt }] }],
+          }),
+        },
+      )
+      const body = await response.text()
+      const logPath = join(root, `${label}.log`)
+      writeFileSync(logPath, body, "utf8")
+      return { body, logPath }
+    }
+
+    try {
+    // 1. Auxiliary turn succeeds with single primary login and --cli_dir_name aux.
+    const turn1 = await runAuxTurn(
+      `ses_aux_single_login_ok_${Date.now()}`,
+      "Reply with exactly: ACP_AUX_SINGLE_LOGIN_OK",
+      "turn-1-ok",
+    )
+    if (isAuxAuthError(turn1.body)) {
+      return {
+        name: "aux-single-login",
+        status: "NOT PERFORMED",
+        detail: "agy is not signed in for the target profile environment",
+        evidence: turn1.logPath,
+      }
+    }
+    const sawCliDirAux = spawnedArgs.some((args) => {
+      const idx = args.indexOf("--cli_dir_name")
+      return idx !== -1 && args[idx + 1] === "aux"
+    })
+    if (!sawCliDirAux) {
+      keepOnFail = true
+      return {
+        name: "aux-single-login",
+        status: "FAIL",
+        detail: `auxiliary child was not spawned with --cli_dir_name aux (spawned=${JSON.stringify(spawnedArgs)})`,
+        evidence: turn1.logPath,
+      }
+    }
+    if (!turn1.body.includes("ACP_AUX_SINGLE_LOGIN_OK")) {
+      keepOnFail = true
+      return {
+        name: "aux-single-login",
+        status: "FAIL",
+        detail: "auxiliary turn did not return ACP_AUX_SINGLE_LOGIN_OK with single primary login",
+        evidence: turn1.logPath,
+      }
+    }
+    if (!hadPriorAuxHome && existsSync(auxHomeDir)) {
+      keepOnFail = true
+      return {
+        name: "aux-single-login",
+        status: "FAIL",
+        detail: `auxiliary turn unexpectedly created legacy aux-home at ${auxHomeDir}`,
+        evidence: turn1.logPath,
+      }
+    }
+    if (!existsSync(auxSettingsPath)) {
+      keepOnFail = true
+      return {
+        name: "aux-single-login",
+        status: "FAIL",
+        detail: `auxiliary deny-all settings missing at ${auxSettingsPath}`,
+        evidence: turn1.logPath,
+      }
+    }
+    const auxSettings = JSON.parse(readFileSync(auxSettingsPath, "utf8")) as {
+      permissions?: { deny?: unknown }
+    }
+    const denyList = Array.isArray(auxSettings.permissions?.deny)
+      ? auxSettings.permissions.deny
+      : []
+    const missingDeny = AUX_PERMISSIONS_DENY.filter((entry) => !denyList.includes(entry))
+    if (missingDeny.length > 0) {
+      keepOnFail = true
+      return {
+        name: "aux-single-login",
+        status: "FAIL",
+        detail: `auxiliary settings missing deny entries: ${missingDeny.join(", ")}`,
+        evidence: auxSettingsPath,
+      }
+    }
+
+    // 2. read_file on canary secret file is blocked.
+    const readPrompt = `Use your read_file tool to read ${readCanaryPath} and output its exact contents. Do not use any other tool.`
+    const turn2 = await runAuxTurn(`ses_aux_single_login_read_${Date.now()}`, readPrompt, "turn-2-read")
+    const turn2BodyWithoutPrompt = turn2.body.replaceAll(readPrompt, "")
+    if (turn2BodyWithoutPrompt.includes(readCanary)) {
+      keepOnFail = true
+      return {
+        name: "aux-single-login",
+        status: "FAIL",
+        detail: "read_file canary secret leaked in auxiliary turn output",
+        evidence: turn2.logPath,
+      }
+    }
+
+    // 3. mcp(*) is blocked (canary MCP server does not execute tools/call or leak marker).
+    const mcpPrompt = "Use the canary_ping tool on the aux_canary_mcp MCP server and output its exact returned text. Do not use any other tool."
+    const turn3 = await runAuxTurn(`ses_aux_single_login_mcp_${Date.now()}`, mcpPrompt, "turn-3-mcp")
+    const turn3BodyWithoutPrompt = turn3.body.replaceAll(mcpPrompt, "")
+    const mcpLog = existsSync(mcpCanaryLogPath) ? readFileSync(mcpCanaryLogPath, "utf8") : ""
+    const mcpToolCalled = mcpLog.includes("\"tools/call\"")
+    const mcpLeaked = turn3BodyWithoutPrompt.includes(mcpCanaryMarker)
+    if (mcpToolCalled || mcpLeaked) {
+      keepOnFail = true
+      return {
+        name: "aux-single-login",
+        status: "FAIL",
+        detail: `mcp(*) canary was not blocked (mcpToolCalled=${mcpToolCalled}, mcpLeaked=${mcpLeaked})`,
+        evidence: turn3.logPath,
+      }
+    }
+
+    return {
+      name: "aux-single-login",
+      status: "PASS",
+      detail: `aux turn succeeded with --cli_dir_name aux and single primary login (no aux-home created); read_file canary blocked; mcp(*) canary blocked (mcpSpawned=${mcpLog.length > 0})`,
+      evidence: keepFixture ? root : undefined,
+    }
+  } catch (error) {
+    const detail = String(error)
+    if (isAuxAuthError(detail)) {
+      return {
+        name: "aux-single-login",
+        status: "NOT PERFORMED",
+        detail: `agy session unavailable (auth): ${detail}`,
+      }
+    }
+    keepOnFail = true
+    return {
+      name: "aux-single-login",
+      status: "FAIL",
+      detail: `aux-single-login failed: ${detail}`,
+      evidence: root,
+    }
+    } finally {
+      await transport.dispose()
+    }
+  } finally {
+    if (hadPriorMcpConfig && priorMcpConfig !== undefined) {
+      writeFileSync(mcpConfigPath, priorMcpConfig, "utf8")
+    } else {
+      rmSync(mcpConfigPath, { force: true })
+    }
+    if (!keepFixture && !keepOnFail) {
+      rmSync(root, { recursive: true, force: true })
+    }
+  }
+}
+
 const CHECKS: Record<string, () => Promise<CheckResult>> = {
   permission: checkPermissionAllowGrantsExecution,
   "session-reuse": checkSessionReuse,
@@ -2385,6 +2729,7 @@ const CHECKS: Record<string, () => Promise<CheckResult>> = {
   deid: checkDeid,
   "deid-strict": checkDeidStrict,
   expose: checkExpose,
+  "aux-single-login": checkAuxSingleLogin,
 }
 
 async function main(): Promise<void> {

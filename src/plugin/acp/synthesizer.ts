@@ -426,10 +426,13 @@ export class SseSynthesizer {
         if (used !== undefined) {
           this.peakOccupancy.used = Math.max(this.peakOccupancy.used, used)
           this.attributed = true
-          const clampedUsed = clampOccupancyPromptTokens(this.modelId, used)
-          if (clampedUsed > 0 && clampedUsed !== this.lastEmittedPromptTokens) {
-            this.lastEmittedPromptTokens = clampedUsed
-            this.enqueueUsageDelta(clampedUsed)
+          // Emit monotonic peak occupancy mid-turn so fluctuating agy usage_update
+          // notifications (e.g. during internal subagents or tool steps) never
+          // bounce the live context meter downward before onTurnDone.
+          const clampedPeak = clampOccupancyPromptTokens(this.modelId, this.peakOccupancy.used)
+          if (clampedPeak > this.lastEmittedPromptTokens) {
+            this.lastEmittedPromptTokens = clampedPeak
+            this.enqueueUsageDelta(clampedPeak)
           }
         }
         if (size !== undefined) {

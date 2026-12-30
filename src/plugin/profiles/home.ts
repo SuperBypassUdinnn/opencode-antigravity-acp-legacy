@@ -1,6 +1,6 @@
 // Purpose: Profile HOME validation, ownership markers, and home removal for opencode-antigravity-acp named profiles.
 // Data & Logic Flow: prepareNamedProfileHome creates plugin-owned managed homes or accepts user-owned custom homes; validateCustomHome rejects reserved/system/symlink/duplicate/nested paths; removeProfileHome deletes only plugin-owned marked homes.
-// Key Components: prepareNamedProfileHome, validateCustomHome, inspectProfileOwnership, removeProfileHome, ensureAuxHome, PreparedProfileHomeResult, OWNER_MARKER_FILENAME
+// Key Components: prepareNamedProfileHome, validateCustomHome, inspectProfileOwnership, removeProfileHome, PreparedProfileHomeResult, OWNER_MARKER_FILENAME
 
 /**
  * Profile HOME validation, ownership markers, and home removal for the
@@ -284,16 +284,4 @@ export async function removeProfileHome(home: string, profileID: string): Promis
 
   rmSync(home, { recursive: true, force: true })
   return "removed"
-}
-
-/**
- * Create only the leaf `aux-home` directory under an existing profile home,
- * with mode `0700`, without touching the parent profile home.
- */
-export async function ensureAuxHome(profileHome: string): Promise<string> {
-  const auxHome = join(profileHome, "aux-home")
-  if (!existsSync(auxHome)) {
-    mkdirSync(auxHome, { mode: 0o700 })
-  }
-  return auxHome
 }
