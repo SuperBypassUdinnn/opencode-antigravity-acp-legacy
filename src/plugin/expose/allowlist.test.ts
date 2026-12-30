@@ -19,7 +19,6 @@ const DENYLIST_NAMES = [
   "write",
   "edit",
   "patch",
-  "shell",
   "grep",
   "glob",
   "question",
@@ -31,6 +30,7 @@ const DENYLIST_NAMES = [
 
 const CODING_TOKENS = [
   "subagent",
+  "shell",
   "worktree:*",
   "session-files:*",
   "skill",
@@ -48,6 +48,7 @@ const GUI_TOKENS = [
 
 const SAMPLE_TOOLS: readonly ExposeToolDescriptor[] = [
   { id: "subagent", name: "subagent" },
+  { id: "shell", name: "shell" },
   { id: "worktree_worktree_status", name: "worktree_status", namespace: "worktree" },
   { id: "worktree_worktree_create", name: "worktree_create", namespace: "worktree" },
   { id: "worktree_other_tool", name: "worktree_other_tool", namespace: "worktree-other" },
@@ -65,8 +66,9 @@ const SAMPLE_TOOLS: readonly ExposeToolDescriptor[] = [
 ]
 
 describe("HARD_DENYLIST", () => {
-  it("contains exactly the 12 non-overridable built-in and loop tool names", () => {
+  it("contains exactly the 11 non-overridable built-in and loop tool names", () => {
     expect([...HARD_DENYLIST].sort()).toEqual([...DENYLIST_NAMES].sort())
+    expect(HARD_DENYLIST.has("shell")).toBe(false)
   })
 
   it.each(DENYLIST_NAMES)("blocks %s when matched by id or name", (name) => {
@@ -76,6 +78,7 @@ describe("HARD_DENYLIST", () => {
 
   it("does not block non-denylisted tools", () => {
     expect(isHardDenylisted({ id: "subagent", name: "subagent" })).toBe(false)
+    expect(isHardDenylisted({ id: "shell", name: "shell" })).toBe(false)
     expect(isHardDenylisted({ id: "worktree_status", name: "status" })).toBe(false)
     expect(isHardDenylisted({ id: "gamepad-list", name: "gamepad-list" })).toBe(false)
   })
@@ -124,6 +127,7 @@ describe("preset matching", () => {
     const ids = filterExposedTools(SAMPLE_TOOLS, ["preset:coding"]).map((tool) => tool.id)
     expect(ids).toEqual([
       "subagent",
+      "shell",
       "worktree_worktree_status",
       "worktree_worktree_create",
       "session-files_status",
@@ -133,6 +137,8 @@ describe("preset matching", () => {
       "effort_set",
       "automation_schedule",
     ])
+    expect(ALLOWLIST_PRESETS["preset:coding"]).toContain("shell")
+    expect(ALLOWLIST_PRESETS["preset:v1"]).toContain("shell")
   })
 
   it("preset:gui matches desktop:*, screenshot:*, and operator:* only", () => {

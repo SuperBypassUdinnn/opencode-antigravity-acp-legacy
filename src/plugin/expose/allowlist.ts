@@ -7,7 +7,6 @@ export const HARD_DENYLIST: ReadonlySet<string> = new Set([
   "write",
   "edit",
   "patch",
-  "shell",
   "grep",
   "glob",
   "question",
@@ -19,6 +18,7 @@ export const HARD_DENYLIST: ReadonlySet<string> = new Set([
 
 const CODING_PRESET: readonly string[] = [
   "subagent",
+  "shell",
   "worktree:*",
   "session-files:*",
   "skill",

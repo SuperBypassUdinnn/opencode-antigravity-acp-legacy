@@ -11,7 +11,7 @@ import { tmpdir } from "node:os"
 
 import { DEFAULT_CONFIG, settingDefinition } from "../config/registry"
 import { AUX_PERMISSIONS_DENY } from "../acp/aux-guard"
-import { HARD_DENYLIST, filterExposedTools } from "./allowlist"
+import { ALLOWLIST_PRESETS, HARD_DENYLIST, filterExposedTools } from "./allowlist"
 import { buildBridgeEntry } from "./bridge"
 import { startLocalToolBridgeServer } from "./host-server"
 import { CapabilityError } from "./capabilities/types"
@@ -148,14 +148,20 @@ describe("preset:v1 exposure invariants", () => {
     ).toBeNull()
   })
 
-  it("denylisted tools are never exposed under preset:v1 or explicit allowlist", () => {
+  it("denylisted tools are never exposed under preset:v1 or explicit allowlist while shell is bridged", () => {
+    expect(HARD_DENYLIST.has("shell")).toBe(false)
+    expect(HARD_DENYLIST.size).toBe(11)
+    expect(ALLOWLIST_PRESETS["preset:coding"]).toContain("shell")
+    expect(ALLOWLIST_PRESETS["preset:v1"]).toContain("shell")
+
     const definitions = [
       ...[...HARD_DENYLIST].map((name) => ({ id: name, name })),
+      { id: "shell", name: "shell" },
       { id: "subagent", name: "subagent" },
       { id: "worktree_status", name: "worktree_status", namespace: "worktree" },
     ]
     const exposed = filterExposedTools(definitions, ["preset:v1", ...HARD_DENYLIST])
-    expect(exposed.map((tool) => tool.id)).toEqual(["subagent", "worktree_status"])
+    expect(exposed.map((tool) => tool.id)).toEqual(["shell", "subagent", "worktree_status"])
     for (const denied of HARD_DENYLIST) {
       expect(exposed.some((tool) => tool.id === denied || tool.name === denied)).toBe(false)
     }
@@ -168,6 +174,7 @@ describe("preset:v1 exposure invariants", () => {
     expect(entry).not.toBeNull()
     const envAllowlist = entry!.env?.find((item) => item.name === "ACP_TOOL_EXPOSE_ALLOWLIST")?.value ?? ""
     const tokens = envAllowlist.split(",")
+    expect(tokens).toContain("shell")
     for (const denied of HARD_DENYLIST) {
       expect(tokens).not.toContain(denied)
     }

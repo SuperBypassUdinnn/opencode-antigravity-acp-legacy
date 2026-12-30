@@ -42,6 +42,8 @@ const REGISTRY_KEYS = [
   "acp_tool_expose_allowlist",
   "acp_native_subagent_guard",
   "acp_native_subagent_allowlist",
+  "acp_native_shell_guard",
+  "acp_native_shell_allowlist",
   "acp_subagent_shadow_sessions",
   "acp_revert_checkpoints",
   "acp_revert_max_forks_per_process",
@@ -103,9 +105,9 @@ const schemaPath = new URL("../../../assets/antigravity.schema.json", import.met
 const docsPath = new URL("../../../docs/SETTINGS.md", import.meta.url);
 
 describe("setting registry key count and coverage", () => {
-  it("has exactly 33 verified v2 keys with unique names", () => {
-    expect(SETTINGS).toHaveLength(33);
-    expect(new Set(SETTINGS.map((def) => def.key)).size).toBe(33);
+  it("has exactly 35 verified v2 keys with unique names", () => {
+    expect(SETTINGS).toHaveLength(35);
+    expect(new Set(SETTINGS.map((def) => def.key)).size).toBe(35);
     for (const def of SETTINGS) {
       expect(def.status).toBe("verified");
     }
@@ -156,6 +158,8 @@ describe("setting defaults", () => {
     expect(DEFAULT_CONFIG.acp_tool_expose_allowlist).toEqual([]);
     expect(DEFAULT_CONFIG.acp_native_subagent_guard).toBe(true);
     expect(DEFAULT_CONFIG.acp_native_subagent_allowlist).toEqual([]);
+    expect(DEFAULT_CONFIG.acp_native_shell_guard).toBe(true);
+    expect(DEFAULT_CONFIG.acp_native_shell_allowlist).toEqual([]);
     expect(DEFAULT_CONFIG.acp_aux_requests).toBe("agy");
     expect(DEFAULT_CONFIG.acp_compaction_strategy).toBe("in-place");
     expect(DEFAULT_CONFIG).not.toHaveProperty("acp_auto_compact_override");
@@ -413,6 +417,48 @@ describe("acp_native_subagent_guard settings", () => {
     });
     expect(parsed.acp_native_subagent_guard).toBe(false);
     expect(parsed.acp_native_subagent_allowlist).toEqual(["ses_1", "ses_2"]);
+  });
+});
+
+describe("acp_native_shell_guard settings", () => {
+  it("defaults acp_native_shell_guard to true and acp_native_shell_allowlist to []", () => {
+    const parsed = AntigravityConfigSchema.parse({});
+    expect(parsed.acp_native_shell_guard).toBe(true);
+    expect(parsed.acp_native_shell_allowlist).toEqual([]);
+    expect(settingDefinition("acp_native_shell_guard")).toMatchObject({
+      defaultValue: true,
+      scope: "both",
+      channel: "acp-config",
+      applies: "turn",
+    });
+    expect(settingDefinition("acp_native_shell_allowlist")).toMatchObject({
+      defaultValue: [],
+      scope: "both",
+      channel: "acp-config",
+      applies: "turn",
+    });
+  });
+  it("rejects non-boolean guard, non-string-list allowlist, and empty session ids", () => {
+    expect(() =>
+      AntigravityConfigSchema.parse({ acp_native_shell_guard: "yes" as unknown as boolean }),
+    ).toThrow();
+    expect(() =>
+      AntigravityConfigSchema.parse({ acp_native_shell_allowlist: "ses_1" as unknown as string[] }),
+    ).toThrow();
+    expect(() =>
+      AntigravityConfigSchema.parse({ acp_native_shell_allowlist: [1] as unknown as string[] }),
+    ).toThrow();
+    expect(() =>
+      AntigravityConfigSchema.parse({ acp_native_shell_allowlist: [""] }),
+    ).toThrow();
+  });
+  it("accepts explicit guard false and allowlisted session ids", () => {
+    const parsed = AntigravityConfigSchema.parse({
+      acp_native_shell_guard: false,
+      acp_native_shell_allowlist: ["ses_1", "ses_2"],
+    });
+    expect(parsed.acp_native_shell_guard).toBe(false);
+    expect(parsed.acp_native_shell_allowlist).toEqual(["ses_1", "ses_2"]);
   });
 });
 

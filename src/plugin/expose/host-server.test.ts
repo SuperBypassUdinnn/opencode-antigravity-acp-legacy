@@ -65,7 +65,7 @@ const BASE_DEFS: readonly SessionToolDefinition[] = [
   {
     id: "shell",
     name: "shell",
-    description: "Run shell command (hard-denylisted).",
+    description: "Run shell command.",
     inputSchema: { type: "object", properties: { command: { type: "string" } } },
   },
   {
@@ -256,9 +256,8 @@ describe("LocalToolBridgeServer GET /tools/list", () => {
       tools: Array<{ name: string; description: string; inputSchema: Record<string, unknown> }>
     }
     const names = body.tools.map((t) => t.name)
-    expect(names).toEqual(["subagent", "worktree_list", "skill", "gamepad-list"])
+    expect(names).toEqual(["subagent", "worktree_list", "skill", "shell", "gamepad-list"])
     expect(names).not.toContain("read")
-    expect(names).not.toContain("shell")
     expect(names).not.toContain("desktop_click")
 
     const subagent = body.tools.find((t) => t.name === "subagent")
@@ -280,7 +279,7 @@ describe("LocalToolBridgeServer GET /tools/list", () => {
     })
     expect(res.status).toBe(200)
     const body = (await res.json()) as { tools: Array<{ name: string }> }
-    expect(body.tools.map((t) => t.name)).toEqual(["subagent", "worktree_list", "skill", "desktop_click"])
+    expect(body.tools.map((t) => t.name)).toEqual(["subagent", "worktree_list", "skill", "shell", "desktop_click"])
   })
 
   it("returns { tools: [] } for an empty or unmatched allowlist", async () => {
@@ -365,7 +364,7 @@ describe("LocalToolBridgeServer POST /tools/call", () => {
     const { api, executeSpy } = makeSessionTool()
     const handle = await startServer({
       sessionTool: api,
-      allowlist: ["skill", "gamepad-list"],
+      allowlist: ["skill", "shell", "gamepad-list"],
       resolveSessionContext: (conv) => {
         if (conv === "conv_aux") return { openCodeSessionID: "ses_aux", isAux: true }
         if (conv === "conv_ok") return { openCodeSessionID: "ses_ok", isAux: false }
@@ -406,6 +405,14 @@ describe("LocalToolBridgeServer POST /tools/call", () => {
     })
     expect(resAux.status).toBe(403)
 
+    const resAuxShell = await fetch(`${handle.url}/tools/call`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ name: "shell", arguments: { command: "echo hi" }, meta: { "antigravity.google/conversation_id": "conv_aux" } }),
+    })
+    expect(resAuxShell.status).toBe(403)
+    expect(await resAuxShell.json()).toEqual({ error: "forbidden", reason: "auxiliary_session" })
+
     const resAuxLocal = await fetch(`${handle.url}/tools/call`, {
       method: "POST",
       headers,
@@ -421,7 +428,7 @@ describe("LocalToolBridgeServer POST /tools/call", () => {
     const { api, executeSpy } = makeSessionTool()
     const handle = await startServer({
       sessionTool: api,
-      allowlist: ["skill", "read", "shell"],
+      allowlist: ["skill", "read"],
       resolveSessionContext: () => ({ openCodeSessionID: "ses_1", isAux: false }),
     })
     const headers = {
@@ -444,6 +451,37 @@ describe("LocalToolBridgeServer POST /tools/call", () => {
 
     expect(executeSpy).not.toHaveBeenCalled()
     expect(mockGamepadExecute).not.toHaveBeenCalled()
+  })
+
+  it("allows bridged shell calls for primary sessions when allowlisted", async () => {
+    const { api, executeSpy } = makeSessionTool()
+    const handle = await startServer({
+      sessionTool: api,
+      allowlist: ["preset:coding"],
+      resolveSessionContext: () => ({ openCodeSessionID: "ses_1", isAux: false }),
+    })
+    const res = await fetch(`${handle.url}/tools/call`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${handle.token}`,
+      },
+      body: JSON.stringify({
+        name: "shell",
+        arguments: { command: "echo ok" },
+        meta: { "antigravity.google/conversation_id": "conv_1" },
+      }),
+    })
+    expect(res.status).toBe(200)
+    expect(await res.json()).toEqual({
+      content: [{ type: "text", text: "ok:shell" }],
+      isError: false,
+    })
+    expect(executeSpy).toHaveBeenCalledWith({
+      sessionID: "ses_1",
+      tool: "shell",
+      input: { command: "echo ok" },
+    })
   })
 
   it("rejects malformed JSON with 400 and bodies over 2 MiB with 413", async () => {
