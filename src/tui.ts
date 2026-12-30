@@ -264,12 +264,16 @@ export const AntigravityTuiPlugin = {
 
     const [badge, setBadge] = createSignal<BadgeSnapshot | undefined>(undefined)
     let refreshSeq = 0
+    let inFlight = false
     let scheduled = false
+    let scheduledAllowNonAcp = false
     let lastRefreshKey: string | undefined
 
-    const refreshBadge = async (force = false): Promise<void> => {
-      if (activeProviderID() !== ACP_PROVIDER_ID) return
+    const refreshBadge = async (opts: { force?: boolean; allowNonAcp?: boolean } = {}): Promise<void> => {
+      const { force = false, allowNonAcp = false } = opts
+      if (!allowNonAcp && activeProviderID() !== ACP_PROVIDER_ID) return
       const seq = ++refreshSeq
+      inFlight = true
       const sessionID = currentSessionID()
       const pendingID = sessionID === undefined ? pendingProfile.get() : undefined
       lastRefreshKey = `${sessionID ?? "home"}:${pendingID ?? ""}:${ACP_PROVIDER_ID}`
@@ -313,15 +317,20 @@ export const AntigravityTuiPlugin = {
         // Keep the previous snapshot on transient RPC failure; never log accountEmail.
         if (seq !== refreshSeq) return
         void error
+      } finally {
+        if (seq === refreshSeq) inFlight = false
       }
     }
 
-    const scheduleRefresh = () => {
+    const scheduleRefresh = (opts: { allowNonAcp?: boolean } = {}) => {
+      if (opts.allowNonAcp === true) scheduledAllowNonAcp = true
       if (scheduled) return
       scheduled = true
       queueMicrotask(() => {
+        const allowNonAcp = scheduledAllowNonAcp
         scheduled = false
-        void refreshBadge()
+        scheduledAllowNonAcp = false
+        void refreshBadge({ allowNonAcp })
       })
     }
 
@@ -334,11 +343,11 @@ export const AntigravityTuiPlugin = {
         get: () => pendingProfile.get(),
         set: (id) => {
           pendingProfile.set(id)
-          void refreshBadge()
+          void refreshBadge({ allowNonAcp: true })
         },
       },
       onStateChanged: () => {
-        void refreshBadge()
+        void refreshBadge({ allowNonAcp: true })
       },
     })
 
@@ -404,8 +413,9 @@ export const AntigravityTuiPlugin = {
       })
     }
 
-    if (activeProviderID() === ACP_PROVIDER_ID) {
-      void refreshBadge()
+    const providerUi = getExperimentalProviderUi(ctx)
+    if (activeProviderID() === ACP_PROVIDER_ID || providerUi !== undefined) {
+      void refreshBadge({ allowNonAcp: providerUi !== undefined })
     }
 
     if (typeof ctx.data?.on === "function") {
@@ -424,7 +434,6 @@ export const AntigravityTuiPlugin = {
       })
     }
 
-    const providerUi = getExperimentalProviderUi(ctx)
     if (providerUi !== undefined) {
       providerUi.register({
         providerID: ACP_PROVIDER_ID,
@@ -433,7 +442,13 @@ export const AntigravityTuiPlugin = {
           name: "Antigravity (ACP)",
           category: "Popular",
           searchText: "antigravity agy gemini google acp profile",
-          status: () => formatAuthEntryStatus(badge()),
+          status: () => {
+            const snapshot = badge()
+            if (snapshot === undefined && !inFlight) {
+              scheduleRefresh({ allowNonAcp: true })
+            }
+            return formatAuthEntryStatus(snapshot)
+          },
           run: async () => {
             await showProfiles(makeDashboardContext())
           },
@@ -451,18 +466,19 @@ export const AntigravityTuiPlugin = {
           const res = await rpc.profileSelect({ sessionID: input.sessionID, profileID: pending })
           if (res.ok) {
             pendingProfile.set(undefined)
-            void refreshBadge()
+            void refreshBadge({ allowNonAcp: true })
             return
           }
           if (res.code === "profile-not-found") {
             pendingProfile.set(undefined)
-            void refreshBadge()
+            void refreshBadge({ allowNonAcp: true })
           }
           throw new Error(res.message)
         },
       })
     } else if (typeof ctx.data?.on === "function") {
       ctx.data.on("session.created", (event) => {
+        if (event.data.parentID !== undefined) return
         const pending = pendingProfile.get()
         if (pending === undefined) return
         const eventProviderID = event.data.model?.providerID ?? activeProviderID()
@@ -473,7 +489,7 @@ export const AntigravityTuiPlugin = {
             const res = await rpc.profileSelect({ sessionID, profileID: pending })
             if (res.ok) {
               pendingProfile.set(undefined)
-              void refreshBadge()
+              void refreshBadge({ allowNonAcp: true })
               if (res.hadStoredSession === true) {
                 ctx.ui.toast.show({
                   title: "Profile binding delayed",
@@ -485,7 +501,7 @@ export const AntigravityTuiPlugin = {
             }
             if (res.code === "profile-not-found") {
               pendingProfile.set(undefined)
-              void refreshBadge()
+              void refreshBadge({ allowNonAcp: true })
             }
             ctx.ui.toast.show({
               title: "Profile binding failed",

@@ -1754,6 +1754,40 @@ describe("footer badge slots and route guard", () => {
       dispose()
     })
   })
+
+  it("renders prompt.footer.status on a session route while home.footer.status returns falsy", async () => {
+    const h = host({
+      route: { type: "session", sessionID: "sess-42" },
+      width: 120,
+      rpc: {
+        status: vi.fn().mockResolvedValue({
+          activeProfile: profile("work"),
+          defaultProfile: profile("default"),
+          login: { signedIn: true, message: "ok", accountEmail: "work@example.com" },
+        }),
+      },
+    })
+    await vi.waitFor(() => {
+      expect(h.rpc.status).toHaveBeenCalledTimes(1)
+    })
+
+    const homeClaim = h.ui.slot.mock.calls.find(
+      (call): call is [Extract<SlotClaim, { append: "home.footer.status" }>] =>
+        call[0].append === "home.footer.status",
+    )?.[0]
+    const promptClaim = h.ui.slot.mock.calls.find(
+      (call): call is [Extract<SlotClaim, { append: "prompt.footer.status" }>] =>
+        call[0].append === "prompt.footer.status",
+    )?.[0]
+
+    await createRoot(async (dispose) => {
+      const homeNode = homeClaim!.render({})
+      const promptNode = promptClaim!.render({ sessionID: "sess-42", mode: "normal", showDetails: false })
+      expect(homeNode).toBeFalsy()
+      expect(renderedText(promptNode)).toBe("ag: work (work@example.com)")
+      dispose()
+    })
+  })
 })
 
 describe("slash commands", () => {
@@ -1860,9 +1894,87 @@ describe("experimental.providerUi fork hooks", () => {
     ).rejects.toThrow("profile work not found")
     expect(h.pendingState.pendingProfileID).toBeUndefined()
   })
+  it("refreshes /auth status on non-ACP models including after onStateChanged and keeps footer badge hidden", async () => {
+    const h = host({
+      withProviderUi: true,
+      route: { type: "home" },
+      model: { providerID: "openai", modelID: "gpt-5" },
+      rpc: {
+        status: vi.fn()
+          .mockResolvedValueOnce({
+            defaultProfile: profile("default"),
+            login: { signedIn: false, message: "not signed in" },
+          })
+          .mockResolvedValueOnce({
+            defaultProfile: profile("work"),
+            login: { signedIn: true, message: "ok", accountEmail: "work@example.com" },
+          }),
+        profiles: vi.fn().mockResolvedValueOnce({ profiles: [profile("default"), profile("work")] }),
+        profileSetDefault: vi.fn().mockResolvedValueOnce({ ok: true }),
+      },
+    })
+
+    const reg = h.getRegistration()!
+    await vi.waitFor(() => {
+      expect(reg.auth?.status()).toEqual({
+        connected: false,
+        summary: "default · signed out",
+        attention: "warning",
+      })
+    })
+
+    // Footer badge stays hidden while active model is non-ACP.
+    const homeClaim = h.ui.slot.mock.calls.find(
+      (call): call is [Extract<SlotClaim, { append: "home.footer.status" }>] =>
+        call[0].append === "home.footer.status",
+    )?.[0]
+    await createRoot(async (dispose) => {
+      expect(homeClaim!.render({})).toBeFalsy()
+      dispose()
+    })
+
+    // Mutation through showProfiles triggers onStateChanged and refreshes /auth even on non-ACP.
+    h.ui.dialog.select
+      .mockResolvedValueOnce("work")
+      .mockResolvedValueOnce("set-default")
+      .mockResolvedValueOnce(undefined)
+    await reg.auth!.run()
+    await vi.waitFor(() => {
+      expect(reg.auth?.status()).toEqual({
+        connected: true,
+        summary: "work · work@example.com",
+      })
+    })
+  })
 })
 
 describe("stock OpenCode session.created fallback", () => {
+  it("ignores child sessions (parentID set) so subagents never consume pendingProfileID", async () => {
+    const h = host({
+      withProviderUi: false,
+      initialPendingProfileID: "work",
+      rpc: {
+        status: vi.fn().mockResolvedValue({ defaultProfile: profile("default"), login: { signedIn: true, message: "ok" } }),
+        profiles: vi.fn().mockResolvedValue({ profiles: [profile("default"), profile("work")] }),
+        profileLoginStatus: vi.fn().mockResolvedValue({ signedIn: true, message: "ok" }),
+        profileSelect: vi.fn(),
+      },
+    })
+
+    h.emit("session.created", {
+      type: "session.created",
+      data: {
+        sessionID: "sess-child",
+        parentID: "sess-parent",
+        model: { providerID: "antigravity-acp", modelID: "gemini-helium" },
+      },
+    })
+
+    await Promise.resolve()
+    expect(h.rpc.profileSelect).not.toHaveBeenCalled()
+    expect(h.pendingState.pendingProfileID).toBe("work")
+  })
+
   it("binds pending profile on ACP session.created, emits race toast when hadStoredSession is true, and ignores non-ACP", async () => {
     const h = host({
       withProviderUi: false,
