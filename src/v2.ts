@@ -510,13 +510,12 @@ export const AntigravityV2Plugin = Plugin.define({
       replaySupported: true,
       onDiagnostic,
     })
-    // Register this generation's router fetch for the process-wide aisdk
-    // indirection. Stale aisdk closures captured by an earlier plugin
-    // generation (a reload re-runs setup while turns are in flight) delegate
-    // to the newest registration through activeFetch instead of hitting the
-    // disposed manager, so the in-flight turn recovers via the persisted
-    // session bindings and ACP session-map replay.
-    const routerGeneration = setActiveRouter((input, init) => router.fetch(input, init))
+    // Register this generation's router fetch keyed by OpenCode location so
+    // reloads delegate to the newest generation for this location without
+    // letting sibling locations hijack each other's router, permission, or
+    // form closures.
+    const locationKey = ctx.location.directory
+    const routerGeneration = setActiveRouter((input, init) => router.fetch(input, init), locationKey)
 
     // Dashboard RPC services. `getProfile` resolves a profile id to its
     // ProfileInfo for the quota and auth subprocesses. The settings service is
@@ -748,7 +747,7 @@ export const AntigravityV2Plugin = Plugin.define({
       await ctx.session.hook(
         "http.request",
         async (event: { request: Request; response?: Response }) => {
-          event.response = await activeFetch()(event.request)
+          event.response = await activeFetch(locationKey)(event.request)
         },
         { providerID: ACP_PROVIDER_ID },
       ),
@@ -772,7 +771,7 @@ export const AntigravityV2Plugin = Plugin.define({
       // Unregister only when this generation is still the newest one; after a
       // reload the newer setup owns the registration and this cleanup must not
       // drop it.
-      clearActiveRouter(routerGeneration)
+      clearActiveRouter(routerGeneration, locationKey)
       lifetime.abort(new Error("Antigravity plugin disposed"))
       await bridgeServer?.close()
       for (const reg of registrations) {

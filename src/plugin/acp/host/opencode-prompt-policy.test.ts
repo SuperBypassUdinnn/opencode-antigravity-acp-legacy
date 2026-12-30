@@ -84,4 +84,72 @@ describe("applyPromptPolicy", () => {
     expect(system[1]!.text).toContain("code-review")
     expect(system[1]!.text.length / 3.5).toBeLessThan(1200)
   })
+
+  it("filters OpenCode v2 metadata.experimental.instructions arrays and drops the built-in harness prompt", () => {
+    const policy = createPromptPolicy({ overlay: AGY_OVERLAY_TEXT })
+    const harness = {
+      type: "text",
+      text: "You are an AI agent running in OpenCode, a coding agent harness.\n# Harness\n...",
+    } as SystemPart
+    const joined = {
+      type: "text",
+      text: [
+        "agents rules",
+        "skill list",
+        "codemode js",
+        "codemode agents",
+        "mcp guidance",
+        "Wed Dec 30 2026",
+        "<env>home</env>",
+        "custom note",
+      ].join("\n\n"),
+      metadata: {
+        experimental: {
+          instructions: [
+            { key: "core/instructions", text: "agents rules" },
+            { key: "core/skill-guidance", text: "skill list" },
+            { key: "core/codemode", text: "codemode js" },
+            { key: "core/codemode-agents", text: "codemode agents" },
+            { key: "core/mcp-guidance", text: "mcp guidance" },
+            { key: "core/date", text: "Wed Dec 30 2026" },
+            { key: "core/environment", text: "<env>home</env>" },
+            { key: "user/custom", text: "custom note" },
+          ],
+        },
+      },
+    } as SystemPart
+    const system = [harness, joined]
+    applyPromptPolicy(system, policy)
+
+    expect(system).toHaveLength(2)
+    expect(system[0]!.text).toBe("agents rules\n\ncustom note")
+    const meta = system[0]?.metadata as
+      | { experimental?: { instructions?: Array<{ key: string }> } }
+      | undefined
+    expect(meta?.experimental?.instructions?.map((e) => e.key)).toEqual([
+      "core/instructions",
+      "user/custom",
+    ])
+    expect(system[1]!.text).toBe(AGY_OVERLAY_TEXT)
+  })
+
+  it("omits a metadata.experimental.instructions part when every entry is dropped and preserves custom agent system[0]", () => {
+    const policy = createPromptPolicy({ overlay: AGY_OVERLAY_TEXT })
+    const customAgent = { type: "text", text: "You are a specialized release auditor." } as SystemPart
+    const allDropped = {
+      type: "text",
+      text: "codemode js",
+      metadata: {
+        experimental: {
+          instructions: [{ key: "core/codemode", text: "codemode js" }],
+        },
+      },
+    } as SystemPart
+    const system = [customAgent, allDropped]
+    applyPromptPolicy(system, policy)
+
+    expect(system).toHaveLength(2)
+    expect(system[0]!).toBe(customAgent)
+    expect(system[1]!.text).toBe(AGY_OVERLAY_TEXT)
+  })
 })

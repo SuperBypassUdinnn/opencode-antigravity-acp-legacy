@@ -19,9 +19,13 @@ describe("ACP_DROPPED_INSTRUCTION_KEYS", () => {
   it("lists the observed OpenCode-only instruction keys", () => {
     expect(ACP_DROPPED_INSTRUCTION_KEYS).toEqual([
       "core/codemode",
+      "core/codemode-agents",
       "core/skill-guidance",
       "core/reference-guidance",
+      "core/mcp-guidance",
       "core/mcp-instructions",
+      "core/date",
+      "core/environment",
     ])
   })
 })

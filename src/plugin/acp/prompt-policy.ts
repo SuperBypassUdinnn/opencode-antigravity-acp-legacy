@@ -17,9 +17,13 @@ import { contentFingerprint, hasSerializablePart, type GeminiContent, type Gemin
  */
 export const ACP_DROPPED_INSTRUCTION_KEYS: string[] = [
   "core/codemode",
+  "core/codemode-agents",
   "core/skill-guidance",
   "core/reference-guidance",
+  "core/mcp-guidance",
   "core/mcp-instructions",
+  "core/date",
+  "core/environment",
 ]
 
 /**

@@ -60,14 +60,38 @@ describe("mapToolForDisplay", () => {
     })
   })
 
-  it("maps the read family to the native read name and canonical path key", () => {
-    expect(mapToolForDisplay("read_file")).toEqual({
+  it("maps the read family to the native read name with path, offset, and limit keys", () => {
+    const expected = {
       name: "read",
-      inputFields: [{ key: "path", aliases: ["Path"] }],
+      inputFields: [
+        { key: "path", aliases: ["Path"] },
+        { key: "offset", aliases: ["StartLine"] },
+        { key: "limit", aliases: ["EndLine"] },
+      ],
+    }
+    expect(mapToolForDisplay("read_file")).toEqual(expected)
+    expect(mapToolForDisplay("read")).toEqual(expected)
+    expect(redactInput({ Path: "/a.ts", StartLine: 100, EndLine: 150 }, expected.inputFields)).toEqual({
+      path: "/a.ts",
+      offset: 100,
+      limit: 51,
     })
-    expect(mapToolForDisplay("read")).toEqual({
-      name: "read",
-      inputFields: [{ key: "path", aliases: ["Path"] }],
+    expect(redactInput({ Path: "/a.ts", EndLine: 50 }, expected.inputFields)).toEqual({
+      path: "/a.ts",
+      limit: 50,
+    })
+    expect(redactInput({ Path: "/a.ts", StartLine: 100 }, expected.inputFields)).toEqual({
+      path: "/a.ts",
+      offset: 100,
+    })
+    expect(redactInput({ Path: "/a.ts", StartLine: 200, EndLine: 160 }, expected.inputFields)).toEqual({
+      path: "/a.ts",
+      offset: 200,
+    })
+    expect(redactInput({ Path: "/a.ts", offset: 10, limit: 25 }, expected.inputFields)).toEqual({
+      path: "/a.ts",
+      offset: 10,
+      limit: 25,
     })
   })
 
