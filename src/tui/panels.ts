@@ -88,10 +88,30 @@ export function formatResetStamp(iso: string | undefined, opts: { timeZone?: str
   return `resets ${parts.day} ${parts.month} ${parts.hour}:${parts.minute}`
 }
 
+/** Compact remaining countdown until `iso` relative to `now`, e.g. `(2d 13h 35m)`. */
+function formatResetCountdown(iso: string | undefined, now: number): string {
+  if (iso === undefined || iso === "") return ""
+  const target = new Date(iso).getTime()
+  if (Number.isNaN(target)) return ""
+  const diffMs = target - now
+  if (diffMs <= 0) return " (ready)"
+  const totalMinutes = Math.floor(diffMs / 60_000)
+  const days = Math.floor(totalMinutes / (24 * 60))
+  const hours = Math.floor((totalMinutes % (24 * 60)) / 60)
+  const minutes = totalMinutes % 60
+  if (days > 0) return ` (${days}d ${hours}h ${minutes}m)`
+  if (hours > 0) return ` (${hours}h ${minutes}m)`
+  return ` (${minutes}m)`
+}
+
 /** Quota popup rows mirroring the `agy usage` shape: one line per model group
- * (Gemini Models, Claude and GPT models) and its weekly/5h tiers. Pass
- * `opts.timeZone` for deterministic stamps in tests. */
-export function quotaRows(buckets: Array<{ label: string; group?: string; window?: string; remainingPercent?: number; resetsAt?: string }> | undefined, opts: { timeZone?: string } = {}): string[] {
+ * (Gemini Models, Claude and GPT models) and its 1w/5h tiers with two-decimal
+ * remaining percent and optional countdown. Pass `opts.timeZone`/`opts.now` for
+ * deterministic stamps in tests. */
+export function quotaRows(
+  buckets: Array<{ label: string; group?: string; window?: string; remainingPercent?: number; resetsAt?: string }> | undefined,
+  opts: { timeZone?: string; now?: number } = {},
+): string[] {
   if (buckets === undefined) return ["Quota has not been loaded yet."]
   if (buckets.length === 0) return ["No quota buckets reported by agy usage."]
   const rows: string[] = []
@@ -101,9 +121,12 @@ export function quotaRows(buckets: Array<{ label: string; group?: string; window
       if (bucket.group !== undefined && bucket.group !== "") rows.push(bucket.group)
       lastGroup = bucket.group
     }
-    const tier = bucket.window === "weekly" || bucket.window === "5h" ? bucket.window : bucket.label
-    const remaining = bucket.remainingPercent === undefined ? "unknown" : `${bucket.remainingPercent}%`
-    const reset = bucket.resetsAt === undefined ? "reset time unknown" : formatResetStamp(bucket.resetsAt, opts)
+    const tier = bucket.window === "weekly" ? "1w" : bucket.window === "5h" ? "5h" : bucket.label
+    const remaining = bucket.remainingPercent === undefined ? "unknown" : `${bucket.remainingPercent.toFixed(2)}%`
+    const reset =
+      bucket.resetsAt === undefined
+        ? "reset time unknown"
+        : `${formatResetStamp(bucket.resetsAt, opts)}${opts.now !== undefined ? formatResetCountdown(bucket.resetsAt, opts.now) : ""}`
     rows.push(`  ${tier}: ${remaining} remaining, ${reset}`)
   }
   return rows
@@ -372,14 +395,17 @@ export async function showStatus(ctx: DashboardContext): Promise<void> {
       : "r refresh   esc close"
 
     const { renderInfoView } = await import("./view")
-    const action = await showKeyedInfoDialog<"refresh" | "retry">(ui.dialog, (onAction) =>
-      renderInfoView({
-        title: "Antigravity status",
-        lines,
-        bindings,
-        footerHint,
-        onAction,
-      }),
+    const action = await showKeyedInfoDialog<"refresh" | "retry">(
+      ui.dialog,
+      (onAction) =>
+        renderInfoView({
+          title: "Antigravity status",
+          lines,
+          bindings,
+          footerHint,
+          onAction,
+        }),
+      { size: "medium", centered: false },
     )
 
     if (action === "refresh") {
@@ -871,18 +897,22 @@ export async function showQuota(ctx: DashboardContext): Promise<void> {
     }
     force = false
 
-    const state = formatQuotaCacheState(result.fetchedAt, now ? now() : Date.now())
-    const rows = result.ok ? quotaRows(result.buckets) : [`Error: ${result.error}`]
+    const currentNow = now ? now() : Date.now()
+    const state = formatQuotaCacheState(result.fetchedAt, currentNow)
+    const rows = result.ok ? quotaRows(result.buckets, { now: currentNow }) : [`Error: ${result.error}`]
     const { renderInfoView } = await import("./view")
-    const action = await showKeyedInfoDialog<"refresh" | "switch">(ui.dialog, (onAction) =>
-      renderInfoView({
-        title: `Quota — ${profileID}`,
-        subtitle: state.label,
-        lines: rows,
-        bindings: { r: "refresh", s: "switch" },
-        footerHint: "r refresh   s switch profile   esc close",
-        onAction,
-      }),
+    const action = await showKeyedInfoDialog<"refresh" | "switch">(
+      ui.dialog,
+      (onAction) =>
+        renderInfoView({
+          title: `Quota — ${profileID}`,
+          subtitle: state.label,
+          lines: rows,
+          bindings: { r: "refresh", s: "switch" },
+          footerHint: "r refresh   s switch profile   esc close",
+          onAction,
+        }),
+      { size: "medium", centered: false },
     )
 
     if (action === "refresh") {
@@ -909,7 +939,9 @@ export async function showQuota(ctx: DashboardContext): Promise<void> {
 async function showKeyedInfoDialog<Action extends string, Content = unknown>(
   dialog: WideContentDialog<Content> & { clear(): void },
   render: (onAction: (action: Action) => void) => Content,
+  options: { size?: "medium" | "large" | "xlarge"; centered?: boolean } = {},
 ): Promise<Action | "close"> {
+  const { size = "medium", centered = false } = options
   let closed = false
   let settled = false
   let resolveAction!: (action: Action | "close") => void
@@ -933,7 +965,7 @@ async function showKeyedInfoDialog<Action extends string, Content = unknown>(
     },
   )
   if (!closed) {
-    dialog.set({ size: "large", centered: true })
+    dialog.set({ size, centered })
   }
   return wait
 }

@@ -19,7 +19,7 @@ import { renderProfileBadge } from "./tui/view"
  * `/antigravity` (alias `/ag`) TUI plugin: the agy-only profile dashboard.
  *
  * Plugin id is `opencode-antigravity-acp`. Registers:
- * - `/antigravity` (alias `/ag`, supporting `/ag profile` shorthand)
+ * - `/antigravity` (alias `/ag`, launches dashboard immediately from autocomplete)
  * - `/ag-profile` (alias `/antigravity-profile`)
  * - route-guarded `home.footer.status` and `prompt.footer.status` badges
  *   visible only when `antigravity-acp` is the active model provider
@@ -527,7 +527,7 @@ export const AntigravityTuiPlugin = {
           title: "Antigravity profile dashboard",
           group: "Antigravity",
           palette: true,
-          slash: { name: "antigravity", aliases: ["ag"], arguments: true },
+          slash: { name: "antigravity", aliases: ["ag"] },
           run: async (input) => {
             if (input?.trim().toLowerCase() === "profile") {
               await showQuickProfilePicker(makeDashboardContext())

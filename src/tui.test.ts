@@ -330,7 +330,7 @@ describe("Antigravity TUI dashboard", () => {
     })
     const dashboard = commands.find((c) => c.id === "antigravity.dashboard")
     const switcher = commands.find((c) => c.id === "antigravity.profile.switch")
-    expect(dashboard?.slash).toEqual({ name: "antigravity", aliases: ["ag"], arguments: true })
+    expect(dashboard?.slash).toEqual({ name: "antigravity", aliases: ["ag"] })
     expect(switcher?.slash).toEqual({ name: "ag-profile", aliases: ["antigravity-profile"] })
     expect(switcher?.title).toBe("Switch Antigravity profile")
     expect(switcher?.group).toBe("Antigravity")

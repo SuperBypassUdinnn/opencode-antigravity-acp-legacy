@@ -96,6 +96,29 @@ describe("parseAgyUsageJson", () => {
     expect(result.value.buckets[0]!.remainingPercent).toBe(30)
   })
 
+  it("preserves two decimal places on remaining_fraction", () => {
+    const result = parseAgyUsageJson(
+      JSON.stringify({
+        command: {
+          data: {
+            groups: [
+              {
+                name: "Gemini Models",
+                buckets: [
+                  { name: "Weekly Limit Remaining", window: "weekly", remaining_fraction: 0.3016259968280792 },
+                  { name: "Five Hour Limit Remaining", window: "5h", remaining_fraction: 0.049113865941762924 },
+                ],
+              },
+            ],
+          },
+        },
+      }),
+    )
+    expect(result.ok).toBe(true)
+    if (!result.ok) throw new Error("unreachable")
+    expect(result.value.buckets.map((b) => b.remainingPercent)).toEqual([30.16, 4.91])
+  })
+
   it("carries agy model groups into buckets and reads name when label is null", () => {
     const agyOutput = JSON.stringify({
       command: {

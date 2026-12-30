@@ -163,14 +163,15 @@ describe("quotaRows", () => {
     { label: "Five Hour Limit Remaining", group: "Claude and GPT models", window: "5h", remainingPercent: 100 },
   ]
 
-  it("mirrors the agy usage shape: one header per model group, weekly and 5h tiers", () => {
-    expect(quotaRows(buckets, { timeZone: "UTC" })).toEqual([
+  it("mirrors the agy usage shape: one header per model group, 1w and 5h tiers with two decimals and countdown", () => {
+    const fixedNow = Date.parse("2026-12-25T16:54:41Z")
+    expect(quotaRows(buckets, { timeZone: "UTC", now: fixedNow })).toEqual([
       "Gemini Models",
-      "  weekly: 95% remaining, resets 28 Dec 06:29",
-      "  5h: 100% remaining, resets 24 Dec 09:44",
+      "  1w: 95.00% remaining, resets 28 Dec 06:29 (2d 13h 35m)",
+      "  5h: 100.00% remaining, resets 24 Dec 09:44 (ready)",
       "Claude and GPT models",
-      "  weekly: 50% remaining, resets 27 Dec 01:36",
-      "  5h: 100% remaining, reset time unknown",
+      "  1w: 50.00% remaining, resets 27 Dec 01:36 (1d 8h 42m)",
+      "  5h: 100.00% remaining, reset time unknown",
     ])
   })
 
@@ -863,10 +864,10 @@ describe("showQuota (view-only dialog with r/s/esc)", () => {
     expect(ui.dialog.alert).not.toHaveBeenCalled()
     expect(ui.dialog.confirm).not.toHaveBeenCalled()
     expect(ui.dialog.clear).toHaveBeenCalledTimes(1)
-    expect(ui.dialog.set).toHaveBeenCalledWith({ size: "large", centered: true })
-    expect(renderedTexts[0]).toContain("80%")
+    expect(ui.dialog.set).toHaveBeenCalledWith({ size: "medium", centered: false })
+    expect(renderedTexts[0]).toContain("80.00%")
     expect(renderedTexts[0]).toContain("r refresh   s switch profile   esc close")
-    expect(renderedTexts[1]).toContain("75%")
+    expect(renderedTexts[1]).toContain("75.00%")
     expect(rpc.quotaGet).toHaveBeenNthCalledWith(1, { profileID: "default", force: false })
     expect(rpc.quotaGet).toHaveBeenNthCalledWith(2, { profileID: "default", force: true })
   })
@@ -896,7 +897,7 @@ describe("showQuota (view-only dialog with r/s/esc)", () => {
         mockKeyboardHandlers[0]!({ name: "s", preventDefault: vi.fn(), stopPropagation: vi.fn() })
       })
       .mockImplementationOnce((render: () => unknown, onClose?: () => void) => {
-        expect(JSON.stringify(render())).toContain("99%")
+        expect(JSON.stringify(render())).toContain("99.00%")
         onClose?.()
       })
     ui.dialog.select.mockResolvedValueOnce("work")
@@ -1085,6 +1086,7 @@ describe("showStatus (view-only dialog with r/x/esc)", () => {
     await showStatus(ctx)
 
     expect(ui.dialog.select).not.toHaveBeenCalled()
+    expect(ui.dialog.set).toHaveBeenCalledWith({ size: "medium", centered: false })
     expect(renderedTexts[0]).toContain("me@example.com")
     expect(renderedTexts[0]).toContain("r refresh   esc close")
     expect(renderedTexts[1]).toContain("fresh@example.com")

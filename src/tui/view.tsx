@@ -55,7 +55,7 @@ export function renderInfoView<Action extends string>(props: {
     props.onAction(action)
   })
   return (
-    <box flexDirection="column" paddingLeft={2} paddingRight={2} gap={1}>
+    <box flexDirection="column" paddingLeft={2} paddingRight={2} paddingBottom={1} gap={1}>
       <box flexDirection="row" justifyContent="space-between">
         <text>{props.title}</text>
         <text>esc</text>

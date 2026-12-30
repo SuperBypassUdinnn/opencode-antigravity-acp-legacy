@@ -60,13 +60,14 @@ describe("renderInfoView", () => {
     const node = renderInfoView({
       title: "Quota — default",
       subtitle: "quota cache fresh",
-      lines: ["Gemini Models", "  weekly: 32% remaining"],
+      lines: ["Gemini Models", "  1w: 30.16% remaining"],
       bindings,
       footerHint: "r refresh   s switch profile   esc close",
       onAction: (action) => actions.push(action),
-    }) as unknown as { type: string }
+    }) as unknown as { type: string; props: { paddingBottom?: number } }
 
     expect(node.type).toBe("box")
+    expect(node.props.paddingBottom).toBe(1)
     expect(keyboardHandlers).toHaveLength(1)
     const preventDefault = vi.fn()
     const stopPropagation = vi.fn()
