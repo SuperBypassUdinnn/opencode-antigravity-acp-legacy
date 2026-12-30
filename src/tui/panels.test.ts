@@ -833,6 +833,8 @@ describe("showQuota (in-place looping select)", () => {
       }) => {
         expect(opts.options.some((o) => o.title.includes("75%"))).toBe(false)
         expect(opts.options.some((o) => o.title.includes("80%"))).toBe(true)
+        // DialogSelect filters out disabled===true options, so info rows must stay enabled.
+        expect(opts.options.every((o) => o.disabled !== true)).toBe(true)
         expect(opts.options.some((o) => o.value === "refresh")).toBe(true)
         expect(opts.options.some((o) => o.value === "switch")).toBe(true)
         expect(opts.options.some((o) => o.value === "back")).toBe(true)
@@ -1049,12 +1051,14 @@ describe("showStatus (accountEmail + Refresh status)", () => {
     })
 
     ui.dialog.select
-      .mockImplementationOnce(async (opts: { options: Array<{ title: string; value: string }> }) => {
+      .mockImplementationOnce(async (opts: { options: Array<{ title: string; value: string; disabled?: boolean }> }) => {
         expect(opts.options.some((o) => o.title.includes("me@example.com"))).toBe(true)
+        expect(opts.options.every((o) => o.disabled !== true)).toBe(true)
         return "refresh"
       })
-      .mockImplementationOnce(async (opts: { options: Array<{ title: string; value: string }> }) => {
+      .mockImplementationOnce(async (opts: { options: Array<{ title: string; value: string; disabled?: boolean }> }) => {
         expect(opts.options.some((o) => o.title.includes("fresh@example.com"))).toBe(true)
+        expect(opts.options.every((o) => o.disabled !== true)).toBe(true)
         return "back"
       })
 

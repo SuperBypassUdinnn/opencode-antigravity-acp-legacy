@@ -155,9 +155,8 @@ describe("createOpencodeShadowSubagentBridge", () => {
     expect(shadow.updates.some((metadata) => metadata?.state === "reporting" && metadata?.childID === "26a57d9b-f73b-4b0a-9be0-00b19c43996f")).toBe(true)
     const report = shadow.synthetics.find((notice) => notice.sessionID === "ses_shadow_1")
     expect(report?.text).toBe("SUBAGENT_OK report")
-    const notice = shadow.synthetics.find((candidate) => candidate.sessionID === "ses_parent")
-    expect(notice?.text).toContain("subagent (self")
-    expect(notice?.metadata).toMatchObject({ source: "subagent", childID: "26a57d9b-f73b-4b0a-9be0-00b19c43996f", agent: "self", state: "completed" })
+    // Parent must NOT receive a queued synthetic wakeup (prevents duplicate turns / quota burn).
+    expect(shadow.synthetics.find((candidate) => candidate.sessionID === "ses_parent")).toBeUndefined()
   }, 5_000)
 
   it("degrades without hook evidence: completed metadata, no synthetic, no fabrication", async () => {

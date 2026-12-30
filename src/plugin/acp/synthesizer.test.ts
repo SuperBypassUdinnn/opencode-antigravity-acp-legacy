@@ -271,16 +271,16 @@ describe("SseSynthesizer", () => {
     expect(s.occupancy()).toEqual({ used: 800_000, size: 1_048_576 })
   })
 
-  it("progressive usage frames deduplicate unchanged values, clamp to model window, and track mid-turn drops", () => {
+  it("progressive usage frames deduplicate unchanged values, clamp to model window, and stay monotonic mid-turn", () => {
     const s = synth()
     s.markPromptWritten()
     s.onUpdate(messageChunk("working"))
     s.onUpdate(usageUpdate({ used: 0, size: 1_048_576 })) // ignored (non-positive)
     s.onUpdate(usageUpdate({ used: 400_000, size: 1_048_576 }))
     s.onUpdate(usageUpdate({ used: 400_000, size: 1_048_576 })) // duplicate suppressed
+    s.onUpdate(usageUpdate({ used: 220_000, size: 1_048_576 })) // transient mid-turn drop suppressed
     s.onUpdate(usageUpdate({ used: 2_000_000, size: 2_000_000 })) // clamped to 1_048_576
     s.onUpdate(usageUpdate({ used: 1_500_000, size: 2_000_000 })) // still clamps to 1_048_576 -> suppressed
-    s.onUpdate(usageUpdate({ used: 220_000, size: 1_048_576 })) // mid-turn compaction drop emitted
     const usageFrames = s
       .chunks()
       .filter((c) => c.includes("usageMetadata"))
@@ -288,7 +288,6 @@ describe("SseSynthesizer", () => {
     expect(usageFrames).toEqual([
       { usageMetadata: { promptTokenCount: 400_000, totalTokenCount: 400_000 } },
       { usageMetadata: { promptTokenCount: 1_048_576, totalTokenCount: 1_048_576 } },
-      { usageMetadata: { promptTokenCount: 220_000, totalTokenCount: 220_000 } },
     ])
     // Peak occupancy retains the maximum observed value.
     expect(s.occupancy()).toEqual({ used: 2_000_000, size: 2_000_000 })

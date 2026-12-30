@@ -363,11 +363,10 @@ export async function showStatus(ctx: DashboardContext): Promise<void> {
     }
     lines.push("Runtime: ACP via agy (opencode-antigravity-acp)")
 
-    const options: Array<{ title: string; value: string; description?: string; disabled?: boolean }> = [
+    const options: Array<{ title: string; value: string; description?: string }> = [
       ...lines.map((line, index) => ({
         title: line,
         value: `__status_${index}__`,
-        disabled: true,
       })),
       {
         title: "Refresh status",
@@ -895,12 +894,11 @@ export async function showQuota(ctx: DashboardContext): Promise<void> {
 
     const state = formatQuotaCacheState(result.fetchedAt, now ? now() : Date.now())
     const rows = result.ok ? quotaRows(result.buckets) : [`Error: ${result.error}`]
-    const options: Array<{ title: string; value: string; description?: string; disabled?: boolean }> = [
-      { title: `Profile: ${profileID}`, value: "__info_header__", description: state.label, disabled: true },
+    const options: Array<{ title: string; value: string; description?: string }> = [
+      { title: `Profile: ${profileID}`, value: "__info_header__", description: state.label },
       ...rows.map((row, index) => ({
         title: row,
         value: `__info_row_${index}__`,
-        disabled: true,
       })),
       {
         title: "Refresh quota (bypass 60s cache)",
