@@ -18,18 +18,27 @@ vi.mock("@opentui/solid/jsx-dev-runtime", () => ({
   Fragment: (props: { children?: unknown }) => props.children,
 }))
 
+import type { RpcClient } from "@opencode/client"
+import type { AntigravityDashboardRpc } from "../plugin/dashboard-rpc"
 import type { SettingView } from "../plugin/settings-service"
 import {
   buildManualLoginInstructions,
   CLOSE_ITEM,
   DASHBOARD_AREAS,
   dashboardMenuOptions,
+  type DashboardContext,
   formatDoctorReport,
   formatQuotaCacheState,
   formatResetStamp,
   formatSettingProvenance,
   paginateDoctorReport,
   quotaRows,
+  showLogin,
+  showProfiles,
+  showQuickProfilePicker,
+  showQuota,
+  showSettings,
+  showStatus,
   statusDescription,
 } from "./panels"
 
@@ -523,5 +532,676 @@ describe("paginateDoctorReport", () => {
     expect(page3.text).toContain("static until refreshed.")
     expect(page3.text).toContain("line 5")
     expect(page3.text).not.toContain("line 1")
+  })
+})
+
+function makePanelHarness(overrides: {
+  rpc?: Partial<Record<keyof RpcClient<typeof AntigravityDashboardRpc>, ReturnType<typeof vi.fn>>>
+  currentSessionID?: string
+  pendingProfileID?: string
+  now?: () => number
+} = {}) {
+  const rpc = {
+    status: vi.fn(),
+    profiles: vi.fn(),
+    profileCreate: vi.fn(),
+    profileSelect: vi.fn(),
+    profileSetDefault: vi.fn(),
+    profileDelete: vi.fn(),
+    profileRetryAfterReview: vi.fn(),
+    profileLoginStart: vi.fn(),
+    profileLoginComplete: vi.fn(),
+    profileLoginStatus: vi.fn(),
+    quotaGet: vi.fn(),
+    settingsList: vi.fn(),
+    settingsSave: vi.fn(),
+    migrate: vi.fn(),
+    doctor: vi.fn(),
+    ...overrides.rpc,
+  }
+  const ui = {
+    dialog: {
+      show: vi.fn((_render: () => unknown, onClose?: () => void) => { onClose?.() }),
+      set: vi.fn(),
+      clear: vi.fn(),
+      select: vi.fn(),
+      alert: vi.fn(),
+      confirm: vi.fn(),
+      prompt: vi.fn(),
+    },
+    toast: { show: vi.fn() },
+  }
+  let pending = overrides.pendingProfileID
+  const pendingProfile = {
+    get: vi.fn(() => pending),
+    set: vi.fn((id: string | undefined) => { pending = id }),
+  }
+  const onStateChanged = vi.fn()
+  const ctx: DashboardContext = {
+    rpc: rpc as unknown as RpcClient<typeof AntigravityDashboardRpc>,
+    ui: ui as unknown as DashboardContext["ui"],
+    location: { directory: "/tmp/panels-test" },
+    currentSessionID: overrides.currentSessionID,
+    now: overrides.now,
+    pendingProfile,
+    onStateChanged,
+  }
+  return { ctx, rpc, ui, pendingProfile, onStateChanged }
+}
+
+function makeProfile(
+  id: string,
+  overrides: {
+    home?: string
+    builtin?: boolean
+    ownership?: "builtin" | "plugin" | "user"
+    currentDefault?: boolean
+    bench?: { kind: "tos_disabled" | "verification_required" | "license_required"; message: string; appealUrl?: string }
+    accountEmail?: string
+  } = {},
+) {
+  return {
+    id,
+    home: overrides.home ?? (id === "default" ? "/real/home" : `/tmp/${id}-home`),
+    builtin: overrides.builtin ?? id === "default",
+    ownership: overrides.ownership ?? (id === "default" ? "builtin" : "plugin"),
+    currentDefault: overrides.currentDefault ?? id === "default",
+    ...(overrides.bench !== undefined ? { bench: overrides.bench } : {}),
+    ...(overrides.accountEmail !== undefined ? { accountEmail: overrides.accountEmail } : {}),
+  }
+}
+
+describe("showLogin (single-stage + overwrite)", () => {
+  it("runs single-stage login and notifies state change on success", async () => {
+    const { ctx, rpc, ui, onStateChanged } = makePanelHarness({
+      rpc: {
+        profileLoginStart: vi.fn().mockResolvedValueOnce({
+          ok: true,
+          message: "ready",
+          url: "https://accounts.google.com/o/oauth2/auth?x=1",
+        }),
+        profileLoginComplete: vi.fn().mockResolvedValueOnce({
+          ok: true,
+          message: "signed in",
+          accountEmail: "new@example.com",
+        }),
+      },
+    })
+    ui.dialog.prompt.mockResolvedValueOnce("auth-code")
+
+    await showLogin(ctx, "work")
+
+    expect(rpc.profileLoginStart).toHaveBeenCalledWith({ profileID: "work" })
+    expect(rpc.profileLoginComplete).toHaveBeenCalledWith({ profileID: "work", code: "auth-code" })
+    expect(ui.dialog.confirm).not.toHaveBeenCalled()
+    expect(onStateChanged).toHaveBeenCalledTimes(1)
+    expect(ui.toast.show).toHaveBeenCalledWith(expect.objectContaining({ variant: "success" }))
+  })
+
+  it("asks confirmation before overwriting an already-signed-in profile and aborts on cancel", async () => {
+    const { ctx, rpc, ui, onStateChanged } = makePanelHarness({
+      rpc: {
+        profileLoginStart: vi.fn().mockResolvedValueOnce({
+          ok: true,
+          message: "already signed in",
+          alreadySignedIn: true,
+          accountEmail: "old@example.com",
+        }),
+      },
+    })
+    ui.dialog.confirm.mockResolvedValueOnce(false)
+
+    await showLogin(ctx, "work")
+
+    expect(ui.dialog.confirm).toHaveBeenCalledTimes(1)
+    const confirmOpts = ui.dialog.confirm.mock.calls[0]?.[0] as { message?: string }
+    expect(confirmOpts.message).toContain("work")
+    expect(confirmOpts.message).toContain("old@example.com")
+    expect(rpc.profileLoginStart).toHaveBeenCalledTimes(1)
+    expect(rpc.profileLoginComplete).not.toHaveBeenCalled()
+    expect(onStateChanged).not.toHaveBeenCalled()
+  })
+
+  it("retries login with force: true when user confirms overwrite", async () => {
+    const { ctx, rpc, ui, onStateChanged } = makePanelHarness({
+      rpc: {
+        profileLoginStart: vi.fn()
+          .mockResolvedValueOnce({
+            ok: true,
+            message: "already signed in",
+            alreadySignedIn: true,
+            accountEmail: "old@example.com",
+          })
+          .mockResolvedValueOnce({
+            ok: true,
+            message: "ready",
+            url: "https://accounts.google.com/o/oauth2/auth?overwrite=1",
+          }),
+        profileLoginComplete: vi.fn().mockResolvedValueOnce({
+          ok: true,
+          message: "signed in",
+          accountEmail: "replacement@example.com",
+        }),
+      },
+    })
+    ui.dialog.confirm.mockResolvedValueOnce(true)
+    ui.dialog.prompt.mockResolvedValueOnce("overwrite-code")
+
+    await showLogin(ctx, "work")
+
+    expect(rpc.profileLoginStart).toHaveBeenNthCalledWith(1, { profileID: "work" })
+    expect(rpc.profileLoginStart).toHaveBeenNthCalledWith(2, { profileID: "work", force: true })
+    expect(rpc.profileLoginComplete).toHaveBeenCalledWith({ profileID: "work", code: "overwrite-code" })
+    expect(onStateChanged).toHaveBeenCalledTimes(1)
+    const lastToast = ui.toast.show.mock.calls.at(-1)?.[0] as { message?: string; variant?: string }
+    expect(lastToast.variant).toBe("success")
+    expect(lastToast.message).toContain("replacement@example.com")
+  })
+})
+
+describe("showProfiles (nested ESC, email/bench, Home pending)", () => {
+  it("steps back from Profile Actions to Profiles list on ESC, and exits on second ESC", async () => {
+    const { ctx, rpc, ui } = makePanelHarness({
+      currentSessionID: "sess-1",
+      rpc: {
+        profiles: vi.fn().mockResolvedValue({
+          profiles: [
+            makeProfile("default", { accountEmail: "def@example.com" }),
+            makeProfile("work", {
+              accountEmail: "work@example.com",
+              bench: { kind: "verification_required", message: "verify identity", appealUrl: "https://example.com/appeal" },
+            }),
+          ],
+        }),
+      },
+    })
+    ui.dialog.select
+      .mockResolvedValueOnce("work")
+      .mockResolvedValueOnce(undefined)
+      .mockResolvedValueOnce(undefined)
+
+    await showProfiles(ctx)
+
+    expect(ui.dialog.select).toHaveBeenCalledTimes(3)
+    expect(rpc.profiles).toHaveBeenCalledTimes(2)
+    const firstList = ui.dialog.select.mock.calls[0]?.[0] as {
+      title: string
+      options: Array<{ title: string; value: string; description?: string }>
+    }
+    const workOption = firstList.options.find((opt) => opt.value === "work")
+    expect(workOption?.title).toContain("benched")
+    expect(workOption?.description).toContain("work@example.com")
+    expect(workOption?.description).toContain("verification_required")
+    const actionMenu = ui.dialog.select.mock.calls[1]?.[0] as { title: string }
+    expect(actionMenu.title).toBe("Profile work")
+    const secondList = ui.dialog.select.mock.calls[2]?.[0] as { title: string }
+    expect(secondList.title).toBe("Profiles")
+  })
+
+  it("queues a pending profile on Home without calling profileSelect, then clears it", async () => {
+    const { ctx, rpc, ui, pendingProfile, onStateChanged } = makePanelHarness({
+      currentSessionID: undefined,
+      rpc: {
+        profiles: vi.fn().mockResolvedValue({
+          profiles: [makeProfile("default"), makeProfile("work", { accountEmail: "work@example.com" })],
+        }),
+      },
+    })
+    ui.dialog.select
+      .mockResolvedValueOnce("work")
+      .mockResolvedValueOnce("select")
+      .mockResolvedValueOnce("__clear_pending__")
+      .mockResolvedValueOnce(undefined)
+
+    await showProfiles(ctx)
+
+    expect(rpc.profileSelect).not.toHaveBeenCalled()
+    expect(pendingProfile.set).toHaveBeenNthCalledWith(1, "work")
+    expect(pendingProfile.set).toHaveBeenNthCalledWith(2, undefined)
+    expect(onStateChanged).toHaveBeenCalledTimes(2)
+    const secondList = ui.dialog.select.mock.calls[2]?.[0] as {
+      options: Array<{ title: string; value: string }>
+    }
+    expect(secondList.options.some((opt) => opt.title === "Clear pending profile (use default)")).toBe(true)
+    const workOpt = secondList.options.find((opt) => opt.value === "work")
+    expect(workOpt?.title).toContain("next")
+  })
+
+  it("refuses queuing a benched profile on Home with stored message and appeal URL", async () => {
+    const { ctx, rpc, ui, pendingProfile, onStateChanged } = makePanelHarness({
+      currentSessionID: undefined,
+      rpc: {
+        profiles: vi.fn().mockResolvedValue({
+          profiles: [
+            makeProfile("default"),
+            makeProfile("work", {
+              bench: { kind: "tos_disabled", message: "account suspended", appealUrl: "https://example.com/tos-appeal" },
+            }),
+          ],
+        }),
+      },
+    })
+    ui.dialog.select
+      .mockResolvedValueOnce("work")
+      .mockResolvedValueOnce("select")
+      .mockResolvedValueOnce(undefined)
+      .mockResolvedValueOnce(undefined)
+
+    await showProfiles(ctx)
+
+    expect(rpc.profileSelect).not.toHaveBeenCalled()
+    expect(pendingProfile.set).not.toHaveBeenCalled()
+    expect(onStateChanged).not.toHaveBeenCalled()
+    const alert = ui.dialog.alert.mock.calls[0]?.[0] as { title?: string; message?: string }
+    expect(alert.title).toBe("Profile selection refused")
+    expect(alert.message).toContain("tos_disabled")
+    expect(alert.message).toContain("account suspended")
+    expect(alert.message).toContain("https://example.com/tos-appeal")
+  })
+})
+
+describe("showQuota (in-place looping select)", () => {
+  it("renders rows, Refresh, Switch profile, and Back in one select with bind: r and zero confirm popup", async () => {
+    const { ctx, rpc, ui } = makePanelHarness({
+      currentSessionID: "sess-1",
+      now: () => now,
+      rpc: {
+        status: vi.fn().mockResolvedValueOnce({
+          defaultProfile: makeProfile("default"),
+          login: { signedIn: true, message: "ok" },
+        }),
+        quotaGet: vi.fn()
+          .mockResolvedValueOnce({
+            ok: true,
+            profileID: "default",
+            buckets: [{ label: "Weekly", group: "Gemini Models", window: "weekly", remainingPercent: 80 }],
+            fetchedAt: now,
+          })
+          .mockResolvedValueOnce({
+            ok: true,
+            profileID: "default",
+            buckets: [{ label: "Weekly", group: "Gemini Models", window: "weekly", remainingPercent: 75 }],
+            fetchedAt: now + 1_000,
+          }),
+      },
+    })
+
+    ui.dialog.select
+      .mockImplementationOnce(async (opts: {
+        options: Array<{ title: string; value: string; disabled?: boolean }>
+        actions?: Array<{ bind: string; title: string; selection?: string; onTrigger: () => void }>
+      }) => {
+        expect(opts.options.some((o) => o.title.includes("75%"))).toBe(false)
+        expect(opts.options.some((o) => o.title.includes("80%"))).toBe(true)
+        expect(opts.options.some((o) => o.value === "refresh")).toBe(true)
+        expect(opts.options.some((o) => o.value === "switch")).toBe(true)
+        expect(opts.options.some((o) => o.value === "back")).toBe(true)
+        const refreshAction = opts.actions?.find((a) => a.bind === "r")
+        expect(refreshAction).toBeDefined()
+        refreshAction!.onTrigger()
+        return undefined
+      })
+      .mockImplementationOnce(async (opts: { options: Array<{ title: string; value: string }> }) => {
+        expect(opts.options.some((o) => o.title.includes("75%"))).toBe(true)
+        return "back"
+      })
+
+    await showQuota(ctx)
+
+    expect(ui.dialog.alert).not.toHaveBeenCalled()
+    expect(ui.dialog.confirm).not.toHaveBeenCalled()
+    expect(ui.dialog.clear).toHaveBeenCalledTimes(1)
+    expect(rpc.quotaGet).toHaveBeenNthCalledWith(1, { profileID: "default", force: false })
+    expect(rpc.quotaGet).toHaveBeenNthCalledWith(2, { profileID: "default", force: true })
+  })
+
+  it("refreshes on menu item and switches profile in place without calling profileSelect", async () => {
+    const { ctx, rpc, ui } = makePanelHarness({
+      currentSessionID: "sess-1",
+      now: () => now,
+      rpc: {
+        status: vi.fn().mockResolvedValueOnce({
+          defaultProfile: makeProfile("default"),
+          login: { signedIn: true, message: "ok" },
+        }),
+        profiles: vi.fn().mockResolvedValueOnce({
+          profiles: [makeProfile("default"), makeProfile("work")],
+        }),
+        quotaGet: vi.fn()
+          .mockResolvedValueOnce({ ok: true, profileID: "default", buckets: [], fetchedAt: now })
+          .mockResolvedValueOnce({ ok: true, profileID: "default", buckets: [], fetchedAt: now + 500 })
+          .mockResolvedValueOnce({ ok: true, profileID: "work", buckets: [{ label: "5h", window: "5h", remainingPercent: 99 }], fetchedAt: now + 1_000 }),
+      },
+    })
+    ui.dialog.select
+      .mockResolvedValueOnce("refresh")
+      .mockResolvedValueOnce("switch")
+      .mockResolvedValueOnce("work")
+      .mockResolvedValueOnce(undefined)
+
+    await showQuota(ctx)
+
+    expect(rpc.profileSelect).not.toHaveBeenCalled()
+    expect(rpc.quotaGet).toHaveBeenNthCalledWith(1, { profileID: "default", force: false })
+    expect(rpc.quotaGet).toHaveBeenNthCalledWith(2, { profileID: "default", force: true })
+    expect(rpc.quotaGet).toHaveBeenNthCalledWith(3, { profileID: "work", force: false })
+  })
+})
+
+describe("showSettings (nested ESC + typed editors)", () => {
+  it("returns to Settings list on ESC from edit and supports boolean select", async () => {
+    const boolSetting = view({
+      key: "acp_tool_narration" as SettingView["key"],
+      valueType: "boolean",
+      effective: true,
+      defaultValue: false,
+      applies: "turn",
+    })
+    const { ctx, rpc, ui } = makePanelHarness({
+      rpc: {
+        settingsList: vi.fn().mockResolvedValue({
+          settings: [boolSetting],
+          diagnostics: [],
+          ignoredKeys: [],
+        }),
+        settingsSave: vi.fn().mockResolvedValueOnce({
+          ok: true,
+          value: { path: "/tmp/cfg/antigravity.json", removedKeys: [], preservedUnknownKeys: [] },
+          config: {},
+        }),
+      },
+    })
+
+    // Open boolean key, cancel (ESC) -> back to list, open again, select "false" -> saves, then ESC exits.
+    ui.dialog.select
+      .mockResolvedValueOnce(boolSetting.key)
+      .mockResolvedValueOnce(undefined)
+      .mockResolvedValueOnce(boolSetting.key)
+      .mockResolvedValueOnce("false")
+      .mockResolvedValueOnce(undefined)
+
+    await showSettings(ctx)
+
+    expect(ui.dialog.prompt).not.toHaveBeenCalled()
+    const editorCall = ui.dialog.select.mock.calls[1]?.[0] as {
+      current?: string
+      options: Array<{ title: string; value: string }>
+    }
+    expect(editorCall.current).toBe("true")
+    expect(editorCall.options.map((o) => o.value)).toEqual(["true", "false"])
+    expect(rpc.settingsSave).toHaveBeenCalledTimes(1)
+    expect(rpc.settingsSave).toHaveBeenCalledWith({
+      updates: { [boolSetting.key]: false },
+      confirmRisky: false,
+    })
+  })
+
+  it("supports enum and optional enum with (unset) mapped to undefined", async () => {
+    const optEnum = view({
+      key: "acp_thought_level",
+      valueType: "enum",
+      enumValues: ["low", "medium", "high"],
+      optional: true,
+      effective: "medium",
+      defaultValue: undefined,
+      applies: "turn",
+    })
+    const { ctx, rpc, ui } = makePanelHarness({
+      rpc: {
+        settingsList: vi.fn().mockResolvedValue({
+          settings: [optEnum],
+          diagnostics: [],
+          ignoredKeys: [],
+        }),
+        settingsSave: vi.fn()
+          .mockResolvedValueOnce({ ok: true, value: { path: "/tmp/cfg/antigravity.json", removedKeys: [], preservedUnknownKeys: [] }, config: {} })
+          .mockResolvedValueOnce({ ok: true, value: { path: "/tmp/cfg/antigravity.json", removedKeys: [], preservedUnknownKeys: [] }, config: {} }),
+      },
+    })
+
+    ui.dialog.select
+      .mockResolvedValueOnce("acp_thought_level")
+      .mockResolvedValueOnce("high")
+      .mockResolvedValueOnce("acp_thought_level")
+      .mockResolvedValueOnce("__unset__")
+      .mockResolvedValueOnce(undefined)
+
+    await showSettings(ctx)
+
+    const editorCall = ui.dialog.select.mock.calls[1]?.[0] as {
+      options: Array<{ title: string; value: string }>
+    }
+    expect(editorCall.options.some((o) => o.title === "(unset)")).toBe(true)
+    expect(editorCall.options.map((o) => o.title)).toContain("low")
+    expect(editorCall.options.map((o) => o.title)).toContain("high")
+    expect(rpc.settingsSave).toHaveBeenNthCalledWith(1, {
+      updates: { acp_thought_level: "high" },
+      confirmRisky: false,
+    })
+    expect(rpc.settingsSave).toHaveBeenNthCalledWith(2, {
+      updates: { acp_thought_level: undefined },
+      confirmRisky: false,
+    })
+  })
+
+  it("parses JSON array and comma-separated string-array inputs", async () => {
+    const arrSetting = view({
+      key: "acp_expose_capabilities" as SettingView["key"],
+      valueType: "string-array",
+      effective: ["a"],
+      defaultValue: [],
+      applies: "turn",
+    })
+    const { ctx, rpc, ui } = makePanelHarness({
+      rpc: {
+        settingsList: vi.fn().mockResolvedValue({
+          settings: [arrSetting],
+          diagnostics: [],
+          ignoredKeys: [],
+        }),
+        settingsSave: vi.fn()
+          .mockResolvedValueOnce({ ok: true, value: { path: "/tmp/cfg/antigravity.json", removedKeys: [], preservedUnknownKeys: [] }, config: {} })
+          .mockResolvedValueOnce({ ok: true, value: { path: "/tmp/cfg/antigravity.json", removedKeys: [], preservedUnknownKeys: [] }, config: {} }),
+      },
+    })
+
+    ui.dialog.select
+      .mockResolvedValueOnce(arrSetting.key)
+      .mockResolvedValueOnce(arrSetting.key)
+      .mockResolvedValueOnce(undefined)
+    ui.dialog.prompt
+      .mockResolvedValueOnce('["alpha", "beta"]')
+      .mockResolvedValueOnce("one, two,  three ")
+
+    await showSettings(ctx)
+
+    expect(rpc.settingsSave).toHaveBeenNthCalledWith(1, {
+      updates: { [arrSetting.key]: ["alpha", "beta"] },
+      confirmRisky: false,
+    })
+    expect(rpc.settingsSave).toHaveBeenNthCalledWith(2, {
+      updates: { [arrSetting.key]: ["one", "two", "three"] },
+      confirmRisky: false,
+    })
+  })
+})
+
+describe("showStatus (accountEmail + Refresh status)", () => {
+  it("displays accountEmail and refreshes with force: true", async () => {
+    const { ctx, rpc, ui } = makePanelHarness({
+      currentSessionID: "sess-1",
+      rpc: {
+        status: vi.fn()
+          .mockResolvedValueOnce({
+            defaultProfile: makeProfile("default"),
+            login: { signedIn: true, message: "signed in", accountEmail: "me@example.com" },
+          })
+          .mockResolvedValueOnce({
+            defaultProfile: makeProfile("default"),
+            login: { signedIn: true, message: "signed in (fresh)", accountEmail: "fresh@example.com" },
+          }),
+      },
+    })
+
+    ui.dialog.select
+      .mockImplementationOnce(async (opts: { options: Array<{ title: string; value: string }> }) => {
+        expect(opts.options.some((o) => o.title.includes("me@example.com"))).toBe(true)
+        return "refresh"
+      })
+      .mockImplementationOnce(async (opts: { options: Array<{ title: string; value: string }> }) => {
+        expect(opts.options.some((o) => o.title.includes("fresh@example.com"))).toBe(true)
+        return "back"
+      })
+
+    await showStatus(ctx)
+
+    expect(rpc.status).toHaveBeenNthCalledWith(1, { sessionID: "sess-1" })
+    expect(rpc.status).toHaveBeenNthCalledWith(2, { sessionID: "sess-1", force: true })
+  })
+})
+
+describe("showQuickProfilePicker", () => {
+  it("switches the active session profile in a single step and notifies state change", async () => {
+    const { ctx, rpc, ui, onStateChanged } = makePanelHarness({
+      currentSessionID: "sess-1",
+      rpc: {
+        status: vi.fn().mockResolvedValueOnce({
+          activeProfile: makeProfile("default"),
+          defaultProfile: makeProfile("default"),
+          login: { signedIn: true, message: "ok" },
+        }),
+        profiles: vi.fn().mockResolvedValueOnce({
+          profiles: [
+            makeProfile("default", { accountEmail: "def@example.com" }),
+            makeProfile("work", { accountEmail: "work@example.com" }),
+          ],
+        }),
+        profileSelect: vi.fn().mockResolvedValueOnce({ ok: true, previous: "default" }),
+      },
+    })
+    ui.dialog.select.mockResolvedValueOnce("work")
+
+    await showQuickProfilePicker(ctx)
+
+    expect(rpc.profileSelect).toHaveBeenCalledWith({ sessionID: "sess-1", profileID: "work" })
+    expect(onStateChanged).toHaveBeenCalledTimes(1)
+  })
+
+  it("refuses benched profiles on Home and offers Clear pending profile when pending is set", async () => {
+    const { ctx, rpc, ui, pendingProfile, onStateChanged } = makePanelHarness({
+      currentSessionID: undefined,
+      pendingProfileID: "work",
+      rpc: {
+        profiles: vi.fn().mockResolvedValue({
+          profiles: [
+            makeProfile("default"),
+            makeProfile("work"),
+            makeProfile("bad", { bench: { kind: "license_required", message: "no license" } }),
+          ],
+        }),
+      },
+    })
+
+    // First attempt: benched profile refused.
+    ui.dialog.select.mockResolvedValueOnce("bad")
+    await showQuickProfilePicker(ctx)
+    expect(pendingProfile.set).not.toHaveBeenCalled()
+    expect(ui.dialog.alert).toHaveBeenCalledWith(expect.objectContaining({
+      title: "Profile selection refused",
+    }))
+
+    // Second attempt: clear pending profile.
+    ui.dialog.select.mockImplementationOnce(async (opts: { options: Array<{ title: string; value: string }> }) => {
+      expect(opts.options.some((o) => o.title === "Clear pending profile")).toBe(true)
+      expect(opts.options.some((o) => o.title === "Create profile...")).toBe(true)
+      return "__clear_pending__"
+    })
+    await showQuickProfilePicker(ctx)
+    expect(pendingProfile.set).toHaveBeenCalledWith(undefined)
+    expect(onStateChanged).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe("additional edge cases", () => {
+  it("rejects invalid number and invalid JSON string-array inputs without saving", async () => {
+    const numSetting = view({ key: "acp_idle_ms", valueType: "number", effective: 600000 })
+    const arrSetting = view({ key: "acp_expose_capabilities" as SettingView["key"], valueType: "string-array", effective: [] })
+    const { ctx, rpc, ui } = makePanelHarness({
+      rpc: {
+        settingsList: vi.fn().mockResolvedValue({
+          settings: [numSetting, arrSetting],
+          diagnostics: [],
+          ignoredKeys: [],
+        }),
+        settingsSave: vi.fn(),
+      },
+    })
+
+    ui.dialog.select
+      .mockResolvedValueOnce("acp_idle_ms")
+      .mockResolvedValueOnce(arrSetting.key)
+      .mockResolvedValueOnce(undefined)
+    ui.dialog.prompt
+      .mockResolvedValueOnce("not-a-number")
+      .mockResolvedValueOnce('["ok", 42]')
+
+    await showSettings(ctx)
+
+    expect(rpc.settingsSave).not.toHaveBeenCalled()
+    expect(ui.dialog.alert).toHaveBeenCalledWith(expect.objectContaining({ title: "Invalid number" }))
+    expect(ui.dialog.alert).toHaveBeenCalledWith(expect.objectContaining({ title: "Invalid string list" }))
+  })
+
+  it("clears a matching pending profile when that profile is deleted", async () => {
+    const { ctx, rpc, ui, pendingProfile, onStateChanged } = makePanelHarness({
+      currentSessionID: undefined,
+      pendingProfileID: "work",
+      rpc: {
+        profiles: vi.fn().mockResolvedValue({
+          profiles: [makeProfile("default"), makeProfile("work", { ownership: "user" })],
+        }),
+        profileDelete: vi.fn().mockResolvedValueOnce({ deleted: true, clearedSessions: [], homeStatus: "not-owned" }),
+      },
+    })
+    ui.dialog.select
+      .mockResolvedValueOnce("work")
+      .mockResolvedValueOnce("delete")
+      .mockResolvedValueOnce(undefined)
+    ui.dialog.confirm.mockResolvedValueOnce(true)
+
+    await showProfiles(ctx)
+
+    expect(rpc.profileDelete).toHaveBeenCalledWith({ profileID: "work", deleteHome: false })
+    expect(pendingProfile.set).toHaveBeenCalledWith(undefined)
+    expect(onStateChanged).toHaveBeenCalledTimes(1)
+  })
+
+  it("showStatus offers Retry after review when benched and notifies state change", async () => {
+    const { ctx, rpc, ui, onStateChanged } = makePanelHarness({
+      currentSessionID: "sess-1",
+      rpc: {
+        status: vi.fn()
+          .mockResolvedValueOnce({
+            activeProfile: makeProfile("work"),
+            defaultProfile: makeProfile("default"),
+            login: { signedIn: true, message: "ok" },
+            bench: { kind: "verification_required", message: "verify" },
+          })
+          .mockResolvedValueOnce({
+            activeProfile: makeProfile("work"),
+            defaultProfile: makeProfile("default"),
+            login: { signedIn: true, message: "ok" },
+          }),
+        profileRetryAfterReview: vi.fn().mockResolvedValueOnce({ ok: true }),
+      },
+    })
+    ui.dialog.select.mockResolvedValueOnce("retry").mockResolvedValueOnce("back")
+    ui.dialog.confirm.mockResolvedValueOnce(true)
+
+    await showStatus(ctx)
+
+    expect(rpc.profileRetryAfterReview).toHaveBeenCalledWith({ profileID: "work" })
+    expect(onStateChanged).toHaveBeenCalledTimes(1)
+    expect(rpc.status).toHaveBeenNthCalledWith(2, { sessionID: "sess-1", force: true })
   })
 })

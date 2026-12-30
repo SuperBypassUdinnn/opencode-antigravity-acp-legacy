@@ -1,6 +1,6 @@
 // Purpose: Dashboard panel helpers and action flows for the /antigravity TUI that run pure logic over an injected context and call dashboard RPC methods only.
-// Data & Logic Flow: each panel action (status, profiles, quota, settings, doctor, migrate, login) reads rpc/ui/location from the context, invokes AntigravityDashboardRpc methods, and renders results through host dialogs and toasts.
-// Key Components: DashboardContext, DashboardArea, DASHBOARD_AREAS, showDashboard, showStatus, showProfiles, showLogin, showQuota, showSettings, showDoctor, showMigrate, quotaRows, formatSettingProvenance, paginateDoctorReport
+// Data & Logic Flow: each panel action (status, profiles, quick picker, quota, settings, doctor, migrate, login) reads rpc/ui/location from the context, invokes AntigravityDashboardRpc methods, and renders results through host dialogs and toasts.
+// Key Components: DashboardContext, DashboardArea, DASHBOARD_AREAS, showDashboard, showStatus, showProfiles, showQuickProfilePicker, showLogin, showQuota, showSettings, showDoctor, showMigrate, quotaRows, formatSettingProvenance, paginateDoctorReport
 
 /**
  * Dashboard panel helpers and action flows for the `/antigravity` TUI.
@@ -43,9 +43,20 @@ export interface DashboardContext {
   location: { directory: string }
   currentSessionID?: string
   now?: () => number
+  pendingProfile?: {
+    get(): string | undefined
+    set(id: string | undefined): void
+  }
+  onStateChanged?: () => void
 }
 
 const QUOTA_CACHE_TTL_MS = 60_000
+const CLEAR_PENDING_VALUE = "__clear_pending__"
+const CREATE_PROFILE_VALUE = "__create__"
+const BACK_VALUE = "__back__"
+const UNSET_SENTINEL = "__unset__"
+
+type ProfileEntry = Awaited<ReturnType<DashboardContext["rpc"]["profiles"]>>["profiles"][number]
 
 export function formatQuotaCacheState(fetchedAt: number, now: number): { fresh: boolean; ageSeconds: number; label: string } {
   const ageMs = now - fetchedAt
@@ -142,10 +153,44 @@ function formatSettingValue(value: unknown): string {
   return String(value)
 }
 
-function coerceSettingInput(view: SettingView, input: string): unknown {
-  if (typeof view.effective === "boolean") return input === "true"
-  if (typeof view.effective === "number") return Number(input)
-  return input
+function formatProfileDescription(profile: ProfileEntry): string {
+  const parts: string[] = [`${profile.home} [${profile.ownership}]`]
+  if (profile.accountEmail !== undefined && profile.accountEmail !== "") {
+    parts.push(profile.accountEmail)
+  }
+  if (profile.bench !== undefined) {
+    parts.push(`benched: ${profile.bench.kind}`)
+  }
+  return parts.join(" · ")
+}
+
+function formatBenchRefusal(profileID: string, bench: NonNullable<ProfileEntry["bench"]>): string {
+  const appeal = bench.appealUrl !== undefined && bench.appealUrl !== "" ? ` appeal: ${bench.appealUrl}` : ""
+  return `Profile ${profileID} is benched (${bench.kind}): ${bench.message}${appeal}`
+}
+
+function parseStringArrayInput(input: string): { ok: true; value: string[] } | { ok: false; error: string } {
+  const trimmed = input.trim()
+  if (trimmed === "") return { ok: true, value: [] }
+  if (trimmed.startsWith("[")) {
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(trimmed)
+    } catch (error) {
+      return { ok: false, error: `invalid JSON array: ${error instanceof Error ? error.message : String(error)}` }
+    }
+    if (!Array.isArray(parsed) || !parsed.every((item) => typeof item === "string")) {
+      return { ok: false, error: "expected a JSON array of strings" }
+    }
+    return { ok: true, value: parsed }
+  }
+  return {
+    ok: true,
+    value: trimmed
+      .split(",")
+      .map((item) => item.trim())
+      .filter((item) => item.length > 0),
+  }
 }
 
 /** Structural dialog surface for custom content: the render callback's
@@ -208,10 +253,13 @@ export type DashboardStatus =
 export function statusDescription(status: DashboardStatus): string {
   if (!status.available) return "state unavailable"
   const session = status.activeProfile ?? status.defaultProfile
+  const accountSuffix = status.login.accountEmail !== undefined && status.login.accountEmail !== ""
+    ? ` (${status.login.accountEmail})`
+    : ""
   const parts: string[] = [
     `session: ${session.id} (${session.home}, ${session.ownership})`,
     `default: ${status.defaultProfile.id} (${status.defaultProfile.home}, ${status.defaultProfile.ownership})`,
-    `login: ${status.login.signedIn ? "signed in" : "not signed in"}`,
+    `login: ${status.login.signedIn ? "signed in" : "not signed in"}${accountSuffix}`,
   ]
   if (status.bench !== undefined && status.activeProfile !== undefined) {
     parts.push(`bench: ${status.bench.kind} — ${status.bench.message}`)
@@ -275,53 +323,214 @@ export async function showDashboard(ctx: DashboardContext): Promise<void> {
   }
 }
 
-/** Status: session profile, global default, runtime, login, bench state.
- * The bench shows its message and appeal URL; clearing is only via the
- * explicit retry action. */
+/** Status: session profile, global default, runtime, login (with in-memory
+ * accountEmail when available), and bench state inside a single looping select
+ * dialog offering explicit Refresh status (`force: true`) and Retry after
+ * review when benched. */
 export async function showStatus(ctx: DashboardContext): Promise<void> {
   const { rpc, ui, currentSessionID } = ctx
-  let result
-  try {
-    result = await rpc.status({ sessionID: currentSessionID })
-  } catch (error) {
-    await alertFailure(ui, "Status failed", error)
-    return
-  }
-  const lines: string[] = []
-  lines.push(`Global default: ${result.defaultProfile.id} (${result.defaultProfile.home}, ${result.defaultProfile.ownership})`)
-  if (result.activeProfile !== undefined) {
-    lines.push(`Session profile: ${result.activeProfile.id} (${result.activeProfile.home}, ${result.activeProfile.ownership})${result.activeProfile.currentDefault ? " (default)" : ""}`)
-  }
-  lines.push(`Login: ${result.login.signedIn ? "signed in" : "not signed in"} — ${result.login.message}`)
-  if (result.bench !== undefined) {
-    lines.push(`Bench: ${result.bench.kind} — ${result.bench.message}${result.bench.appealUrl ? ` appeal: ${result.bench.appealUrl}` : ""}`)
-  }
-  lines.push("Runtime: ACP via agy (opencode-antigravity-acp)")
-  await ui.dialog.alert({ title: "Antigravity status", message: lines.join("\n") })
+  let force = false
 
-  if (result.bench !== undefined && result.activeProfile !== undefined) {
-    const confirmed = await ui.dialog.confirm({
-      title: "Retry after review",
-      message: `The session profile ${result.activeProfile.id} is benched (${result.bench.kind}). Clearing the bench requires an explicit retry after review. Retry now?`,
-      label: { confirm: "Retry", cancel: "Later" },
-    })
-    if (confirmed === true) {
-      try {
-        await rpc.profileRetryAfterReview({ profileID: result.activeProfile.id })
-        await ui.toast.show({
-          title: "Bench cleared",
-          message: `Retry after review completed for profile ${result.activeProfile.id}; the next turn starts fresh.`,
-          variant: "success",
-        })
-      } catch (error) {
-        await alertFailure(ui, "Retry after review failed", error)
+  while (true) {
+    let result
+    try {
+      result = force
+        ? await rpc.status({ sessionID: currentSessionID, force: true })
+        : await rpc.status({ sessionID: currentSessionID })
+    } catch (error) {
+      await alertFailure(ui, "Status failed", error)
+      return
+    }
+    force = false
+
+    const lines: string[] = []
+    lines.push(`Global default: ${result.defaultProfile.id} (${result.defaultProfile.home}, ${result.defaultProfile.ownership})`)
+    if (result.activeProfile !== undefined) {
+      lines.push(`Session profile: ${result.activeProfile.id} (${result.activeProfile.home}, ${result.activeProfile.ownership})${result.activeProfile.currentDefault ? " (default)" : ""}`)
+    } else if (currentSessionID === undefined) {
+      const pendingID = ctx.pendingProfile?.get()
+      if (pendingID !== undefined) {
+        lines.push(`Pending profile (next session): ${pendingID}`)
       }
     }
+    const accountSuffix = result.login.accountEmail !== undefined && result.login.accountEmail !== ""
+      ? ` as ${result.login.accountEmail}`
+      : ""
+    lines.push(`Login: ${result.login.signedIn ? "signed in" : "not signed in"}${accountSuffix} — ${result.login.message}`)
+    if (result.bench !== undefined) {
+      lines.push(`Bench: ${result.bench.kind} — ${result.bench.message}${result.bench.appealUrl ? ` appeal: ${result.bench.appealUrl}` : ""}`)
+    }
+    lines.push("Runtime: ACP via agy (opencode-antigravity-acp)")
+
+    const options: Array<{ title: string; value: string; description?: string; disabled?: boolean }> = [
+      ...lines.map((line, index) => ({
+        title: line,
+        value: `__status_${index}__`,
+        disabled: true,
+      })),
+      {
+        title: "Refresh status",
+        value: "refresh",
+        description: "Re-check login status bypassing the 30-second cache",
+      },
+    ]
+    if (result.bench !== undefined && result.activeProfile !== undefined) {
+      options.push({
+        title: "Retry after review",
+        value: "retry",
+        description: `Clear bench for profile ${result.activeProfile.id} after review`,
+      })
+    }
+    options.push({
+      title: "Back",
+      value: "back",
+      description: "Return to the dashboard menu",
+    })
+
+    let refreshRequested = false
+    const choice = await ui.dialog.select({
+      title: "Antigravity status",
+      options,
+      actions: [
+        {
+          bind: "r",
+          title: "Refresh status",
+          selection: "none",
+          onTrigger: () => {
+            refreshRequested = true
+            ui.dialog.clear()
+          },
+        },
+      ],
+    })
+
+    if (refreshRequested || choice === "refresh") {
+      force = true
+      continue
+    }
+    if (choice === "retry" && result.bench !== undefined && result.activeProfile !== undefined) {
+      const confirmed = await ui.dialog.confirm({
+        title: "Retry after review",
+        message: `The session profile ${result.activeProfile.id} is benched (${result.bench.kind}). Clearing the bench requires an explicit retry after review. Retry now?`,
+        label: { confirm: "Retry", cancel: "Later" },
+      })
+      if (confirmed === true) {
+        try {
+          await rpc.profileRetryAfterReview({ profileID: result.activeProfile.id })
+          ctx.onStateChanged?.()
+          await ui.toast.show({
+            title: "Bench cleared",
+            message: `Retry after review completed for profile ${result.activeProfile.id}; the next turn starts fresh.`,
+            variant: "success",
+          })
+          force = true
+        } catch (error) {
+          await alertFailure(ui, "Retry after review failed", error)
+        }
+      }
+      continue
+    }
+    if (choice === undefined || choice === "back") return
   }
 }
 
-/** Deletes a profile: confirmation, optional home deletion, then the RPC call. */
-async function deleteProfileAction(ctx: DashboardContext, profile: { id: string; home: string; ownership: string }): Promise<void> {
+async function clearPendingProfile(ctx: DashboardContext): Promise<void> {
+  ctx.pendingProfile?.set(undefined)
+  ctx.onStateChanged?.()
+  await ctx.ui.toast.show({
+    title: "Pending profile cleared",
+    message: "Next Antigravity session will use the default profile.",
+    variant: "info",
+  })
+}
+
+async function createProfileAction(ctx: DashboardContext): Promise<void> {
+  const { rpc, ui } = ctx
+  const id = await ui.dialog.prompt({
+    title: "Create profile",
+    description: "New profile id (lowercase, digits, dashes, underscores only).",
+    placeholder: "my-profile",
+  })
+  if (id === undefined || id === "") return
+  try {
+    const result = await rpc.profileCreate({ id })
+    ctx.onStateChanged?.()
+    await ui.toast.show({
+      title: "Profile created",
+      message: `Profile ${result.profile.id} created at ${result.profile.home}.`,
+      variant: "success",
+    })
+  } catch (error) {
+    await alertFailure(ui, "Create profile failed", error)
+  }
+}
+
+async function selectProfileForTarget(ctx: DashboardContext, profile: ProfileEntry): Promise<void> {
+  const { rpc, ui, currentSessionID } = ctx
+  if (currentSessionID === undefined) {
+    if (profile.bench !== undefined) {
+      await ui.dialog.alert({
+        title: "Profile selection refused",
+        message: formatBenchRefusal(profile.id, profile.bench),
+      })
+      return
+    }
+    if (ctx.pendingProfile !== undefined) {
+      ctx.pendingProfile.set(profile.id)
+      ctx.onStateChanged?.()
+      await ui.toast.show({
+        title: "Pending profile",
+        message: `Profile ${profile.id} selected for the next Antigravity session.`,
+        variant: "success",
+      })
+      return
+    }
+    await ui.dialog.alert({
+      title: "Profile selection refused",
+      message: "No active session is bound to this dashboard view, so no session profile can be selected. Open the dashboard from a session, or set a global default instead.",
+    })
+    return
+  }
+
+  let result
+  try {
+    result = await rpc.profileSelect({ sessionID: currentSessionID, profileID: profile.id })
+  } catch (error) {
+    await alertFailure(ui, "Profile selection failed", error)
+    return
+  }
+  if ("ok" in result && result.ok === true) {
+    ctx.onStateChanged?.()
+    if (result.unchanged === true) {
+      await ui.toast.show({
+        title: "Profile unchanged",
+        message: `Session already uses profile ${profile.id}.`,
+        variant: "info",
+      })
+    } else if (result.hadStoredSession === true) {
+      await ui.toast.show({
+        title: "Profile selected",
+        message: `Session now uses profile ${profile.id}. The next turn starts a fresh agy session and replays the OpenCode transcript; old agy-internal state and prompt cache do not carry over.`,
+        variant: "info",
+      })
+    } else {
+      await ui.toast.show({
+        title: "Profile selected",
+        message: `Session now uses profile ${profile.id}.`,
+        variant: "success",
+      })
+    }
+    return
+  }
+  await ui.dialog.alert({
+    title: "Profile selection refused",
+    message: `${result.code}: ${result.message}`,
+  })
+}
+
+/** Deletes a profile: confirmation, optional home deletion, then the RPC call.
+ * Returns true when the profile was deleted. */
+async function deleteProfileAction(ctx: DashboardContext, profile: { id: string; home: string; ownership: string }): Promise<boolean> {
   const { rpc, ui } = ctx
   const confirmed = await confirmAction(
     ui,
@@ -329,7 +538,7 @@ async function deleteProfileAction(ctx: DashboardContext, profile: { id: string;
     `Remove profile ${profile.id} from the configuration?`,
     { confirm: "Delete", cancel: "Cancel" },
   )
-  if (!confirmed) return
+  if (!confirmed) return false
 
   let deleteHome = false
   if (profile.ownership === "plugin") {
@@ -343,20 +552,147 @@ async function deleteProfileAction(ctx: DashboardContext, profile: { id: string;
 
   try {
     const result = await rpc.profileDelete({ profileID: profile.id, deleteHome })
+    if (ctx.pendingProfile?.get() === profile.id) {
+      ctx.pendingProfile.set(undefined)
+    }
+    ctx.onStateChanged?.()
     await ui.toast.show({
       title: "Profile deleted",
       message: `Profile ${profile.id} deleted (home: ${result.homeStatus}, cleared sessions: ${result.clearedSessions.length}).`,
       variant: "success",
     })
+    return true
   } catch (error) {
     await alertFailure(ui, "Delete failed", error)
+    return false
   }
 }
 
-/** Profiles: list, select, set default, login, retry after review, delete. */
+/** Profiles: nested loops (Profiles list <-> Profile actions) so ESC steps
+ * back one level at a time. Displays in-memory accountEmail and bench state,
+ * and supports Home pending profile queueing and clearing. */
 export async function showProfiles(ctx: DashboardContext): Promise<void> {
   const { rpc, ui, currentSessionID } = ctx
-  let profiles
+
+  while (true) {
+    let profiles: ProfileEntry[]
+    try {
+      profiles = (await rpc.profiles({})).profiles
+    } catch (error) {
+      await alertFailure(ui, "Profiles failed", error)
+      return
+    }
+
+    const pendingID = currentSessionID === undefined ? ctx.pendingProfile?.get() : undefined
+    const options: Array<{ title: string; value: string; description?: string }> = profiles.map((profile) => ({
+      title: `${profile.id}${profile.builtin ? " (builtin)" : ""}${profile.currentDefault ? " - default" : ""}${pendingID === profile.id ? " - next" : ""}${profile.bench !== undefined ? " [benched]" : ""}`,
+      value: profile.id,
+      description: formatProfileDescription(profile),
+    }))
+    if (currentSessionID === undefined && pendingID !== undefined) {
+      options.push({
+        title: "Clear pending profile (use default)",
+        value: CLEAR_PENDING_VALUE,
+        description: `Stop queuing profile ${pendingID} for the next session`,
+      })
+    }
+    options.push({
+      title: "Create profile",
+      value: CREATE_PROFILE_VALUE,
+      description: "Create a new agy-isolated profile",
+    })
+    options.push({
+      title: "Back",
+      value: BACK_VALUE,
+      description: "Return to the dashboard menu",
+    })
+
+    const choice = await ui.dialog.select({ title: "Profiles", options })
+    if (choice === undefined || choice === BACK_VALUE) return
+
+    if (choice === CLEAR_PENDING_VALUE) {
+      await clearPendingProfile(ctx)
+      continue
+    }
+    if (choice === CREATE_PROFILE_VALUE) {
+      await createProfileAction(ctx)
+      continue
+    }
+
+    const profile = profiles.find((p) => p.id === choice)
+    if (profile === undefined) continue
+
+    while (true) {
+      const action = await ui.dialog.select({
+        title: `Profile ${profile.id}`,
+        options: [
+          {
+            title: "Select for this session",
+            value: "select",
+            description: currentSessionID === undefined && ctx.pendingProfile !== undefined
+              ? "Queue for the next Antigravity session"
+              : undefined,
+          },
+          { title: "Set as global default", value: "set-default" },
+          { title: "Login", value: "login" },
+          { title: "Retry after review", value: "retry" },
+          { title: "Delete", value: "delete" },
+          { title: "Back", value: "back" },
+        ],
+      })
+      if (action === undefined || action === "back" || action === "cancel") break
+
+      switch (action) {
+        case "select":
+          await selectProfileForTarget(ctx, profile)
+          break
+        case "set-default": {
+          try {
+            await rpc.profileSetDefault({ profileID: profile.id })
+            ctx.onStateChanged?.()
+            await ui.toast.show({
+              title: "Default profile",
+              message: `Profile ${profile.id} is now the global default.`,
+              variant: "success",
+            })
+          } catch (error) {
+            await alertFailure(ui, "Set default failed", error)
+          }
+          break
+        }
+        case "login":
+          await showLogin(ctx, profile.id)
+          break
+        case "retry": {
+          try {
+            await rpc.profileRetryAfterReview({ profileID: profile.id })
+            ctx.onStateChanged?.()
+            await ui.toast.show({
+              title: "Retry after review",
+              message: `Retry after review completed for profile ${profile.id}.`,
+              variant: "success",
+            })
+          } catch (error) {
+            await alertFailure(ui, "Retry after review failed", error)
+          }
+          break
+        }
+        case "delete": {
+          const deleted = await deleteProfileAction(ctx, profile)
+          if (!deleted) continue
+          break
+        }
+      }
+      break
+    }
+  }
+}
+
+/** Single-step quick profile picker invoked from the footer badge,
+ * `/ag profile`, `/ag-profile`, and `/models`. */
+export async function showQuickProfilePicker(ctx: DashboardContext): Promise<void> {
+  const { rpc, ui, currentSessionID } = ctx
+  let profiles: ProfileEntry[]
   try {
     profiles = (await rpc.profiles({})).profiles
   } catch (error) {
@@ -364,134 +700,69 @@ export async function showProfiles(ctx: DashboardContext): Promise<void> {
     return
   }
 
+  let activeProfileID: string | undefined
+  if (currentSessionID !== undefined) {
+    try {
+      const status = await rpc.status({ sessionID: currentSessionID })
+      activeProfileID = (status.activeProfile ?? status.defaultProfile).id
+    } catch (error) {
+      await alertFailure(ui, "Status failed", error)
+    }
+  }
+
+  const pendingID = currentSessionID === undefined ? ctx.pendingProfile?.get() : undefined
+  const options: Array<{ title: string; value: string; description?: string }> = profiles.map((profile) => {
+    const tags: string[] = []
+    if (profile.builtin) tags.push("(builtin)")
+    if (currentSessionID !== undefined && profile.id === activeProfileID) tags.push("- current")
+    if (profile.currentDefault) tags.push("- default")
+    if (currentSessionID === undefined && profile.id === pendingID) tags.push("- next")
+    if (profile.bench !== undefined) tags.push("[benched]")
+    const title = tags.length > 0 ? `${profile.id} ${tags.join(" ")}` : profile.id
+    return {
+      title,
+      value: profile.id,
+      description: formatProfileDescription(profile),
+    }
+  })
+
+  if (currentSessionID === undefined && pendingID !== undefined) {
+    options.push({
+      title: "Clear pending profile",
+      value: CLEAR_PENDING_VALUE,
+      description: `Stop queuing profile ${pendingID} for the next session`,
+    })
+  }
+  options.push({
+    title: "Create profile...",
+    value: CREATE_PROFILE_VALUE,
+    description: "Create a new agy-isolated profile",
+  })
+
   const choice = await ui.dialog.select({
-    title: "Profiles",
-    options: [
-      ...profiles.map((profile) => ({
-        title: `${profile.id}${profile.builtin ? " (builtin)" : ""}${profile.currentDefault ? " - default" : ""}`,
-        value: profile.id,
-        description: `${profile.home} [${profile.ownership}]`,
-      })),
-      { title: "Create profile", value: "__create__", description: "Create a new agy-isolated profile" },
-    ],
+    title: "Switch Antigravity profile",
+    options,
+    current: currentSessionID !== undefined ? activeProfileID : pendingID,
   })
   if (choice === undefined) return
-
-  if (choice === "__create__") {
-    const id = await ui.dialog.prompt({
-      title: "Create profile",
-      description: "New profile id (lowercase, digits, dashes, underscores only).",
-      placeholder: "my-profile",
-    })
-    if (id === undefined || id === "") return
-    try {
-      const result = await rpc.profileCreate({ id })
-      await ui.toast.show({
-        title: "Profile created",
-        message: `Profile ${result.profile.id} created at ${result.profile.home}.`,
-        variant: "success",
-      })
-    } catch (error) {
-      await alertFailure(ui, "Create profile failed", error)
-    }
+  if (choice === CLEAR_PENDING_VALUE) {
+    await clearPendingProfile(ctx)
+    return
+  }
+  if (choice === CREATE_PROFILE_VALUE) {
+    await createProfileAction(ctx)
     return
   }
 
   const profile = profiles.find((p) => p.id === choice)
   if (profile === undefined) return
-
-  const action = await ui.dialog.select({
-    title: `Profile ${profile.id}`,
-    options: [
-      { title: "Select for this session", value: "select" },
-      { title: "Set as global default", value: "set-default" },
-      { title: "Login", value: "login" },
-      { title: "Retry after review", value: "retry" },
-      { title: "Delete", value: "delete" },
-      { title: "Cancel", value: "cancel" },
-    ],
-  })
-  if (action === undefined || action === "cancel") return
-
-  switch (action) {
-    case "select": {
-      if (currentSessionID === undefined) {
-        await ui.dialog.alert({
-          title: "Profile selection refused",
-          message: "No active session is bound to this dashboard view, so no session profile can be selected. Open the dashboard from a session, or set a global default instead.",
-        })
-        break
-      }
-      const result = await rpc.profileSelect({ sessionID: currentSessionID, profileID: profile.id })
-      if ("ok" in result && result.ok === true) {
-        if (result.unchanged === true) {
-          await ui.toast.show({
-            title: "Profile unchanged",
-            message: `Session already uses profile ${profile.id}.`,
-            variant: "info",
-          })
-        } else if (result.hadStoredSession === true) {
-          await ui.toast.show({
-            title: "Profile selected",
-            message: `Session now uses profile ${profile.id}. The next turn starts a fresh agy session and replays the OpenCode transcript; old agy-internal state and prompt cache do not carry over.`,
-            variant: "info",
-          })
-        } else {
-          await ui.toast.show({
-            title: "Profile selected",
-            message: `Session now uses profile ${profile.id}.`,
-            variant: "success",
-          })
-        }
-      } else {
-        await ui.dialog.alert({
-          title: "Profile selection refused",
-          message: `${result.code}: ${result.message}`,
-        })
-      }
-      break
-    }
-    case "set-default": {
-      try {
-        await rpc.profileSetDefault({ profileID: profile.id })
-        await ui.toast.show({
-          title: "Default profile",
-          message: `Profile ${profile.id} is now the global default.`,
-          variant: "success",
-        })
-      } catch (error) {
-        await alertFailure(ui, "Set default failed", error)
-      }
-      break
-    }
-    case "login":
-      await showLogin(ctx, profile.id)
-      break
-    case "retry": {
-      try {
-        await rpc.profileRetryAfterReview({ profileID: profile.id })
-        await ui.toast.show({
-          title: "Retry after review",
-          message: `Retry after review completed for profile ${profile.id}.`,
-          variant: "success",
-        })
-      } catch (error) {
-        await alertFailure(ui, "Retry after review failed", error)
-      }
-      break
-    }
-    case "delete": {
-      await deleteProfileAction(ctx, profile)
-      break
-    }
-  }
+  await selectProfileForTarget(ctx, profile)
 }
 
 /** Login: single-stage sign-in under the profile's own HOME.
- * Every awaited stage RPC sits in a targeted error boundary (contract C-14):
- * a rejection surfaces an operation-named alert instead of escaping to the host.
- * A start stage that returns no URL surfaces a manual-command alert instead of
- * falling back to a code prompt. */
+ * On `alreadySignedIn`, prompts to confirm credential overwrite before calling
+ * `profileLoginStart({ profileID, force: true })`. Every awaited RPC sits in a
+ * targeted error boundary (contract C-14). */
 export async function showLogin(ctx: DashboardContext, profileID: string): Promise<void> {
   const { rpc, ui } = ctx
 
@@ -509,8 +780,22 @@ export async function showLogin(ctx: DashboardContext, profileID: string): Promi
     return
   }
   if (started.alreadySignedIn === true) {
-    await ui.toast.show({ title: "Signed in", message: `Signed in to profile ${profileID}.`, variant: "success" })
-    return
+    const emailPart = started.accountEmail !== undefined && started.accountEmail !== ""
+      ? ` as ${started.accountEmail}`
+      : ""
+    const overwrite = await confirmAction(
+      ui,
+      `Overwrite credentials for ${profileID}?`,
+      `Profile ${profileID} is already signed in${emailPart}. Sign in with a different account to overwrite existing credentials?`,
+      { confirm: "Overwrite", cancel: "Cancel" },
+    )
+    if (!overwrite) return
+    try {
+      started = await rpc.profileLoginStart({ profileID, force: true })
+    } catch (error) {
+      await alertFailure(ui, `Sign-in failed for ${profileID}`, error)
+      return
+    }
   }
   if (started.url === undefined || started.url === "") {
     const manual = started.manualCommand ?? buildManualLoginInstructions(profileID, "")
@@ -541,7 +826,11 @@ export async function showLogin(ctx: DashboardContext, profileID: string): Promi
     return
   }
   if (result.ok === true || result.alreadySignedIn === true) {
-    await ui.toast.show({ title: "Signed in", message: `Signed in to profile ${profileID}.`, variant: "success" })
+    ctx.onStateChanged?.()
+    const emailPart = result.accountEmail !== undefined && result.accountEmail !== ""
+      ? ` as ${result.accountEmail}`
+      : ""
+    await ui.toast.show({ title: "Signed in", message: `Signed in to profile ${profileID}${emailPart}.`, variant: "success" })
     return
   }
   const manual = result.manualCommand ?? buildManualLoginInstructions(profileID, "")
@@ -563,81 +852,121 @@ async function recheckLoginStatus(ctx: DashboardContext, profileID: string): Pro
   if (recheck !== true) return
   try {
     const status = await rpc.profileLoginStatus({ profileID })
-    await ui.dialog.alert({ title: "Login status", message: `${status.signedIn ? "signed in" : "not signed in"} — ${status.message}` })
+    ctx.onStateChanged?.()
+    const emailPart = status.accountEmail !== undefined && status.accountEmail !== ""
+      ? ` as ${status.accountEmail}`
+      : ""
+    await ui.dialog.alert({ title: "Login status", message: `${status.signedIn ? "signed in" : "not signed in"}${emailPart} — ${status.message}` })
   } catch (error) {
     await alertFailure(ui, "Login status failed", error)
   }
 }
 
-/** Quota: opens with force:false, refresh with force:true. On failure offers a
- * direct profile switch-and-recheck: choosing another profile re-runs quotaGet
- * for it; cancelling returns to the menu without offering the refresh confirm.
- * Never calls profileSelect and never selects automatically. */
+/** Quota: single looping `ui.dialog.select` showing cache state, bucket rows
+ * (or error line), in-place Refresh quota (also bound to `r`), Switch profile,
+ * and Back — zero post-close confirm popup. Never calls profileSelect. */
 export async function showQuota(ctx: DashboardContext): Promise<void> {
   const { rpc, ui, currentSessionID, now } = ctx
-  const status = await rpc.status({ sessionID: currentSessionID })
-  let profileID = (status.activeProfile ?? status.defaultProfile).id
-
-  const render = async (force: boolean): Promise<boolean> => {
-    while (true) {
-      await ui.toast.show({
-        title: "Quota",
-        message: force ? "Fetching fresh quota..." : "Reading cached quota...",
-        variant: "info",
-      })
-      let result
-      try {
-        result = await rpc.quotaGet({ profileID, force })
-      } catch (error) {
-        await alertFailure(ui, "Quota failed", error)
-        return true
-      }
-      const state = formatQuotaCacheState(result.fetchedAt, now ? now() : Date.now())
-      const lines: string[] = [`Quota for profile ${profileID}: ${state.label}`]
-      if (!result.ok) {
-        lines.push(`Error: ${result.error}`)
-      } else {
-        lines.push(...quotaRows(result.buckets))
-      }
-      await ui.dialog.alert({ title: "Quota", message: lines.join("\n") })
-
-      if (!result.ok) {
-        const outcome = await switchProfileAfterQuotaFailure(ctx, profileID)
-        if (outcome.kind === "switched") {
-          profileID = outcome.profileID
-          continue
-        }
-        if (outcome.kind === "cancelled") {
-          return false
-        }
-        // no-other-profiles: proceed to the refresh confirm
-      }
-      return true
-    }
+  let profileID: string
+  try {
+    const status = await rpc.status({ sessionID: currentSessionID })
+    profileID = (status.activeProfile ?? status.defaultProfile).id
+  } catch (error) {
+    await alertFailure(ui, "Quota failed", error)
+    return
   }
 
-  const proceedToRefresh = await render(false)
-  if (!proceedToRefresh) return
+  let force = false
+  while (true) {
+    await ui.toast.show({
+      title: "Quota",
+      message: force ? "Fetching fresh quota..." : "Reading cached quota...",
+      variant: "info",
+    })
+    let result
+    try {
+      result = await rpc.quotaGet({ profileID, force })
+    } catch (error) {
+      await alertFailure(ui, "Quota failed", error)
+      return
+    }
+    force = false
 
-  const refresh = await ui.dialog.confirm({
-    title: "Refresh quota",
-    message: "Force a fresh `agy usage --json` fetch, bypassing the 60-second cache?",
-    label: { confirm: "Refresh", cancel: "Cancel" },
-  })
-  if (refresh === true) {
-    await render(true)
+    const state = formatQuotaCacheState(result.fetchedAt, now ? now() : Date.now())
+    const rows = result.ok ? quotaRows(result.buckets) : [`Error: ${result.error}`]
+    const options: Array<{ title: string; value: string; description?: string; disabled?: boolean }> = [
+      { title: `Profile: ${profileID}`, value: "__info_header__", description: state.label, disabled: true },
+      ...rows.map((row, index) => ({
+        title: row,
+        value: `__info_row_${index}__`,
+        disabled: true,
+      })),
+      {
+        title: "Refresh quota (bypass 60s cache)",
+        value: "refresh",
+        description: "Force a fresh `agy usage --json` fetch",
+      },
+      {
+        title: "Switch profile",
+        value: "switch",
+        description: "View quota for another profile (does not change session binding)",
+      },
+      {
+        title: "Back",
+        value: "back",
+        description: "Return to the dashboard menu",
+      },
+    ]
+
+    let refreshRequested = false
+    const choice = await ui.dialog.select({
+      title: `Quota — ${profileID}`,
+      options,
+      actions: [
+        {
+          bind: "r",
+          title: "Refresh quota",
+          selection: "none",
+          onTrigger: () => {
+            refreshRequested = true
+            ui.dialog.clear()
+          },
+        },
+      ],
+    })
+
+    if (refreshRequested || choice === "refresh") {
+      force = true
+      continue
+    }
+    if (choice === "switch") {
+      const outcome = await switchProfileForQuota(ctx, profileID)
+      if (outcome.kind === "switched") {
+        profileID = outcome.profileID
+      } else if (outcome.kind === "no-other-profiles") {
+        await ui.toast.show({
+          title: "Quota",
+          message: "No other profiles are configured.",
+          variant: "info",
+        })
+      }
+      continue
+    }
+    if (choice === undefined || choice === "back") {
+      return
+    }
   }
 }
 
-/** Outcome of offering a profile switch after a quota failure. */
+/** Outcome of offering a profile switch inside the Quota dialog. */
 type QuotaSwitchOutcome =
   | { kind: "switched"; profileID: string }
   | { kind: "cancelled" }
   | { kind: "no-other-profiles" }
 
-/** After a quota failure, offer a direct select of the other profiles to
- * switch-and-recheck. Never calls profileSelect and never selects automatically. */
-async function switchProfileAfterQuotaFailure(
+/** Offer a direct select of the other profiles to view their quota.
+ * Never calls profileSelect and never selects automatically. */
+async function switchProfileForQuota(
   ctx: DashboardContext,
   currentProfileID: string,
 ): Promise<QuotaSwitchOutcome> {
@@ -656,100 +985,205 @@ async function switchProfileAfterQuotaFailure(
     options: otherProfiles.map((profile) => ({
       title: profile.id,
       value: profile.id,
-      description: `${profile.home} [${profile.ownership}]`,
+      description: formatProfileDescription(profile),
     })),
   })
   if (choice === undefined) return { kind: "cancelled" }
   return { kind: "switched", profileID: choice }
 }
 
-/** Settings editor: list, edit one key, risky-save confirmation, spawn-time
- * setting pending display, cancel writes nothing. */
-export async function showSettings(ctx: DashboardContext): Promise<void> {
-  const { rpc, ui } = ctx
-  let settings: SettingView[] = []
-  let diagnostics: ConfigDiagnostic[] = []
-  let ignoredKeys: LoadedConfig["ignoredKeys"] = []
-  try {
-    const result = await rpc.settingsList({}) as {
-      settings: SettingView[]
-      diagnostics: ConfigDiagnostic[]
-      ignoredKeys: LoadedConfig["ignoredKeys"]
-    }
-    settings = result.settings
-    diagnostics = result.diagnostics
-    ignoredKeys = result.ignoredKeys
-  } catch (error) {
-    await alertFailure(ui, "Settings failed", error)
-    return
+type SettingEditInput =
+  | { kind: "cancel" }
+  | { kind: "invalid" }
+  | { kind: "value"; value: unknown }
+
+async function promptSettingValue(ui: DashboardContext["ui"], view: SettingView): Promise<SettingEditInput> {
+  const title = `Set ${view.key}`
+  const provenance = formatSettingProvenance(view)
+
+  if (view.valueType === "boolean") {
+    const selected = await ui.dialog.select({
+      title,
+      current: view.effective === true ? "true" : "false",
+      options: [
+        { title: "true", value: "true", description: view.effective === true ? "current" : undefined },
+        { title: "false", value: "false", description: view.effective === false ? "current" : undefined },
+      ],
+    })
+    if (selected === undefined) return { kind: "cancel" }
+    return { kind: "value", value: selected === "true" }
   }
 
-  const editable = settings.filter((view) => view.editable)
-  if (editable.length === 0) {
-    const lines: string[] = ["No settings are editable through the dashboard."]
-    for (const diagnostic of diagnostics) {
-      lines.push(`Diagnostic: ${diagnostic.code} — ${diagnostic.message}`)
+  if (view.valueType === "enum") {
+    const options: Array<{ title: string; value: string; description?: string }> = []
+    if (view.optional === true) {
+      options.push({
+        title: "(unset)",
+        value: UNSET_SENTINEL,
+        description: view.effective === undefined ? "current" : "Clear value and use default behavior",
+      })
     }
-    for (const ignored of ignoredKeys) {
-      lines.push(`Ignored: ${ignored.key} (${ignored.source}) — ${ignored.reason}`)
+    for (const option of view.enumValues ?? []) {
+      options.push({
+        title: option,
+        value: option,
+        description: view.effective === option ? "current" : undefined,
+      })
     }
-    await ui.dialog.alert({ title: "Settings", message: lines.join("\n") })
-    return
+    const current = view.effective === undefined && view.optional === true
+      ? UNSET_SENTINEL
+      : typeof view.effective === "string"
+        ? view.effective
+        : undefined
+    const selected = await ui.dialog.select({ title, current, options })
+    if (selected === undefined) return { kind: "cancel" }
+    return { kind: "value", value: selected === UNSET_SENTINEL ? undefined : selected }
   }
 
-  const choice = await ui.dialog.select({
-    title: "Settings",
-    options: editable.map((view) => ({ title: view.key, value: view.key, description: formatSettingProvenance(view) })),
-  })
-  if (choice === undefined) return
+  if (view.valueType === "number") {
+    const input = await ui.dialog.prompt({
+      title,
+      description: `Current: ${formatSettingValue(view.effective)}. Default: ${formatSettingValue(view.defaultValue)}. ${provenance}`,
+      value: String(view.effective ?? ""),
+    })
+    if (input === undefined) return { kind: "cancel" }
+    const trimmed = input.trim()
+    const num = trimmed === "" ? Number.NaN : Number(trimmed)
+    if (!Number.isFinite(num)) {
+      await ui.dialog.alert({
+        title: "Invalid number",
+        message: `Expected a finite number for ${view.key}, got "${input}".`,
+      })
+      return { kind: "invalid" }
+    }
+    return { kind: "value", value: num }
+  }
 
-  const view = settings.find((v) => v.key === choice)
-  if (view === undefined) return
+  if (view.valueType === "string-array") {
+    const input = await ui.dialog.prompt({
+      title,
+      description: `Current: ${formatSettingValue(view.effective)}. Default: ${formatSettingValue(view.defaultValue)}. Enter a JSON array (e.g. ["a","b"]) or comma-separated values. ${provenance}`,
+      value: Array.isArray(view.effective) ? view.effective.join(", ") : formatSettingValue(view.effective ?? ""),
+    })
+    if (input === undefined) return { kind: "cancel" }
+    const parsed = parseStringArrayInput(input)
+    if (!parsed.ok) {
+      await ui.dialog.alert({
+        title: "Invalid string list",
+        message: `Could not parse ${view.key}: ${parsed.error}.`,
+      })
+      return { kind: "invalid" }
+    }
+    return { kind: "value", value: parsed.value }
+  }
 
   const input = await ui.dialog.prompt({
-    title: `Set ${view.key}`,
-    description: `Current: ${formatSettingValue(view.effective)}. Default: ${formatSettingValue(view.defaultValue)}. ${formatSettingProvenance(view)}`,
+    title,
+    description: `Current: ${formatSettingValue(view.effective)}. Default: ${formatSettingValue(view.defaultValue)}. ${provenance}`,
     value: String(view.effective ?? ""),
   })
-  if (input === undefined) return
+  if (input === undefined) return { kind: "cancel" }
+  return { kind: "value", value: input }
+}
 
-  const parsed = coerceSettingInput(view, input)
-  const riskyUpdate =
-    view.risk === "risky" &&
-    ((view.key === "acp_auto_approve" && parsed === true) || (view.key === "acp_permission_fallback" && parsed === "allow"))
+/** Settings editor: looping list <-> typed key editor so ESC steps back one
+ * level to the Settings list. Dispatches input controls from `view.valueType`,
+ * confirms risky saves, reports spawn-time pending state, and writes nothing
+ * on cancel. */
+export async function showSettings(ctx: DashboardContext): Promise<void> {
+  const { rpc, ui } = ctx
 
-  if (riskyUpdate) {
-    const consequence =
-      view.key === "acp_auto_approve"
-        ? "Enabling acp_auto_approve automatically approves every tool call without per-turn consent; tools can read files, run commands, and access the network without asking you first."
-        : "Setting acp_permission_fallback to allow silently permits actions that would otherwise require approval."
-    const confirmed = await ui.dialog.confirm({
-      title: `Confirm risky change to ${view.key}`,
-      message: `Security consequence: ${consequence}\n\nSave ${view.key} = ${formatSettingValue(parsed)} anyway?`,
-      label: { confirm: "Save", cancel: "Cancel" },
-    })
-    if (confirmed !== true) {
-      await ui.toast.show({ title: "Save cancelled", message: `No changes were written for ${view.key}.`, variant: "info" })
+  while (true) {
+    let settings: SettingView[] = []
+    let diagnostics: ConfigDiagnostic[] = []
+    let ignoredKeys: LoadedConfig["ignoredKeys"] = []
+    try {
+      const result = await rpc.settingsList({}) as {
+        settings: SettingView[]
+        diagnostics: ConfigDiagnostic[]
+        ignoredKeys: LoadedConfig["ignoredKeys"]
+      }
+      settings = result.settings
+      diagnostics = result.diagnostics
+      ignoredKeys = result.ignoredKeys
+    } catch (error) {
+      await alertFailure(ui, "Settings failed", error)
       return
     }
-  }
 
-  const result = await rpc.settingsSave({ updates: { [view.key]: parsed }, confirmRisky: riskyUpdate })
-  if (!result.ok) {
-    await ui.dialog.alert({ title: "Save failed", message: `${result.code ?? "error"}: ${result.message ?? "save failed"}` })
-    return
-  }
-  const value = result.value
-  if (value === undefined) {
-    await ui.dialog.alert({ title: "Save failed", message: "save returned no result" })
-    return
-  }
-  await ui.toast.show({ title: "Settings saved", message: `Saved ${view.key} to ${value.path}.`, variant: "success" })
-  if (view.applies === "spawn") {
-    await ui.dialog.alert({
-      title: "Spawn-time setting pending",
-      message: `${view.key} is a spawn-time setting; the saved value stays pending until the profile runtime is recreated.`,
+    const editable = settings.filter((view) => view.editable)
+    if (editable.length === 0) {
+      const lines: string[] = ["No settings are editable through the dashboard."]
+      for (const diagnostic of diagnostics) {
+        lines.push(`Diagnostic: ${diagnostic.code} — ${diagnostic.message}`)
+      }
+      for (const ignored of ignoredKeys) {
+        lines.push(`Ignored: ${ignored.key} (${ignored.source}) — ${ignored.reason}`)
+      }
+      await ui.dialog.alert({ title: "Settings", message: lines.join("\n") })
+      return
+    }
+
+    const choice = await ui.dialog.select({
+      title: "Settings",
+      options: [
+        ...editable.map((view) => ({ title: view.key, value: view.key, description: formatSettingProvenance(view) })),
+        { title: "Back", value: BACK_VALUE, description: "Return to the dashboard menu" },
+      ],
     })
+    if (choice === undefined || choice === BACK_VALUE) return
+
+    const view = settings.find((v) => v.key === choice)
+    if (view === undefined) continue
+
+    const edit = await promptSettingValue(ui, view)
+    if (edit.kind !== "value") continue
+    const parsed = edit.value
+
+    const riskyUpdate =
+      view.risk === "risky" &&
+      ((view.key === "acp_auto_approve" && parsed === true) || (view.key === "acp_permission_fallback" && parsed === "allow"))
+
+    if (riskyUpdate) {
+      const consequence =
+        view.key === "acp_auto_approve"
+          ? "Enabling acp_auto_approve automatically approves every tool call without per-turn consent; tools can read files, run commands, and access the network without asking you first."
+          : "Setting acp_permission_fallback to allow silently permits actions that would otherwise require approval."
+      const confirmed = await ui.dialog.confirm({
+        title: `Confirm risky change to ${view.key}`,
+        message: `Security consequence: ${consequence}\n\nSave ${view.key} = ${formatSettingValue(parsed)} anyway?`,
+        label: { confirm: "Save", cancel: "Cancel" },
+      })
+      if (confirmed !== true) {
+        await ui.toast.show({ title: "Save cancelled", message: `No changes were written for ${view.key}.`, variant: "info" })
+        continue
+      }
+    }
+
+    let result
+    try {
+      result = await rpc.settingsSave({ updates: { [view.key]: parsed }, confirmRisky: riskyUpdate })
+    } catch (error) {
+      await alertFailure(ui, "Save failed", error)
+      continue
+    }
+    if (!result.ok) {
+      await ui.dialog.alert({ title: "Save failed", message: `${result.code ?? "error"}: ${result.message ?? "save failed"}` })
+      continue
+    }
+    const value = result.value
+    if (value === undefined) {
+      await ui.dialog.alert({ title: "Save failed", message: "save returned no result" })
+      continue
+    }
+    ctx.onStateChanged?.()
+    await ui.toast.show({ title: "Settings saved", message: `Saved ${view.key} to ${value.path}.`, variant: "success" })
+    if (view.applies === "spawn") {
+      await ui.dialog.alert({
+        title: "Spawn-time setting pending",
+        message: `${view.key} is a spawn-time setting; the saved value stays pending until the profile runtime is recreated.`,
+      })
+    }
   }
 }
 
