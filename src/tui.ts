@@ -13,7 +13,6 @@ import {
   showQuickProfilePicker,
   type DashboardContext,
 } from "./tui/panels"
-import { renderProfileBadge } from "./tui/view"
 
 /**
  * `/antigravity` (alias `/ag`) TUI plugin: the agy-only profile dashboard.
@@ -371,15 +370,24 @@ export const AntigravityTuiPlugin = {
       }
     }
 
-    const renderBadgeSlot = (expectedRoute: "home" | "session"): JSX.Element => {
+    const renderBadgeSlot = (
+      expectedRoute: "home" | "session",
+      badgeRenderer: () => typeof import("./tui/view").renderProfileBadge | undefined,
+    ): JSX.Element => {
       type BadgeView = {
         readonly text: string
         readonly color: Plugin.Context["theme"]["text"]["muted"]
+        readonly renderBadge: typeof import("./tui/view").renderProfileBadge
       }
       const current = createMemo<BadgeView | undefined>(
-        () => resolveBadgeView(expectedRoute),
+        () => {
+          const view = resolveBadgeView(expectedRoute)
+          const renderBadge = badgeRenderer()
+          if (view === undefined || renderBadge === undefined) return undefined
+          return { text: view.text, color: view.color, renderBadge }
+        },
         undefined,
-        { equals: (a, b) => a?.text === b?.text && a?.color === b?.color },
+        { equals: (a, b) => a?.text === b?.text && a?.color === b?.color && a?.renderBadge === b?.renderBadge },
       )
       const showBadge: (props: {
         readonly when: BadgeView | undefined
@@ -392,7 +400,7 @@ export const AntigravityTuiPlugin = {
         },
         keyed: true,
         children: (item) =>
-          renderProfileBadge({
+          item.renderBadge({
             text: item.text,
             color: item.color,
             onClick: () => {
@@ -403,13 +411,26 @@ export const AntigravityTuiPlugin = {
     }
 
     if (typeof ctx.ui.slot === "function") {
+      // Load `./tui/view` lazily so plain Node consumers importing the TUI
+      // entrypoint without optional peer `@opentui/solid` do not fail at link time.
+      const [badgeRenderer, setBadgeRenderer] = createSignal<
+        typeof import("./tui/view").renderProfileBadge | undefined
+      >(undefined)
+      void import("./tui/view").then(
+        (view) => {
+          setBadgeRenderer(() => view.renderProfileBadge)
+        },
+        () => {
+          // Host lacks optional peer `@opentui/solid`; leave footer badge slots empty.
+        },
+      )
       ctx.ui.slot({
         append: "prompt.footer.status",
-        render: () => renderBadgeSlot("session"),
+        render: () => renderBadgeSlot("session", badgeRenderer),
       })
       ctx.ui.slot({
         append: "home.footer.status",
-        render: () => renderBadgeSlot("home"),
+        render: () => renderBadgeSlot("home", badgeRenderer),
       })
     }
 

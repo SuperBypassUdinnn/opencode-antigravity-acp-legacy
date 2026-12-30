@@ -1716,13 +1716,16 @@ describe("footer badge slots and route guard", () => {
     h.ui.dialog.select.mockResolvedValueOnce(undefined)
 
     await createRoot(async (dispose) => {
-      const homeNode = homeClaim!.render({}) as unknown as { type?: string; props?: { onMouseUp?: () => void; children?: unknown } }
+      let homeNode: { type?: string; props?: { onMouseUp?: () => void; children?: unknown } } | undefined
+      await vi.waitFor(() => {
+        homeNode = homeClaim!.render({}) as unknown as { type?: string; props?: { onMouseUp?: () => void; children?: unknown } }
+        expect(renderedText(homeNode)).toBe("ag: default (dev@example.com)")
+      })
       const promptNode = promptClaim!.render({ mode: "normal", showDetails: false })
       expect(promptNode).toBeFalsy()
-      expect(renderedText(homeNode)).toBe("ag: default (dev@example.com)")
 
       // Click opens quick profile picker.
-      homeNode.props?.onMouseUp?.()
+      homeNode?.props?.onMouseUp?.()
       await vi.waitFor(() => {
         expect(h.rpc.profiles).toHaveBeenCalledTimes(1)
       })
@@ -1768,9 +1771,11 @@ describe("footer badge slots and route guard", () => {
 
     await createRoot(async (dispose) => {
       const homeNode = homeClaim!.render({})
-      const promptNode = promptClaim!.render({ sessionID: "sess-42", mode: "normal", showDetails: false })
       expect(homeNode).toBeFalsy()
-      expect(renderedText(promptNode)).toBe("ag: work (work@example.com)")
+      await vi.waitFor(() => {
+        const promptNode = promptClaim!.render({ sessionID: "sess-42", mode: "normal", showDetails: false })
+        expect(renderedText(promptNode)).toBe("ag: work (work@example.com)")
+      })
       dispose()
     })
   })
