@@ -40,6 +40,7 @@ function view(overrides: Partial<SettingView>): SettingView {
     key: "acp_idle_ms",
     effective: 600000,
     defaultValue: 600000,
+    valueType: "number",
     provenance: "default",
     validation: "valid",
     channel: "spawn-env",

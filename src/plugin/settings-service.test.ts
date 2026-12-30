@@ -175,6 +175,34 @@ describe("SettingsService.list", () => {
     expect(settings.find((s) => String(s.key) === "acp_auto_compact_override")).toBeUndefined();
     expect(diagnostics.some((d) => d.key === "acp_auto_compact_override" && d.code === "legacy-key")).toBe(true);
   });
+
+  it("exposes Zod-derived valueType, enumValues, and optional metadata", async () => {
+    const f = createFixture();
+    const service = f.newService();
+
+    const { settings } = await service.list();
+    const byKey = new Map(settings.map((s) => [s.key, s]));
+
+    expect(byKey.get("acp_sandbox")).toMatchObject({ valueType: "boolean" });
+    expect(byKey.get("acp_sandbox")?.enumValues).toBeUndefined();
+    expect(byKey.get("acp_sandbox")?.optional).toBeUndefined();
+
+    expect(byKey.get("acp_compaction_strategy")).toMatchObject({
+      valueType: "enum",
+      enumValues: ["in-place", "aux"],
+    });
+    expect(byKey.get("acp_compaction_strategy")?.optional).toBeUndefined();
+
+    expect(byKey.get("acp_thought_level")).toMatchObject({
+      valueType: "enum",
+      enumValues: ["low", "medium", "high", "xhigh"],
+      optional: true,
+    });
+
+    expect(byKey.get("acp_idle_ms")).toMatchObject({ valueType: "number" });
+    expect(byKey.get("agy_path")).toMatchObject({ valueType: "string" });
+    expect(byKey.get("acp_mcp_include")).toMatchObject({ valueType: "string-array" });
+  });
 });
 
 describe("SettingsService.save", () => {
