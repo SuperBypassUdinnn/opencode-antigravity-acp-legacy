@@ -29,8 +29,16 @@ import type { AntigravityDashboardRpc } from "./plugin/dashboard-rpc"
 import type { RpcClient } from "@opencode/client"
 import type { DashboardContext } from "./tui/panels"
 import type { Plugin } from "@opencode/plugin/tui"
-import type { KeymapLayer } from "@opencode/plugin/tui/context"
-import { AntigravityTuiPlugin } from "./tui"
+import type { KeymapLayer, SlotClaim } from "@opencode/plugin/tui/context"
+import { createRoot } from "solid-js"
+import {
+  AntigravityTuiPlugin,
+  BADGE_EMAIL_MIN_WIDTH,
+  formatAuthEntryStatus,
+  formatProfileBadge,
+  resolveBadgeColor,
+  shouldRenderBadgeSlot,
+} from "./tui"
 import {
   showDashboard,
   showDoctor,
@@ -94,10 +102,8 @@ function rpcClient(overrides: Partial<RpcClient<typeof AntigravityDashboardRpc>>
     profileSetDefault: vi.fn(),
     profileDelete: vi.fn(),
     profileRetryAfterReview: vi.fn(),
-    profileLoginPrimaryStart: vi.fn(),
-    profileLoginPrimaryComplete: vi.fn(),
-    profileLoginAuxiliaryStart: vi.fn(),
-    profileLoginAuxiliaryComplete: vi.fn(),
+    profileLoginStart: vi.fn(),
+    profileLoginComplete: vi.fn(),
     profileLoginStatus: vi.fn(),
     quotaGet: vi.fn(),
     settingsList: vi.fn(),
@@ -106,6 +112,20 @@ function rpcClient(overrides: Partial<RpcClient<typeof AntigravityDashboardRpc>>
     doctor: vi.fn(),
   }
   return { ...base, ...overrides } as unknown as RpcClient<typeof AntigravityDashboardRpc>
+}
+
+function makeTheme(): Plugin.Context["theme"] {
+  return {
+    text: {
+      base: "theme-text-base",
+      muted: "theme-text-muted",
+      feedback: {
+        success: { base: "theme-success" },
+        warning: { base: "theme-warning" },
+        error: { base: "theme-error" },
+      },
+    },
+  } as unknown as Plugin.Context["theme"]
 }
 
 interface MockUi {
@@ -120,6 +140,8 @@ interface MockUi {
   }
   toast: { show: Mock }
   router: { current: Mock<() => { type: "home" } | { type: "session"; sessionID: string }> }
+  model: { current: Mock<() => { providerID: string; modelID: string } | undefined> }
+  slot: Mock<(claim: SlotClaim) => () => void>
 }
 
 function uiHost(): MockUi {
@@ -135,6 +157,8 @@ function uiHost(): MockUi {
     },
     toast: { show: vi.fn() },
     router: { current: vi.fn((): { type: "home" } | { type: "session"; sessionID: string } => ({ type: "home" })) },
+    model: { current: vi.fn((): { providerID: string; modelID: string } | undefined => ({ providerID: "antigravity-acp", modelID: "gemini-helium" })) },
+    slot: vi.fn((_claim: SlotClaim) => () => {}),
   }
 }
 
@@ -169,21 +193,110 @@ function makeContext(overrides: {
   return { ctx: context, ui, rpc }
 }
 
-function host(overrides: { rpc?: Partial<RpcClient<typeof AntigravityDashboardRpc>>; route?: { type: "home" } | { type: "session"; sessionID: string } } = {}) {
+interface MockProviderUiRegistration {
+  providerID: string
+  auth?: {
+    id: string
+    name: string
+    category?: string
+    searchText?: string
+    status: () => { connected: boolean; summary?: string; attention?: "warning" | "error" }
+    run: () => void | Promise<void>
+  }
+  modelPickerAction?: {
+    title: string
+    bind?: string
+    run: (input: { providerID: string; modelID: string }) => void | Promise<void>
+  }
+  onSessionCreated?: (input: {
+    sessionID: string
+    model: { providerID: string; modelID: string }
+  }) => void | Promise<void>
+}
+
+function host(overrides: {
+  rpc?: Partial<RpcClient<typeof AntigravityDashboardRpc>>
+  route?: { type: "home" } | { type: "session"; sessionID: string }
+  model?: { providerID: string; modelID: string } | undefined
+  width?: number
+  withProviderUi?: boolean
+  initialPendingProfileID?: string
+} = {}) {
   const rpc = rpcClient(overrides.rpc)
   const ui = uiHost()
   if (overrides.route !== undefined) ui.router.current.mockReturnValue(overrides.route)
+  if ("model" in overrides) ui.model.current.mockReturnValue(overrides.model)
+  const pendingState: { pendingProfileID?: string } = overrides.initialPendingProfileID !== undefined
+    ? { pendingProfileID: overrides.initialPendingProfileID }
+    : {}
+  const eventHandlers = new Map<string, Array<(event: unknown) => void>>()
+  let resizeHandler: ((width: number, height: number) => void) | undefined
+  const renderer = {
+    width: overrides.width ?? 120,
+    height: 40,
+    on: vi.fn((event: string, handler: (width: number, height: number) => void) => {
+      if (event === "resize") resizeHandler = handler
+    }),
+  }
+  let registration: MockProviderUiRegistration | undefined
+  const providerUi = {
+    register: vi.fn((entry: MockProviderUiRegistration) => {
+      registration = entry
+      return () => { registration = undefined }
+    }),
+  }
   let layer: KeymapLayer | undefined
-  const ctx = {
+  const ctxBase = {
     client: { rpc: () => rpc } as unknown as Plugin.Context["client"],
     location: { directory: "/tmp/menu-test" },
+    theme: makeTheme(),
+    renderer: renderer as unknown as Plugin.Context["renderer"],
+    storage: {
+      memory: vi.fn(() => [
+        pendingState,
+        (mutate: (draft: { pendingProfileID?: string }) => void) => { mutate(pendingState) },
+      ]),
+      store: vi.fn(),
+    } as unknown as Plugin.Context["storage"],
+    data: {
+      on: vi.fn((type: string, handler: (event: unknown) => void) => {
+        const list = eventHandlers.get(type) ?? []
+        list.push(handler)
+        eventHandlers.set(type, list)
+        return () => {
+          eventHandlers.set(type, (eventHandlers.get(type) ?? []).filter((h) => h !== handler))
+        }
+      }),
+    } as unknown as Plugin.Context["data"],
     ui: ui as unknown as Plugin.Context["ui"],
     keymap: { layer: (factory: () => KeymapLayer) => { layer = factory() } },
-  } as unknown as Plugin.Context
+  }
+  const ctx = (
+    overrides.withProviderUi
+      ? { ...ctxBase, experimental: { providerUi } }
+      : ctxBase
+  ) as unknown as Plugin.Context
   void AntigravityTuiPlugin.setup(ctx)
-  const command = layer?.commands?.[0]
+  const commands = layer?.commands ?? []
+  const command = commands[0]
   if (!command) throw new Error("Command was not registered")
-  return { command, rpc, ui }
+  return {
+    command,
+    commands,
+    rpc,
+    ui,
+    pendingState,
+    providerUi,
+    getRegistration: () => registration,
+    emit: (type: string, event: unknown) => {
+      for (const handler of eventHandlers.get(type) ?? []) handler(event)
+    },
+    resize: (width: number, height = 40) => {
+      renderer.width = width
+      renderer.height = height
+      resizeHandler?.(width, height)
+    },
+  }
 }
 
 describe("Antigravity TUI dashboard", () => {
@@ -193,19 +306,17 @@ describe("Antigravity TUI dashboard", () => {
     expect(AntigravityTuiPlugin.id).toBe("opencode-antigravity-acp")
   })
 
-  it("registers /antigravity with alias /ag", async () => {
-    let layer: KeymapLayer | undefined
-    const ctx = {
-      client: { rpc: () => ({}) } as unknown as Plugin.Context["client"],
-      location: { directory: "/tmp/menu-test" },
-      ui: {} as unknown as Plugin.Context["ui"],
-      keymap: { layer: (factory: () => KeymapLayer) => { layer = factory() } },
-    } as unknown as Plugin.Context
-    await AntigravityTuiPlugin.setup(ctx)
-    const command = layer?.commands?.[0]
-    if (!command) throw new Error("Command was not registered")
-    expect(command.id).toBe("antigravity.dashboard")
-    expect(command.slash).toEqual({ name: "antigravity", aliases: ["ag"] })
+  it("registers /antigravity with alias /ag and /ag-profile with alias /antigravity-profile", async () => {
+    const { commands } = host({
+      rpc: { status: vi.fn().mockResolvedValue({ defaultProfile: profile("default"), login: { signedIn: true, message: "ok" } }) },
+    })
+    const dashboard = commands.find((c) => c.id === "antigravity.dashboard")
+    const switcher = commands.find((c) => c.id === "antigravity.profile.switch")
+    expect(dashboard?.slash).toEqual({ name: "antigravity", aliases: ["ag"], arguments: true })
+    expect(switcher?.slash).toEqual({ name: "ag-profile", aliases: ["antigravity-profile"] })
+    expect(switcher?.title).toBe("Switch Antigravity profile")
+    expect(switcher?.group).toBe("Antigravity")
+    expect(switcher?.palette).toBe(true)
   })
 
   it("opens the six-area menu in exact order plus a trailing Close item and dispatches to Doctor", async () => {
@@ -227,7 +338,8 @@ describe("Antigravity TUI dashboard", () => {
     expect(selectCall.options.map((option) => option.value)).toEqual([
       "status", "profiles", "quota", "settings", "doctor", "migrate", "__close__",
     ])
-    expect(rpc.status).toHaveBeenCalledTimes(2)
+    // 1 initial badge refresh + 2 menu status fetches
+    expect(rpc.status).toHaveBeenCalledTimes(3)
     expect(rpc.doctor).toHaveBeenCalledTimes(1)
   })
 
@@ -237,7 +349,8 @@ describe("Antigravity TUI dashboard", () => {
     })
     ui.dialog.select.mockResolvedValueOnce(undefined)
     await command.run!()
-    expect(rpc.status).toHaveBeenCalledTimes(1)
+    // 1 initial badge refresh + 1 menu status fetch
+    expect(rpc.status).toHaveBeenCalledTimes(2)
     expect(rpc.doctor).not.toHaveBeenCalled()
   })
 
@@ -420,7 +533,7 @@ describe("session resolution from the router route (contract C-17)", () => {
       route: { type: "session", sessionID: "sess-9" },
       rpc: { status: vi.fn().mockResolvedValue({ defaultProfile: profile("default"), login: { signedIn: true, message: "ok" } }) },
     })
-    ui.dialog.select.mockResolvedValueOnce("status")
+    ui.dialog.select.mockResolvedValueOnce("status").mockResolvedValueOnce("back").mockResolvedValueOnce(undefined)
     await command.run!()
     const call = (rpc.status as Mock).mock.calls[0]?.[0] as { sessionID?: string } | undefined
     expect(call?.sessionID).toBe("sess-9")
@@ -430,7 +543,7 @@ describe("session resolution from the router route (contract C-17)", () => {
     const { command, rpc, ui } = host({
       rpc: { status: vi.fn().mockResolvedValue({ defaultProfile: profile("default"), login: { signedIn: true, message: "ok" } }) },
     })
-    ui.dialog.select.mockResolvedValueOnce("status")
+    ui.dialog.select.mockResolvedValueOnce("status").mockResolvedValueOnce("back").mockResolvedValueOnce(undefined)
     await command.run!()
     const call = (rpc.status as Mock).mock.calls[0]?.[0] as { sessionID?: string } | undefined
     expect(call?.sessionID).toBeUndefined()
@@ -507,7 +620,7 @@ describe("showStatus", () => {
   it("shows session profile, global default, login, and bench state with appeal URL", async () => {
     const { ctx, ui, rpc } = makeContext({
       rpc: {
-        status: vi.fn().mockResolvedValueOnce({
+        status: vi.fn().mockResolvedValue({
           activeProfile: profile("work", { ownership: "plugin" }),
           defaultProfile: profile("default"),
           login: { signedIn: true, message: "signed in" },
@@ -516,12 +629,13 @@ describe("showStatus", () => {
         profileRetryAfterReview: vi.fn().mockResolvedValue({ ok: true }),
       },
     })
+    ui.dialog.select.mockResolvedValueOnce("retry").mockResolvedValueOnce("back")
     ui.dialog.confirm.mockResolvedValueOnce(true)
 
     await showStatus(ctx)
 
     expect(rpc.status).toHaveBeenCalledWith({ sessionID: "sess-1" })
-    const message = optionsOf<{ message: string }>(ui.dialog.alert).message
+    const message = optionsOf<{ options: Array<{ title: string }> }>(ui.dialog.select).options.map((o) => o.title).join("\n")
     expect(message).toContain("work")
     expect(message).toContain("/tmp/work-home")
     expect(message).toContain("plugin")
@@ -539,7 +653,7 @@ describe("showStatus", () => {
   it("clears the bench only via the explicit retry action", async () => {
     const { ctx, ui, rpc } = makeContext({
       rpc: {
-        status: vi.fn().mockResolvedValueOnce({
+        status: vi.fn().mockResolvedValue({
           activeProfile: profile("work"),
           defaultProfile: profile("default"),
           login: { signedIn: false, message: "not signed in" },
@@ -548,6 +662,7 @@ describe("showStatus", () => {
         profileRetryAfterReview: vi.fn().mockResolvedValue({ ok: true }),
       },
     })
+    ui.dialog.select.mockResolvedValueOnce("retry").mockResolvedValueOnce("back")
     ui.dialog.confirm.mockResolvedValueOnce(false)
 
     await showStatus(ctx)
@@ -564,10 +679,11 @@ describe("showStatus", () => {
         }),
       },
     })
+    ui.dialog.select.mockResolvedValueOnce("back")
 
     await showStatus(ctx)
 
-    const message = optionsOf<{ message: string }>(ui.dialog.alert).message
+    const message = optionsOf<{ options: Array<{ title: string }> }>(ui.dialog.select).options.map((o) => o.title).join("\n")
     expect(message).toContain("Runtime")
     expect(message).toContain("ACP")
     expect(message).not.toContain("Bench")
@@ -579,11 +695,11 @@ describe("showProfiles", () => {
   it("lists profiles and selects one for the current session", async () => {
     const { ctx, ui, rpc } = makeContext({
       rpc: {
-        profiles: vi.fn().mockResolvedValueOnce({ profiles: [profile("work"), profile("default")] }),
+        profiles: vi.fn().mockResolvedValue({ profiles: [profile("work"), profile("default")] }),
         profileSelect: vi.fn().mockResolvedValueOnce({ ok: true, previous: "default" }),
       },
     })
-    ui.dialog.select.mockResolvedValueOnce("work").mockResolvedValueOnce("select")
+    ui.dialog.select.mockResolvedValueOnce("work").mockResolvedValueOnce("select").mockResolvedValueOnce(undefined)
 
     await showProfiles(ctx)
 
@@ -599,7 +715,7 @@ describe("showProfiles", () => {
   it("displays a replay-required refusal and leaves the selection unchanged", async () => {
     const { ctx, ui, rpc } = makeContext({
       rpc: {
-        profiles: vi.fn().mockResolvedValueOnce({ profiles: [profile("work"), profile("default")] }),
+        profiles: vi.fn().mockResolvedValue({ profiles: [profile("work"), profile("default")] }),
         profileSelect: vi.fn().mockResolvedValueOnce({
           ok: false,
           code: "replay-required",
@@ -607,7 +723,7 @@ describe("showProfiles", () => {
         }),
       },
     })
-    ui.dialog.select.mockResolvedValueOnce("work").mockResolvedValueOnce("select")
+    ui.dialog.select.mockResolvedValueOnce("work").mockResolvedValueOnce("select").mockResolvedValueOnce(undefined)
 
     await showProfiles(ctx)
 
@@ -621,7 +737,7 @@ describe("showProfiles", () => {
   it("shows an info toast when re-selecting the already active profile", async () => {
     const { ctx, ui, rpc } = makeContext({
       rpc: {
-        profiles: vi.fn().mockResolvedValueOnce({ profiles: [profile("work"), profile("default")] }),
+        profiles: vi.fn().mockResolvedValue({ profiles: [profile("work"), profile("default")] }),
         profileSelect: vi.fn().mockResolvedValueOnce({
           ok: true,
           previous: "work",
@@ -630,7 +746,7 @@ describe("showProfiles", () => {
         }),
       },
     })
-    ui.dialog.select.mockResolvedValueOnce("work").mockResolvedValueOnce("select")
+    ui.dialog.select.mockResolvedValueOnce("work").mockResolvedValueOnce("select").mockResolvedValueOnce(undefined)
 
     await showProfiles(ctx)
 
@@ -644,7 +760,7 @@ describe("showProfiles", () => {
   it("explains fresh agy session replay when switching a session with stored history", async () => {
     const { ctx, ui, rpc } = makeContext({
       rpc: {
-        profiles: vi.fn().mockResolvedValueOnce({ profiles: [profile("work"), profile("default")] }),
+        profiles: vi.fn().mockResolvedValue({ profiles: [profile("work"), profile("default")] }),
         profileSelect: vi.fn().mockResolvedValueOnce({
           ok: true,
           previous: "default",
@@ -653,7 +769,7 @@ describe("showProfiles", () => {
         }),
       },
     })
-    ui.dialog.select.mockResolvedValueOnce("work").mockResolvedValueOnce("select")
+    ui.dialog.select.mockResolvedValueOnce("work").mockResolvedValueOnce("select").mockResolvedValueOnce(undefined)
 
     await showProfiles(ctx)
 
@@ -671,7 +787,7 @@ describe("showProfiles", () => {
   it("displays an alert when selecting a benched profile", async () => {
     const { ctx, ui, rpc } = makeContext({
       rpc: {
-        profiles: vi.fn().mockResolvedValueOnce({ profiles: [profile("work"), profile("default")] }),
+        profiles: vi.fn().mockResolvedValue({ profiles: [profile("work"), profile("default")] }),
         profileSelect: vi.fn().mockResolvedValueOnce({
           ok: false,
           code: "profile-benched",
@@ -679,7 +795,7 @@ describe("showProfiles", () => {
         }),
       },
     })
-    ui.dialog.select.mockResolvedValueOnce("work").mockResolvedValueOnce("select")
+    ui.dialog.select.mockResolvedValueOnce("work").mockResolvedValueOnce("select").mockResolvedValueOnce(undefined)
 
     await showProfiles(ctx)
 
@@ -693,11 +809,11 @@ describe("showProfiles", () => {
   it("creates a new profile", async () => {
     const { ctx, ui, rpc } = makeContext({
       rpc: {
-        profiles: vi.fn().mockResolvedValueOnce({ profiles: [profile("default")] }),
+        profiles: vi.fn().mockResolvedValue({ profiles: [profile("default")] }),
         profileCreate: vi.fn().mockResolvedValueOnce({ profile: profile("new-profile") }),
       },
     })
-    ui.dialog.select.mockResolvedValueOnce("__create__")
+    ui.dialog.select.mockResolvedValueOnce("__create__").mockResolvedValueOnce(undefined)
     ui.dialog.prompt.mockResolvedValueOnce("new-profile")
 
     await showProfiles(ctx)
@@ -713,12 +829,12 @@ describe("showProfiles", () => {
   it("refuses session selection when no session is bound instead of sending an empty id", async () => {
     const { ctx, ui, rpc } = makeContext({
       rpc: {
-        profiles: vi.fn().mockResolvedValueOnce({ profiles: [profile("work"), profile("default")] }),
+        profiles: vi.fn().mockResolvedValue({ profiles: [profile("work"), profile("default")] }),
         profileSelect: vi.fn(),
       },
     })
     ctx.currentSessionID = undefined
-    ui.dialog.select.mockResolvedValueOnce("work").mockResolvedValueOnce("select")
+    ui.dialog.select.mockResolvedValueOnce("work").mockResolvedValueOnce("select").mockResolvedValueOnce(undefined)
 
     await showProfiles(ctx)
 
@@ -731,11 +847,11 @@ describe("showProfiles", () => {
   it("sets the global default profile", async () => {
     const { ctx, ui, rpc } = makeContext({
       rpc: {
-        profiles: vi.fn().mockResolvedValueOnce({ profiles: [profile("work"), profile("default")] }),
+        profiles: vi.fn().mockResolvedValue({ profiles: [profile("work"), profile("default")] }),
         profileSetDefault: vi.fn().mockResolvedValue(undefined),
       },
     })
-    ui.dialog.select.mockResolvedValueOnce("work").mockResolvedValueOnce("set-default")
+    ui.dialog.select.mockResolvedValueOnce("work").mockResolvedValueOnce("set-default").mockResolvedValueOnce(undefined)
 
     await showProfiles(ctx)
 
@@ -746,11 +862,11 @@ describe("showProfiles", () => {
   it("retries a benched profile after review", async () => {
     const { ctx, ui, rpc } = makeContext({
       rpc: {
-        profiles: vi.fn().mockResolvedValueOnce({ profiles: [profile("work"), profile("default")] }),
+        profiles: vi.fn().mockResolvedValue({ profiles: [profile("work"), profile("default")] }),
         profileRetryAfterReview: vi.fn().mockResolvedValue({ ok: true }),
       },
     })
-    ui.dialog.select.mockResolvedValueOnce("work").mockResolvedValueOnce("retry")
+    ui.dialog.select.mockResolvedValueOnce("work").mockResolvedValueOnce("retry").mockResolvedValueOnce(undefined)
 
     await showProfiles(ctx)
 
@@ -761,11 +877,11 @@ describe("showProfiles", () => {
   it("deleting a plugin-owned home asks a second confirmation before profileDelete({ deleteHome: true })", async () => {
     const { ctx, ui, rpc } = makeContext({
       rpc: {
-        profiles: vi.fn().mockResolvedValueOnce({ profiles: [profile("work", { ownership: "plugin" }), profile("default")] }),
+        profiles: vi.fn().mockResolvedValue({ profiles: [profile("work", { ownership: "plugin" }), profile("default")] }),
         profileDelete: vi.fn().mockResolvedValueOnce({ deleted: true, clearedSessions: ["sess-1"], homeStatus: "removed" }),
       },
     })
-    ui.dialog.select.mockResolvedValueOnce("work").mockResolvedValueOnce("delete")
+    ui.dialog.select.mockResolvedValueOnce("work").mockResolvedValueOnce("delete").mockResolvedValueOnce(undefined)
     ui.dialog.confirm.mockResolvedValueOnce(true).mockResolvedValueOnce(true)
 
     await showProfiles(ctx)
@@ -779,11 +895,11 @@ describe("showProfiles", () => {
   it("deleting a plugin-owned home without the second confirmation keeps the home", async () => {
     const { ctx, ui, rpc } = makeContext({
       rpc: {
-        profiles: vi.fn().mockResolvedValueOnce({ profiles: [profile("work", { ownership: "plugin" }), profile("default")] }),
+        profiles: vi.fn().mockResolvedValue({ profiles: [profile("work", { ownership: "plugin" }), profile("default")] }),
         profileDelete: vi.fn().mockResolvedValueOnce({ deleted: true, clearedSessions: [], homeStatus: "retained" }),
       },
     })
-    ui.dialog.select.mockResolvedValueOnce("work").mockResolvedValueOnce("delete")
+    ui.dialog.select.mockResolvedValueOnce("work").mockResolvedValueOnce("delete").mockResolvedValueOnce(undefined)
     ui.dialog.confirm.mockResolvedValueOnce(true).mockResolvedValueOnce(false)
 
     await showProfiles(ctx)
@@ -794,11 +910,11 @@ describe("showProfiles", () => {
   it("deleting a user-owned profile does not ask about the home", async () => {
     const { ctx, ui, rpc } = makeContext({
       rpc: {
-        profiles: vi.fn().mockResolvedValueOnce({ profiles: [profile("work", { ownership: "user" }), profile("default")] }),
+        profiles: vi.fn().mockResolvedValue({ profiles: [profile("work", { ownership: "user" }), profile("default")] }),
         profileDelete: vi.fn().mockResolvedValueOnce({ deleted: true, clearedSessions: [], homeStatus: "not-owned" }),
       },
     })
-    ui.dialog.select.mockResolvedValueOnce("work").mockResolvedValueOnce("delete")
+    ui.dialog.select.mockResolvedValueOnce("work").mockResolvedValueOnce("delete").mockResolvedValueOnce(undefined)
     ui.dialog.confirm.mockResolvedValueOnce(true)
 
     await showProfiles(ctx)
@@ -810,11 +926,15 @@ describe("showProfiles", () => {
   it("delete blocked on live runtime/turn shows the refusal verbatim and does not delete", async () => {
     const { ctx, ui, rpc } = makeContext({
       rpc: {
-        profiles: vi.fn().mockResolvedValueOnce({ profiles: [profile("work"), profile("default")] }),
+        profiles: vi.fn().mockResolvedValue({ profiles: [profile("work"), profile("default")] }),
         profileDelete: vi.fn().mockRejectedValueOnce(new Error(`profile "work" has a live runtime or turn; deletion is blocked`)),
       },
     })
-    ui.dialog.select.mockResolvedValueOnce("work").mockResolvedValueOnce("delete")
+    ui.dialog.select
+      .mockResolvedValueOnce("work")
+      .mockResolvedValueOnce("delete")
+      .mockResolvedValueOnce("back")
+      .mockResolvedValueOnce(undefined)
     ui.dialog.confirm.mockResolvedValueOnce(true).mockResolvedValueOnce(true)
 
     await showProfiles(ctx)
@@ -830,15 +950,15 @@ describe("showSettings", () => {
   it("saves a normal setting without confirmation", async () => {
     const { ctx, ui, rpc } = makeContext({
       rpc: {
-        settingsList: vi.fn().mockResolvedValueOnce({
-          settings: [{ key: "acp_idle_ms", effective: 600000, defaultValue: 600000, provenance: "user", validation: "valid", channel: "spawn-env", applies: "turn", editable: true, risk: "normal", restartPending: false, description: "Idle timeout" }],
+        settingsList: vi.fn().mockResolvedValue({
+          settings: [{ key: "acp_idle_ms", effective: 600000, defaultValue: 600000, valueType: "number", provenance: "user", validation: "valid", channel: "spawn-env", applies: "turn", editable: true, risk: "normal", restartPending: false, description: "Idle timeout" }],
           diagnostics: [],
           ignoredKeys: [],
         }),
         settingsSave: vi.fn().mockResolvedValueOnce({ ok: true, value: { path: "/tmp/cfg/antigravity.json", removedKeys: [], preservedUnknownKeys: [] }, config: {} }),
       },
     })
-    ui.dialog.select.mockResolvedValueOnce("acp_idle_ms")
+    ui.dialog.select.mockResolvedValueOnce("acp_idle_ms").mockResolvedValueOnce(undefined)
     ui.dialog.prompt.mockResolvedValueOnce("120000")
 
     await showSettings(ctx)
@@ -852,15 +972,15 @@ describe("showSettings", () => {
   it("cancel writes nothing", async () => {
     const { ctx, ui, rpc } = makeContext({
       rpc: {
-        settingsList: vi.fn().mockResolvedValueOnce({
-          settings: [{ key: "acp_idle_ms", effective: 600000, defaultValue: 600000, provenance: "user", validation: "valid", channel: "spawn-env", applies: "turn", editable: true, risk: "normal", restartPending: false, description: "Idle timeout" }],
+        settingsList: vi.fn().mockResolvedValue({
+          settings: [{ key: "acp_idle_ms", effective: 600000, defaultValue: 600000, valueType: "number", provenance: "user", validation: "valid", channel: "spawn-env", applies: "turn", editable: true, risk: "normal", restartPending: false, description: "Idle timeout" }],
           diagnostics: [],
           ignoredKeys: [],
         }),
         settingsSave: vi.fn(),
       },
     })
-    ui.dialog.select.mockResolvedValueOnce("acp_idle_ms")
+    ui.dialog.select.mockResolvedValueOnce("acp_idle_ms").mockResolvedValueOnce(undefined)
     ui.dialog.prompt.mockResolvedValueOnce(undefined)
 
     await showSettings(ctx)
@@ -871,16 +991,15 @@ describe("showSettings", () => {
   it("risky save shows the security consequence and writes only after confirmation", async () => {
     const { ctx, ui, rpc } = makeContext({
       rpc: {
-        settingsList: vi.fn().mockResolvedValueOnce({
-          settings: [{ key: "acp_auto_approve", effective: false, defaultValue: false, provenance: "user", validation: "valid", channel: "managed-settings", applies: "spawn", editable: true, risk: "risky", restartPending: false, description: "Auto approve", reason: "Automatic tool approval removes per-turn consent" }],
+        settingsList: vi.fn().mockResolvedValue({
+          settings: [{ key: "acp_auto_approve", effective: false, defaultValue: false, valueType: "boolean", provenance: "user", validation: "valid", channel: "managed-settings", applies: "spawn", editable: true, risk: "risky", restartPending: false, description: "Auto approve", reason: "Automatic tool approval removes per-turn consent" }],
           diagnostics: [],
           ignoredKeys: [],
         }),
         settingsSave: vi.fn(),
       },
     })
-    ui.dialog.select.mockResolvedValueOnce("acp_auto_approve")
-    ui.dialog.prompt.mockResolvedValueOnce("true")
+    ui.dialog.select.mockResolvedValueOnce("acp_auto_approve").mockResolvedValueOnce("true").mockResolvedValueOnce(undefined)
     ui.dialog.confirm.mockResolvedValueOnce(false)
 
     await showSettings(ctx)
@@ -895,16 +1014,15 @@ describe("showSettings", () => {
   it("risky save writes after confirmation and marks restart pending for spawn-time keys", async () => {
     const { ctx, ui, rpc } = makeContext({
       rpc: {
-        settingsList: vi.fn().mockResolvedValueOnce({
-          settings: [{ key: "acp_auto_approve", effective: false, defaultValue: false, provenance: "user", validation: "valid", channel: "managed-settings", applies: "spawn", editable: true, risk: "risky", restartPending: false, description: "Auto approve", reason: "Automatic tool approval removes per-turn consent" }],
+        settingsList: vi.fn().mockResolvedValue({
+          settings: [{ key: "acp_auto_approve", effective: false, defaultValue: false, valueType: "boolean", provenance: "user", validation: "valid", channel: "managed-settings", applies: "spawn", editable: true, risk: "risky", restartPending: false, description: "Auto approve", reason: "Automatic tool approval removes per-turn consent" }],
           diagnostics: [],
           ignoredKeys: [],
         }),
         settingsSave: vi.fn().mockResolvedValueOnce({ ok: true, value: { path: "/tmp/cfg/antigravity.json", removedKeys: [], preservedUnknownKeys: [] }, config: {} }),
       },
     })
-    ui.dialog.select.mockResolvedValueOnce("acp_auto_approve")
-    ui.dialog.prompt.mockResolvedValueOnce("true")
+    ui.dialog.select.mockResolvedValueOnce("acp_auto_approve").mockResolvedValueOnce("true").mockResolvedValueOnce(undefined)
     ui.dialog.confirm.mockResolvedValueOnce(true)
 
     await showSettings(ctx)
@@ -930,15 +1048,16 @@ describe("showQuota", () => {
       },
       now: () => now,
     })
-    ui.dialog.confirm.mockResolvedValueOnce(true)
+    ui.dialog.select.mockResolvedValueOnce("refresh").mockResolvedValueOnce("back")
 
     await showQuota(ctx)
 
     expect(rpc.quotaGet).toHaveBeenNthCalledWith(1, { profileID: "default", force: false })
     expect(rpc.quotaGet).toHaveBeenNthCalledWith(2, { profileID: "default", force: true })
-    const firstMessage = optionsOf<{ message: string }>(ui.dialog.alert).message
-    expect(firstMessage).toContain("fresh")
-    expect(firstMessage).toContain("6-hour")
+    const firstCall = optionsOf<{ options: Array<{ title: string; description?: string }> }>(ui.dialog.select, 0)
+    const firstText = firstCall.options.map((o) => `${o.title} ${o.description ?? ""}`).join("\n")
+    expect(firstText).toContain("fresh")
+    expect(firstText).toContain("6-hour")
     expect(optionsOf<{ variant?: string }>(ui.toast.show, 0).variant).toBe("info")
     expect(optionsOf<{ variant?: string }>(ui.toast.show, 1).variant).toBe("info")
   })
@@ -957,7 +1076,10 @@ describe("showQuota", () => {
       },
       now: () => now,
     })
-    ui.dialog.select.mockResolvedValueOnce("work")
+    ui.dialog.select
+      .mockResolvedValueOnce("switch")
+      .mockResolvedValueOnce("work")
+      .mockResolvedValueOnce("back")
 
     await showQuota(ctx)
 
@@ -967,9 +1089,8 @@ describe("showQuota", () => {
     const switchSelect = findCall(ui.dialog.select, (o) => (o as { title?: string }).title === "Switch profile")
     expect(switchSelect).toBeDefined()
     expect((switchSelect as { options: { title: string }[] }).options.map((o) => o.title)).toEqual(["work"])
-    const quotaAlert = findCall(ui.dialog.alert, (o) => (o as { message?: string }).message?.includes("work") ?? false)
-    expect(quotaAlert).toBeDefined()
-    expect((quotaAlert as { message: string }).message).toContain("work")
+    const workQuota = findCall(ui.dialog.select, (o) => (o as { title?: string }).title === "Quota — work")
+    expect(workQuota).toBeDefined()
   })
 
   it("quota failure cancelled returns to the menu without selecting or re-querying", async () => {
@@ -985,7 +1106,7 @@ describe("showQuota", () => {
       },
       now: () => now,
     })
-    ui.dialog.select.mockResolvedValueOnce(undefined)
+    ui.dialog.select.mockResolvedValueOnce("back")
 
     await showQuota(ctx)
 
@@ -1477,22 +1598,304 @@ describe("showLogin", () => {
     expect(ui.dialog.prompt).not.toHaveBeenCalled()
   })
 
-  it("skips completion when start reports already signed in", async () => {
+  it("skips completion when start reports already signed in and user declines overwrite", async () => {
     const { ctx, ui, rpc } = makeContext({
       rpc: {
-        profileLoginStart: vi.fn().mockResolvedValueOnce({ ok: true, alreadySignedIn: true }),
+        profileLoginStart: vi.fn().mockResolvedValueOnce({ ok: true, alreadySignedIn: true, accountEmail: "me@example.com" }),
         profileLoginComplete: vi.fn(),
       },
     })
+    ui.dialog.confirm.mockResolvedValueOnce(false)
 
     await showLogin(ctx, "work")
 
+    expect(ui.dialog.confirm).toHaveBeenCalledTimes(1)
+    expect(optionsOf<{ message: string }>(ui.dialog.confirm).message).toContain("me@example.com")
+    expect(rpc.profileLoginStart).toHaveBeenCalledTimes(1)
     expect(rpc.profileLoginComplete).not.toHaveBeenCalled()
     expect(ui.dialog.prompt).not.toHaveBeenCalled()
-    const signedIn = ui.toast.show.mock.calls.some((call: unknown[]) => {
-      const opts = call[0] as { message?: string; variant?: string } | undefined
-      return (opts?.message?.includes("Signed in") ?? false) && opts?.variant === "success"
+  })
+})
+
+describe("formatProfileBadge and semantic theme colors", () => {
+  it("formats normal, pending, benched, and signed-out states across narrow and wide widths", () => {
+    expect(BADGE_EMAIL_MIN_WIDTH).toBe(96)
+    expect(formatProfileBadge({
+      profileID: "work",
+      accountEmail: "dev@example.com",
+      pending: false,
+      signedIn: true,
+      benched: false,
+    }, 120)).toEqual({ text: "ag: work (dev@example.com)", tone: "muted" })
+
+    expect(formatProfileBadge({
+      profileID: "work",
+      accountEmail: "dev@example.com",
+      pending: false,
+      signedIn: true,
+      benched: false,
+    }, 95)).toEqual({ text: "ag: work", tone: "muted" })
+
+    expect(formatProfileBadge({
+      profileID: "work",
+      accountEmail: "dev@example.com",
+      pending: true,
+      signedIn: true,
+      benched: false,
+    }, 96)).toEqual({ text: "ag: work (dev@example.com, next)", tone: "base" })
+
+    expect(formatProfileBadge({
+      profileID: "work",
+      accountEmail: "dev@example.com",
+      pending: true,
+      signedIn: true,
+      benched: false,
+    }, 80)).toEqual({ text: "ag: work (next)", tone: "base" })
+
+    expect(formatProfileBadge({
+      profileID: "work",
+      accountEmail: "dev@example.com",
+      pending: false,
+      signedIn: true,
+      benched: true,
+    }, 120)).toEqual({ text: "ag: work (benched)", tone: "error" })
+
+    expect(formatProfileBadge({
+      profileID: "work",
+      accountEmail: "dev@example.com",
+      pending: true,
+      signedIn: false,
+      benched: false,
+    }, 120)).toEqual({ text: "ag: work (signed out)", tone: "warning" })
+  })
+
+  it("maps badge tones strictly to semantic theme tokens", () => {
+    const theme = makeTheme()
+    expect(resolveBadgeColor(theme, "muted")).toBe("theme-text-muted")
+    expect(resolveBadgeColor(theme, "base")).toBe("theme-text-base")
+    expect(resolveBadgeColor(theme, "warning")).toBe("theme-warning")
+    expect(resolveBadgeColor(theme, "error")).toBe("theme-error")
+  })
+
+  it("formats /auth entry status summaries and attention levels", () => {
+    expect(formatAuthEntryStatus(undefined)).toEqual({ connected: false, summary: "loading..." })
+    expect(formatAuthEntryStatus({ profileID: "work", accountEmail: "dev@example.com", pending: false, signedIn: true, benched: false }))
+      .toEqual({ connected: true, summary: "work · dev@example.com" })
+    expect(formatAuthEntryStatus({ profileID: "work", pending: false, signedIn: true, benched: false }))
+      .toEqual({ connected: true, summary: "work · signed in" })
+    expect(formatAuthEntryStatus({ profileID: "work", pending: false, signedIn: true, benched: true }))
+      .toEqual({ connected: false, summary: "work · benched", attention: "error" })
+    expect(formatAuthEntryStatus({ profileID: "work", pending: false, signedIn: false, benched: false }))
+      .toEqual({ connected: false, summary: "work · signed out", attention: "warning" })
+  })
+})
+
+describe("footer badge slots and route guard", () => {
+  it("guards home vs session slots so Home never duplicates the badge and non-ACP hides it", () => {
+    expect(shouldRenderBadgeSlot("home", "home", "antigravity-acp")).toBe(true)
+    expect(shouldRenderBadgeSlot("session", "home", "antigravity-acp")).toBe(false)
+    expect(shouldRenderBadgeSlot("home", "session", "antigravity-acp")).toBe(false)
+    expect(shouldRenderBadgeSlot("session", "session", "antigravity-acp")).toBe(true)
+    expect(shouldRenderBadgeSlot("home", "home", "openai")).toBe(false)
+    expect(shouldRenderBadgeSlot("session", "session", undefined)).toBe(false)
+  })
+
+  it("claims both footer slots, omits email on narrow resize, hides for non-ACP, and opens quick picker on click", async () => {
+    const h = host({
+      route: { type: "home" },
+      width: 120,
+      rpc: {
+        status: vi.fn().mockResolvedValue({
+          defaultProfile: profile("default"),
+          login: { signedIn: true, message: "ok", accountEmail: "dev@example.com" },
+        }),
+        profiles: vi.fn().mockResolvedValue({ profiles: [profile("default")] }),
+      },
     })
-    expect(signedIn).toBe(true)
+    await vi.waitFor(() => {
+      expect(h.rpc.status).toHaveBeenCalledTimes(1)
+    })
+
+    const homeClaim = h.ui.slot.mock.calls.find(
+      (call): call is [Extract<SlotClaim, { append: "home.footer.status" }>] =>
+        call[0].append === "home.footer.status",
+    )?.[0]
+    const promptClaim = h.ui.slot.mock.calls.find(
+      (call): call is [Extract<SlotClaim, { append: "prompt.footer.status" }>] =>
+        call[0].append === "prompt.footer.status",
+    )?.[0]
+    expect(homeClaim).toBeDefined()
+    expect(promptClaim).toBeDefined()
+
+    h.ui.dialog.select.mockResolvedValueOnce(undefined)
+
+    await createRoot(async (dispose) => {
+      const homeNode = homeClaim!.render({}) as unknown as { type?: string; props?: { onMouseUp?: () => void; children?: unknown } }
+      const promptNode = promptClaim!.render({ mode: "normal", showDetails: false })
+      expect(promptNode).toBeFalsy()
+      expect(renderedText(homeNode)).toBe("ag: default (dev@example.com)")
+
+      // Click opens quick profile picker.
+      homeNode.props?.onMouseUp?.()
+      await vi.waitFor(() => {
+        expect(h.rpc.profiles).toHaveBeenCalledTimes(1)
+      })
+
+      // Narrow terminal omits accountEmail.
+      h.resize(80)
+      const narrowNode = homeClaim!.render({}) as unknown
+      expect(renderedText(narrowNode)).toBe("ag: default")
+
+      // Non-ACP model hides badge completely.
+      h.ui.model.current.mockReturnValue({ providerID: "openai", modelID: "gpt-5" })
+      const hiddenNode = homeClaim!.render({})
+      expect(hiddenNode).toBeFalsy()
+
+      dispose()
+    })
+  })
+})
+
+describe("slash commands", () => {
+  it("routes /ag profile shorthand and /ag-profile directly to showQuickProfilePicker", async () => {
+    const h = host({
+      route: { type: "session", sessionID: "sess-1" },
+      rpc: {
+        status: vi.fn().mockResolvedValue({
+          activeProfile: profile("default"),
+          defaultProfile: profile("default"),
+          login: { signedIn: true, message: "ok" },
+        }),
+        profiles: vi.fn().mockResolvedValue({ profiles: [profile("default"), profile("work")] }),
+      },
+    })
+    h.ui.dialog.select.mockResolvedValueOnce(undefined).mockResolvedValueOnce(undefined)
+
+    await h.command.run!("profile")
+    expect(h.rpc.profiles).toHaveBeenCalledTimes(1)
+    expect(optionsOf<{ title: string }>(h.ui.dialog.select, 0).title).toBe("Switch Antigravity profile")
+
+    const switcher = h.commands.find((c) => c.id === "antigravity.profile.switch")
+    expect(switcher).toBeDefined()
+    await switcher!.run!()
+    expect(h.rpc.profiles).toHaveBeenCalledTimes(2)
+  })
+})
+
+describe("experimental.providerUi fork hooks", () => {
+  it("registers /auth and /models actions and binds/clears pending profile deterministically on ACP sessions", async () => {
+    const h = host({
+      withProviderUi: true,
+      route: { type: "home" },
+      initialPendingProfileID: "work",
+      rpc: {
+        status: vi.fn().mockResolvedValue({
+          defaultProfile: profile("default"),
+          login: { signedIn: true, message: "ok" },
+        }),
+        profiles: vi.fn().mockResolvedValue({
+          profiles: [profile("default"), profile("work")],
+        }),
+        profileLoginStatus: vi.fn().mockResolvedValue({
+          signedIn: true,
+          message: "ok",
+          accountEmail: "work@example.com",
+        }),
+        profileSelect: vi.fn().mockResolvedValueOnce({ ok: true, previous: "default" }),
+      },
+    })
+
+    const reg = h.getRegistration()
+    expect(reg).toBeDefined()
+    expect(reg?.providerID).toBe("antigravity-acp")
+    expect(reg?.auth?.id).toBe("antigravity-acp")
+    expect(reg?.auth?.name).toBe("Antigravity (ACP)")
+    expect(reg?.auth?.category).toBe("Popular")
+    expect(reg?.modelPickerAction?.title).toBe("switch profile")
+
+    await vi.waitFor(() => {
+      expect(reg?.auth?.status()).toEqual({ connected: true, summary: "work · work@example.com" })
+    })
+
+    // Non-ACP Turn 1 keeps pending untouched and never calls profileSelect.
+    await reg!.onSessionCreated!({ sessionID: "sess-other", model: { providerID: "openai", modelID: "gpt-5" } })
+    expect(h.rpc.profileSelect).not.toHaveBeenCalled()
+    expect(h.pendingState.pendingProfileID).toBe("work")
+
+    // ACP Turn 1 binds and clears pending.
+    await reg!.onSessionCreated!({ sessionID: "sess-acp", model: { providerID: "antigravity-acp", modelID: "gemini-helium" } })
+    expect(h.rpc.profileSelect).toHaveBeenCalledWith({ sessionID: "sess-acp", profileID: "work" })
+    expect(h.pendingState.pendingProfileID).toBeUndefined()
+
+    // /auth run opens showProfiles; /models run opens showQuickProfilePicker.
+    h.ui.dialog.select.mockResolvedValueOnce(undefined).mockResolvedValueOnce(undefined)
+    await reg!.auth!.run()
+    expect(optionsOf<{ title: string }>(h.ui.dialog.select, 0).title).toBe("Profiles")
+    await reg!.modelPickerAction!.run({ providerID: "antigravity-acp", modelID: "gemini-helium" })
+    expect(optionsOf<{ title: string }>(h.ui.dialog.select, 1).title).toBe("Switch Antigravity profile")
+  })
+
+  it("throws on profile-benched (keeping pending) and clears+throws on profile-not-found", async () => {
+    const h = host({
+      withProviderUi: true,
+      initialPendingProfileID: "work",
+      rpc: {
+        status: vi.fn().mockResolvedValue({ defaultProfile: profile("default"), login: { signedIn: true, message: "ok" } }),
+        profiles: vi.fn().mockResolvedValue({ profiles: [profile("default"), profile("work")] }),
+        profileLoginStatus: vi.fn().mockResolvedValue({ signedIn: true, message: "ok" }),
+        profileSelect: vi.fn()
+          .mockResolvedValueOnce({ ok: false, code: "profile-benched", message: "profile work is benched" })
+          .mockResolvedValueOnce({ ok: false, code: "profile-not-found", message: "profile work not found" }),
+      },
+    })
+    const reg = h.getRegistration()!
+
+    await expect(
+      reg.onSessionCreated!({ sessionID: "sess-1", model: { providerID: "antigravity-acp", modelID: "gemini-helium" } }),
+    ).rejects.toThrow("profile work is benched")
+    expect(h.pendingState.pendingProfileID).toBe("work")
+
+    await expect(
+      reg.onSessionCreated!({ sessionID: "sess-2", model: { providerID: "antigravity-acp", modelID: "gemini-helium" } }),
+    ).rejects.toThrow("profile work not found")
+    expect(h.pendingState.pendingProfileID).toBeUndefined()
+  })
+})
+
+describe("stock OpenCode session.created fallback", () => {
+  it("binds pending profile on ACP session.created, emits race toast when hadStoredSession is true, and ignores non-ACP", async () => {
+    const h = host({
+      withProviderUi: false,
+      initialPendingProfileID: "work",
+      rpc: {
+        status: vi.fn().mockResolvedValue({ defaultProfile: profile("default"), login: { signedIn: true, message: "ok" } }),
+        profiles: vi.fn().mockResolvedValue({ profiles: [profile("default"), profile("work")] }),
+        profileLoginStatus: vi.fn().mockResolvedValue({ signedIn: true, message: "ok" }),
+        profileSelect: vi.fn().mockResolvedValueOnce({ ok: true, previous: "default", hadStoredSession: true }),
+      },
+    })
+
+    // Non-ACP event leaves pending untouched.
+    h.emit("session.created", {
+      type: "session.created",
+      data: { sessionID: "sess-other", model: { providerID: "openai", modelID: "gpt-5" } },
+    })
+    expect(h.rpc.profileSelect).not.toHaveBeenCalled()
+    expect(h.pendingState.pendingProfileID).toBe("work")
+
+    // ACP event binds, clears pending, and shows race toast because hadStoredSession: true.
+    h.emit("session.created", {
+      type: "session.created",
+      data: { sessionID: "sess-acp", model: { providerID: "antigravity-acp", modelID: "gemini-helium" } },
+    })
+    await vi.waitFor(() => {
+      expect(h.rpc.profileSelect).toHaveBeenCalledWith({ sessionID: "sess-acp", profileID: "work" })
+      expect(h.pendingState.pendingProfileID).toBeUndefined()
+    })
+    const raceToast = findCall(h.ui.toast.show, (o) => {
+      const opts = o as { message?: string; variant?: string }
+      return (opts.message?.includes("Turn 1 started") ?? false) && opts.variant === "info"
+    })
+    expect(raceToast).toBeDefined()
   })
 })

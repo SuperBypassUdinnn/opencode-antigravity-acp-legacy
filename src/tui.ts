@@ -1,49 +1,536 @@
-// Purpose: /antigravity (alias /ag) TUI plugin that builds the dashboard context from the host and dispatches to panel actions in src/tui/panels.ts.
-// Data & Logic Flow: AntigravityTuiPlugin.setup registers a global keymap command whose handler resolves the session id from ctx.ui.router.current and runs showDashboard over the injected DashboardContext.
-// Key Components: AntigravityTuiPlugin, DashboardContext, AntigravityDashboardRpc, showDashboard
+// Purpose: /antigravity (alias /ag) TUI plugin registering dashboard/picker commands, reactive footer badges, pre-Turn-1 pending profile binding, fork /auth and /models hooks, and stock session.created fallback.
+// Data & Logic Flow: AntigravityTuiPlugin.setup builds a shared pending-profile store and BadgeSnapshot signal, binds footer slot claims guarded by active route and ACP provider, wires experimental.providerUi when available (falling back to ctx.data.on("session.created")), and dispatches dashboard/picker flows in src/tui/panels.ts.
+// Key Components: AntigravityTuiPlugin, BadgeSnapshot, formatProfileBadge, resolveBadgeColor, formatAuthEntryStatus, shouldRenderBadgeSlot
 
 import type { Plugin } from "@opencode/plugin/tui"
 import type { RpcClient } from "@opencode/client"
+import type { JSX } from "@opentui/solid"
+import { createComponent, createMemo, createSignal, Show } from "solid-js"
 import { AntigravityDashboardRpc } from "./plugin/dashboard-rpc"
-import { showDashboard, type DashboardContext } from "./tui/panels"
+import {
+  showDashboard,
+  showProfiles,
+  showQuickProfilePicker,
+  type DashboardContext,
+} from "./tui/panels"
+import { renderProfileBadge } from "./tui/view"
 
 /**
  * `/antigravity` (alias `/ag`) TUI plugin: the agy-only profile dashboard.
  *
- * Plugin id is `opencode-antigravity-acp`. The command handler builds the
- * injected dashboard context from the host (`ctx.client.rpc`, `ctx.ui`,
- * `ctx.location`) and hands it to the panel actions in src/tui/panels.ts,
- * which call dashboard RPC methods only.
+ * Plugin id is `opencode-antigravity-acp`. Registers:
+ * - `/antigravity` (alias `/ag`, supporting `/ag profile` shorthand)
+ * - `/ag-profile` (alias `/antigravity-profile`)
+ * - route-guarded `home.footer.status` and `prompt.footer.status` badges
+ *   visible only when `antigravity-acp` is the active model provider
+ * - fork `ctx.experimental.providerUi` registration (`/auth`, `/models`, and
+ *   deterministic pre-Turn-1 `onSessionCreated` binding) via structural
+ *   feature detection so the plugin compiles against older `@opencode/plugin`
+ *   definitions without casts
+ * - stock OpenCode fallback via `ctx.data.on("session.created")`
  *
- * The active session id is resolved from `ctx.ui.router.current()` when the
- * command runs (TUI dashboard contract C-17): on a session route the panels
- * operate on that session's profile, elsewhere on the default profile.
+ * `accountEmail` stays strictly in memory for TUI display and is never logged
+ * or persisted.
  */
+
+const ACP_PROVIDER_ID = "antigravity-acp"
+const PENDING_PROFILE_STORAGE_KEY = "antigravity.pendingProfile"
+const DEFAULT_TERMINAL_WIDTH = 120
+
+export const BADGE_EMAIL_MIN_WIDTH = 96
+
+export interface BadgeSnapshot {
+  readonly profileID: string
+  readonly accountEmail?: string
+  readonly pending: boolean
+  readonly signedIn: boolean
+  readonly benched: boolean
+}
+
+export type BadgeTone = "muted" | "base" | "warning" | "error"
+
+export interface FormattedProfileBadge {
+  readonly text: string
+  readonly tone: BadgeTone
+}
+
+export interface ExperimentalProviderAuthStatus {
+  readonly connected: boolean
+  readonly summary?: string
+  readonly attention?: "warning" | "error"
+}
+
+interface ExperimentalProviderUiRegistration {
+  readonly providerID: string
+  readonly auth?: {
+    readonly id: string
+    readonly name: string
+    readonly category?: string
+    readonly searchText?: string
+    readonly status: () => ExperimentalProviderAuthStatus
+    readonly run: () => void | Promise<void>
+  }
+  readonly modelPickerAction?: {
+    readonly title: string
+    readonly bind?: string
+    readonly run: (input: {
+      readonly providerID: string
+      readonly modelID: string
+    }) => void | Promise<void>
+  }
+  readonly onSessionCreated?: (input: {
+    readonly sessionID: string
+    readonly model: { readonly providerID: string; readonly modelID: string }
+  }) => void | Promise<void>
+}
+
+interface ExperimentalProviderUi {
+  register(registration: ExperimentalProviderUiRegistration): () => void
+}
+
+interface PendingProfileStore {
+  pendingProfileID?: string
+}
+
+/** Formats the active/pending profile badge text and semantic tone. Omits
+ * `accountEmail` below 96 columns so surrounding footer controls never clip. */
+export function formatProfileBadge(snapshot: BadgeSnapshot, width: number): FormattedProfileBadge {
+  const showEmail =
+    width >= BADGE_EMAIL_MIN_WIDTH &&
+    snapshot.accountEmail !== undefined &&
+    snapshot.accountEmail !== ""
+  if (snapshot.benched) {
+    return {
+      text: `ag: ${snapshot.profileID} (benched)`,
+      tone: "error",
+    }
+  }
+  if (!snapshot.signedIn) {
+    return {
+      text: `ag: ${snapshot.profileID} (signed out)`,
+      tone: "warning",
+    }
+  }
+  if (snapshot.pending) {
+    const suffix = showEmail ? ` (${snapshot.accountEmail}, next)` : " (next)"
+    return {
+      text: `ag: ${snapshot.profileID}${suffix}`,
+      tone: "base",
+    }
+  }
+  const suffix = showEmail ? ` (${snapshot.accountEmail})` : ""
+  return {
+    text: `ag: ${snapshot.profileID}${suffix}`,
+    tone: "muted",
+  }
+}
+
+/** Maps badge tone strictly to semantic theme tokens (no raw theme.hue). */
+export function resolveBadgeColor(
+  theme: Plugin.Context["theme"],
+  tone: BadgeTone,
+): Plugin.Context["theme"]["text"]["muted"] {
+  switch (tone) {
+    case "error":
+      return theme.text.feedback.error.base
+    case "warning":
+      return theme.text.feedback.warning.base
+    case "base":
+      return theme.text.base
+    case "muted":
+      return theme.text.muted
+  }
+}
+
+/** Formats the `/auth` integration entry status from the in-memory badge snapshot. */
+export function formatAuthEntryStatus(
+  snapshot: BadgeSnapshot | undefined,
+): ExperimentalProviderAuthStatus {
+  if (snapshot === undefined) {
+    return { connected: false, summary: "loading..." }
+  }
+  if (snapshot.benched) {
+    return {
+      connected: false,
+      summary: `${snapshot.profileID} · benched`,
+      attention: "error",
+    }
+  }
+  if (!snapshot.signedIn) {
+    return {
+      connected: false,
+      summary: `${snapshot.profileID} · signed out`,
+      attention: "warning",
+    }
+  }
+  const detail =
+    snapshot.accountEmail !== undefined && snapshot.accountEmail !== ""
+      ? snapshot.accountEmail
+      : "signed in"
+  return {
+    connected: true,
+    summary: `${snapshot.profileID} · ${detail}`,
+  }
+}
+
+/** Ensures Home renders only `home.footer.status`, Session renders only
+ * `prompt.footer.status`, and non-ACP models hide the badge completely. */
+export function shouldRenderBadgeSlot(
+  expectedRoute: "home" | "session",
+  routeType: string | undefined,
+  providerID: string | undefined,
+): boolean {
+  return routeType === expectedRoute && providerID === ACP_PROVIDER_ID
+}
+
+/** Feature-detects `ctx.experimental?.providerUi` without widening types via
+ * unsafe casts so older published `@opencode/plugin` definitions compile cleanly. */
+function getExperimentalProviderUi(ctx: Plugin.Context): ExperimentalProviderUi | undefined {
+  if (!("experimental" in ctx)) return undefined
+  const experimental = ctx.experimental
+  if (experimental === null || typeof experimental !== "object" || !("providerUi" in experimental)) {
+    return undefined
+  }
+  const providerUi = experimental.providerUi
+  if (providerUi === null || typeof providerUi !== "object" || !("register" in providerUi)) {
+    return undefined
+  }
+  const register = providerUi.register
+  if (typeof register !== "function") return undefined
+  return {
+    register: (registration) => {
+      const dispose: unknown = register.call(providerUi, registration)
+      if (typeof dispose === "function") {
+        return () => {
+          dispose()
+        }
+      }
+      return () => {
+        // Host returned no disposer.
+      }
+    },
+  }
+}
+
+function createPendingProfileAccessor(ctx: Plugin.Context): {
+  get(): string | undefined
+  set(id: string | undefined): void
+} {
+  if (typeof ctx.storage?.memory === "function") {
+    const [store, update] = ctx.storage.memory<PendingProfileStore>(
+      PENDING_PROFILE_STORAGE_KEY,
+      { initial: {} },
+    )
+    return {
+      get: () => store.pendingProfileID,
+      set: (id) => {
+        update((draft) => {
+          draft.pendingProfileID = id
+        })
+      },
+    }
+  }
+  const fallback: PendingProfileStore = {}
+  return {
+    get: () => fallback.pendingProfileID,
+    set: (id) => {
+      fallback.pendingProfileID = id
+    },
+  }
+}
 
 export const AntigravityTuiPlugin = {
   id: "opencode-antigravity-acp",
   setup(ctx) {
     const rpc: RpcClient<typeof AntigravityDashboardRpc> = ctx.client.rpc(AntigravityDashboardRpc)
     const location = ctx.location === undefined ? { directory: "" } : { directory: ctx.location.directory }
+    const pendingProfile = createPendingProfileAccessor(ctx)
 
     const currentSessionID = () => {
       const route = ctx.ui.router.current()
       return route.type === "session" ? route.sessionID : undefined
     }
 
+    const activeProviderID = () => ctx.ui.model?.current?.()?.providerID
+
+    const [terminalWidth, setTerminalWidth] = createSignal(
+      ctx.renderer?.width ?? DEFAULT_TERMINAL_WIDTH,
+    )
+    if (ctx.renderer !== undefined && typeof ctx.renderer.on === "function") {
+      ctx.renderer.on("resize", (nextWidth: number) => {
+        setTerminalWidth(nextWidth)
+      })
+    }
+
+    const [badge, setBadge] = createSignal<BadgeSnapshot | undefined>(undefined)
+    let refreshSeq = 0
+    let scheduled = false
+    let lastRefreshKey: string | undefined
+
+    const refreshBadge = async (force = false): Promise<void> => {
+      if (activeProviderID() !== ACP_PROVIDER_ID) return
+      const seq = ++refreshSeq
+      const sessionID = currentSessionID()
+      const pendingID = sessionID === undefined ? pendingProfile.get() : undefined
+      lastRefreshKey = `${sessionID ?? "home"}:${pendingID ?? ""}:${ACP_PROVIDER_ID}`
+
+      try {
+        if (pendingID !== undefined) {
+          const [profilesRes, loginRes] = await Promise.all([
+            rpc.profiles({}),
+            force
+              ? rpc.profileLoginStatus({ profileID: pendingID, force: true })
+              : rpc.profileLoginStatus({ profileID: pendingID }),
+          ])
+          if (seq !== refreshSeq) return
+          const entry = profilesRes.profiles.find((p) => p.id === pendingID)
+          if (entry !== undefined) {
+            setBadge({
+              profileID: entry.id,
+              ...(loginRes.accountEmail !== undefined ? { accountEmail: loginRes.accountEmail } : {}),
+              pending: true,
+              signedIn: loginRes.signedIn,
+              benched: entry.bench !== undefined,
+            })
+            return
+          }
+          pendingProfile.set(undefined)
+        }
+
+        const status = force
+          ? await rpc.status({ sessionID, force: true })
+          : await rpc.status({ sessionID })
+        if (seq !== refreshSeq) return
+        const profile = status.activeProfile ?? status.defaultProfile
+        setBadge({
+          profileID: profile.id,
+          ...(status.login.accountEmail !== undefined ? { accountEmail: status.login.accountEmail } : {}),
+          pending: false,
+          signedIn: status.login.signedIn,
+          benched: status.bench !== undefined,
+        })
+      } catch (error) {
+        // Keep the previous snapshot on transient RPC failure; never log accountEmail.
+        if (seq !== refreshSeq) return
+        void error
+      }
+    }
+
+    const scheduleRefresh = () => {
+      if (scheduled) return
+      scheduled = true
+      queueMicrotask(() => {
+        scheduled = false
+        void refreshBadge()
+      })
+    }
+
+    const makeDashboardContext = (): DashboardContext => ({
+      rpc,
+      ui: ctx.ui,
+      location,
+      currentSessionID: currentSessionID(),
+      pendingProfile: {
+        get: () => pendingProfile.get(),
+        set: (id) => {
+          pendingProfile.set(id)
+          void refreshBadge()
+        },
+      },
+      onStateChanged: () => {
+        void refreshBadge()
+      },
+    })
+
+    const resolveBadgeView = (expectedRoute: "home" | "session") => {
+      const route = ctx.ui.router.current()
+      const providerID = activeProviderID()
+      if (!shouldRenderBadgeSlot(expectedRoute, route.type, providerID)) return undefined
+      const sessionID = route.type === "session" ? route.sessionID : undefined
+      const pendingID = sessionID === undefined ? pendingProfile.get() : undefined
+      const key = `${sessionID ?? "home"}:${pendingID ?? ""}:${providerID}`
+      if (key !== lastRefreshKey) {
+        lastRefreshKey = key
+        scheduleRefresh()
+      }
+      const snapshot = badge()
+      if (snapshot === undefined) return undefined
+      const formatted = formatProfileBadge(snapshot, terminalWidth())
+      return {
+        text: formatted.text,
+        color: resolveBadgeColor(ctx.theme, formatted.tone),
+      }
+    }
+
+    const renderBadgeSlot = (expectedRoute: "home" | "session"): JSX.Element => {
+      type BadgeView = {
+        readonly text: string
+        readonly color: Plugin.Context["theme"]["text"]["muted"]
+      }
+      const current = createMemo<BadgeView | undefined>(
+        () => resolveBadgeView(expectedRoute),
+        undefined,
+        { equals: (a, b) => a?.text === b?.text && a?.color === b?.color },
+      )
+      const showBadge: (props: {
+        readonly when: BadgeView | undefined
+        readonly keyed: true
+        readonly children: (item: BadgeView) => JSX.Element
+      }) => JSX.Element = Show
+      return createComponent(showBadge, {
+        get when() {
+          return current()
+        },
+        keyed: true,
+        children: (item) =>
+          renderProfileBadge({
+            text: item.text,
+            color: item.color,
+            onClick: () => {
+              void showQuickProfilePicker(makeDashboardContext())
+            },
+          }),
+      })
+    }
+
+    if (typeof ctx.ui.slot === "function") {
+      ctx.ui.slot({
+        append: "prompt.footer.status",
+        render: () => renderBadgeSlot("session"),
+      })
+      ctx.ui.slot({
+        append: "home.footer.status",
+        render: () => renderBadgeSlot("home"),
+      })
+    }
+
+    if (activeProviderID() === ACP_PROVIDER_ID) {
+      void refreshBadge()
+    }
+
+    if (typeof ctx.data?.on === "function") {
+      ctx.data.on("session.model.selected", (event) => {
+        if (event.data.sessionID !== currentSessionID()) return
+        if (event.data.model.providerID !== ACP_PROVIDER_ID) return
+        scheduleRefresh()
+      })
+      ctx.data.on("session.idle", (event) => {
+        if (event.data.sessionID !== currentSessionID()) return
+        scheduleRefresh()
+      })
+      ctx.data.on("session.execution.failed", (event) => {
+        if (event.data.sessionID !== currentSessionID()) return
+        scheduleRefresh()
+      })
+    }
+
+    const providerUi = getExperimentalProviderUi(ctx)
+    if (providerUi !== undefined) {
+      providerUi.register({
+        providerID: ACP_PROVIDER_ID,
+        auth: {
+          id: ACP_PROVIDER_ID,
+          name: "Antigravity (ACP)",
+          category: "Popular",
+          searchText: "antigravity agy gemini google acp profile",
+          status: () => formatAuthEntryStatus(badge()),
+          run: async () => {
+            await showProfiles(makeDashboardContext())
+          },
+        },
+        modelPickerAction: {
+          title: "switch profile",
+          run: async () => {
+            await showQuickProfilePicker(makeDashboardContext())
+          },
+        },
+        onSessionCreated: async (input) => {
+          const pending = pendingProfile.get()
+          if (pending === undefined) return
+          if (input.model.providerID !== ACP_PROVIDER_ID) return
+          const res = await rpc.profileSelect({ sessionID: input.sessionID, profileID: pending })
+          if (res.ok) {
+            pendingProfile.set(undefined)
+            void refreshBadge()
+            return
+          }
+          if (res.code === "profile-not-found") {
+            pendingProfile.set(undefined)
+            void refreshBadge()
+          }
+          throw new Error(res.message)
+        },
+      })
+    } else if (typeof ctx.data?.on === "function") {
+      ctx.data.on("session.created", (event) => {
+        const pending = pendingProfile.get()
+        if (pending === undefined) return
+        const eventProviderID = event.data.model?.providerID ?? activeProviderID()
+        if (eventProviderID !== ACP_PROVIDER_ID) return
+        const sessionID = event.data.sessionID
+        void (async () => {
+          try {
+            const res = await rpc.profileSelect({ sessionID, profileID: pending })
+            if (res.ok) {
+              pendingProfile.set(undefined)
+              void refreshBadge()
+              if (res.hadStoredSession === true) {
+                ctx.ui.toast.show({
+                  title: "Profile binding delayed",
+                  message: `Turn 1 started before profile ${pending} finished binding; the next turn will run on profile ${pending}.`,
+                  variant: "info",
+                })
+              }
+              return
+            }
+            if (res.code === "profile-not-found") {
+              pendingProfile.set(undefined)
+              void refreshBadge()
+            }
+            ctx.ui.toast.show({
+              title: "Profile binding failed",
+              message: res.message,
+              variant: "error",
+            })
+          } catch (error) {
+            ctx.ui.toast.show({
+              title: "Profile binding failed",
+              message: error instanceof Error ? error.message : String(error),
+              variant: "error",
+            })
+          }
+        })()
+      })
+    }
+
     ctx.keymap.layer(() => ({
       mode: "global",
-      commands: [{
-        id: "antigravity.dashboard",
-        title: "Antigravity profile dashboard",
-        group: "Antigravity",
-        palette: true,
-        slash: { name: "antigravity", aliases: ["ag"] },
-        run: async () => {
-          const context: DashboardContext = { rpc, ui: ctx.ui, location, currentSessionID: currentSessionID() }
-          await showDashboard(context)
+      commands: [
+        {
+          id: "antigravity.dashboard",
+          title: "Antigravity profile dashboard",
+          group: "Antigravity",
+          palette: true,
+          slash: { name: "antigravity", aliases: ["ag"], arguments: true },
+          run: async (input) => {
+            if (input?.trim().toLowerCase() === "profile") {
+              await showQuickProfilePicker(makeDashboardContext())
+              return
+            }
+            await showDashboard(makeDashboardContext())
+          },
         },
-      }],
+        {
+          id: "antigravity.profile.switch",
+          title: "Switch Antigravity profile",
+          group: "Antigravity",
+          palette: true,
+          slash: { name: "ag-profile", aliases: ["antigravity-profile"] },
+          run: async () => {
+            await showQuickProfilePicker(makeDashboardContext())
+          },
+        },
+      ],
     }))
   },
 } satisfies Plugin.Definition
