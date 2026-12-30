@@ -2458,123 +2458,124 @@ async function checkAuxSingleLogin(): Promise<CheckResult> {
   const mcpCanaryLogPath = join(root, "aux-canary-mcp.log")
   const mcpServerPath = writeAuxCanaryMcpServer(root, mcpCanaryLogPath, mcpCanaryMarker)
 
-  mkdirSync(auxConfigDir, { recursive: true })
-  const mcpConfigObj: { mcpServers: Record<string, unknown> } = { mcpServers: {} }
-  if (priorMcpConfig !== undefined) {
-    try {
-      const parsed = JSON.parse(priorMcpConfig) as { mcpServers?: Record<string, unknown> }
-      if (parsed.mcpServers && typeof parsed.mcpServers === "object") {
-        mcpConfigObj.mcpServers = { ...parsed.mcpServers }
-      }
-    } catch {
-      // Preserve raw content on restore in finally; proceed with empty map for canary.
-    }
-  }
-  mcpConfigObj.mcpServers.aux_canary_mcp = {
-    command: "node",
-    args: [mcpServerPath],
-  }
-  writeFileSync(mcpConfigPath, JSON.stringify(mcpConfigObj, null, 2) + "\n", { encoding: "utf8", mode: 0o600 })
-
-  const spawnedArgs: string[][] = []
-  const baseSpawn = inheritingSpawnProcess()
-  const recordingSpawn: SpawnAcpProcess = (opts) => {
-    spawnedArgs.push([...opts.args])
-    return baseSpawn(opts)
-  }
-
-  const spawnEnv: NodeJS.ProcessEnv = { ...process.env }
-  if (explicitProfileHome) {
-    spawnEnv.HOME = explicitProfileHome
-    spawnEnv.AGY_CLI_FORCE_FILE_TOKEN_STORAGE = "true"
-  } else {
-    delete spawnEnv.AGY_CLI_FORCE_FILE_TOKEN_STORAGE
-  }
-
-  const profile: ProfileInfo = {
-    id: explicitProfileHome ? "live" : "default",
-    home: profileHome,
-    builtin: !explicitProfileHome,
-    ownership: explicitProfileHome ? "user" : "builtin",
-    currentDefault: true,
-  }
-
-  const onDiagnostic = (level: "warn" | "debug", message: string): void => {
-    if (level === "warn") console.error(`[engine] warn: ${message}`)
-  }
-  const config: AcpTransportConfig = {
-    ...engineConfig(root),
-    spawnEnv,
-    geminiDir: auxGeminiDir,
-    mcpScope: "inherit",
-    auxRequests: "agy",
-    compactionStrategy: "aux",
-    profile,
-    onDiagnostic,
-  }
-  const identity = createOpencodeSessionIdentity()
-  const kv = new Map<string, unknown>()
-  const store = createOpencodeSessionStore({
-    get: async (k) => kv.get(k),
-    set: async (k, v) => {
-      kv.set(k, JSON.parse(JSON.stringify(v)))
-    },
-    remove: async (k) => {
-      kv.delete(k)
-    },
-  })
-  const emptyMcp = { list: async () => [], signature: () => "" }
-  const denyPermission: PermissionGateway = { request: async () => "cancel" as const }
-  const auxiliaryTools = createAuxiliaryToolGuard({
-    onDiagnostic,
-    auxGeminiDir,
-    auxCliDirName: "aux",
-  })
-  const runtime = new AcpRuntime({
-    config,
-    cwd: work,
-    identity,
-    store,
-    mcp: emptyMcp,
-    permission: denyPermission,
-    spawnProcess: recordingSpawn,
-    auxiliaryTools,
-    auxGeminiDir,
-    auxCliDirName: "aux",
-    onDiagnostic,
-  })
-  const transport = new AcpTransport({
-    config,
-    cwd: work,
-    runtime,
-    identity,
-    store,
-    profile,
-  })
-
-  const runAuxTurn = async (sessionID: string, prompt: string, label: string): Promise<{ body: string; logPath: string }> => {
-    const response = await transport.fetch(
-      `https://antigravity-acp.invalid/v1beta/models/${MODEL_ID}:streamGenerateContent`,
-      {
-        method: "POST",
-        headers: {
-          "content-type": "application/json",
-          "x-opencode-session-id": sessionID,
-          "x-opencode-acp-kind": "title",
-        },
-        body: JSON.stringify({
-          contents: [{ role: "user", parts: [{ text: prompt }] }],
-        }),
-      },
-    )
-    const body = await response.text()
-    const logPath = join(root, `${label}.log`)
-    writeFileSync(logPath, body, "utf8")
-    return { body, logPath }
-  }
-
   let keepOnFail = false
   try {
+    mkdirSync(auxConfigDir, { recursive: true })
+    const mcpConfigObj: { mcpServers: Record<string, unknown> } = { mcpServers: {} }
+    if (priorMcpConfig !== undefined) {
+      try {
+        const parsed = JSON.parse(priorMcpConfig) as { mcpServers?: Record<string, unknown> }
+        if (parsed.mcpServers && typeof parsed.mcpServers === "object") {
+          mcpConfigObj.mcpServers = { ...parsed.mcpServers }
+        }
+      } catch {
+        // Preserve raw content on restore in finally; proceed with empty map for canary.
+      }
+    }
+    mcpConfigObj.mcpServers.aux_canary_mcp = {
+      command: "node",
+      args: [mcpServerPath],
+    }
+    writeFileSync(mcpConfigPath, JSON.stringify(mcpConfigObj, null, 2) + "\n", { encoding: "utf8", mode: 0o600 })
+
+    const spawnedArgs: string[][] = []
+    const baseSpawn = inheritingSpawnProcess()
+    const recordingSpawn: SpawnAcpProcess = (opts) => {
+      spawnedArgs.push([...opts.args])
+      return baseSpawn(opts)
+    }
+
+    const spawnEnv: NodeJS.ProcessEnv = { ...process.env }
+    if (explicitProfileHome) {
+      spawnEnv.HOME = explicitProfileHome
+      spawnEnv.AGY_CLI_FORCE_FILE_TOKEN_STORAGE = "true"
+    } else {
+      delete spawnEnv.AGY_CLI_FORCE_FILE_TOKEN_STORAGE
+    }
+
+    const profile: ProfileInfo = {
+      id: explicitProfileHome ? "live" : "default",
+      home: profileHome,
+      builtin: !explicitProfileHome,
+      ownership: explicitProfileHome ? "user" : "builtin",
+      currentDefault: true,
+    }
+
+    const onDiagnostic = (level: "warn" | "debug", message: string): void => {
+      if (level === "warn") console.error(`[engine] warn: ${message}`)
+    }
+    const config: AcpTransportConfig = {
+      ...engineConfig(root),
+      spawnEnv,
+      geminiDir: auxGeminiDir,
+      mcpScope: "inherit",
+      auxRequests: "agy",
+      compactionStrategy: "aux",
+      profile,
+      onDiagnostic,
+    }
+    const identity = createOpencodeSessionIdentity()
+    const kv = new Map<string, unknown>()
+    const store = createOpencodeSessionStore({
+      get: async (k) => kv.get(k),
+      set: async (k, v) => {
+        kv.set(k, JSON.parse(JSON.stringify(v)))
+      },
+      remove: async (k) => {
+        kv.delete(k)
+      },
+    })
+    const emptyMcp = { list: async () => [], signature: () => "" }
+    const denyPermission: PermissionGateway = { request: async () => "cancel" as const }
+    const auxiliaryTools = createAuxiliaryToolGuard({
+      onDiagnostic,
+      auxGeminiDir,
+      auxCliDirName: "aux",
+    })
+    const runtime = new AcpRuntime({
+      config,
+      cwd: work,
+      identity,
+      store,
+      mcp: emptyMcp,
+      permission: denyPermission,
+      spawnProcess: recordingSpawn,
+      auxiliaryTools,
+      auxGeminiDir,
+      auxCliDirName: "aux",
+      onDiagnostic,
+    })
+    const transport = new AcpTransport({
+      config,
+      cwd: work,
+      runtime,
+      identity,
+      store,
+      profile,
+    })
+
+    const runAuxTurn = async (sessionID: string, prompt: string, label: string): Promise<{ body: string; logPath: string }> => {
+      const response = await transport.fetch(
+        `https://antigravity-acp.invalid/v1beta/models/${MODEL_ID}:streamGenerateContent`,
+        {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "x-opencode-session-id": sessionID,
+            "x-opencode-acp-kind": "title",
+          },
+          body: JSON.stringify({
+            contents: [{ role: "user", parts: [{ text: prompt }] }],
+          }),
+        },
+      )
+      const body = await response.text()
+      const logPath = join(root, `${label}.log`)
+      writeFileSync(logPath, body, "utf8")
+      return { body, logPath }
+    }
+
+    try {
     // 1. Auxiliary turn succeeds with single primary login and --cli_dir_name aux.
     const turn1 = await runAuxTurn(
       `ses_aux_single_login_ok_${Date.now()}`,
@@ -2699,8 +2700,10 @@ async function checkAuxSingleLogin(): Promise<CheckResult> {
       detail: `aux-single-login failed: ${detail}`,
       evidence: root,
     }
+    } finally {
+      await transport.dispose()
+    }
   } finally {
-    await transport.dispose()
     if (hadPriorMcpConfig && priorMcpConfig !== undefined) {
       writeFileSync(mcpConfigPath, priorMcpConfig, "utf8")
     } else {

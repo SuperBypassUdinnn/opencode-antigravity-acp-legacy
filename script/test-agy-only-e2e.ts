@@ -340,8 +340,11 @@ async function criterion1(input: CheckInput): Promise<{ status: Status; detail: 
         return { default_profile: "alpha", profiles: { alpha: { home } } }
       },
       input.agyPath,
-      (record, base) =>
-        record.home === join(base, "profile-home-alpha") && !record.args.some((arg) => arg.includes("aux-home")),
+      (record, base) => {
+        const cliDirIndex = record.args.indexOf("--cli_dir_name")
+        const isAux = record.args.some((arg) => arg.includes("aux-home")) || (cliDirIndex !== -1 && record.args[cliDirIndex + 1] === "aux")
+        return record.home === join(base, "profile-home-alpha") && !isAux
+      },
     )
     const named = namedProbe.matching
     const namedOk =

@@ -1,6 +1,6 @@
 // Purpose: Profile-scoped agy auth service that checks signed-in status (with an in-memory TTL cache and parsed account email) and runs interactive login via agy login under the profile child environment.
 // Data & Logic Flow: status checks the in-memory TTL cache (unless forced), resolves the profile, runs agy login --status, parses accountEmail in memory only, and caches the result; invalidate clears one or all cached entries; login runs agy login, invalidates cached status, rechecks status, and returns a manual HOME-quoted command on failure.
-// Key Components: AgyAuthStatus, AgyAuthService, AgyAuthServiceDeps, parseSignedInEmail, createAgyAuthService, profileEnv, manualLoginCommand
+// Key Components: AgyAuthService, AgyAuthServiceDeps, parseSignedInEmail, createAgyAuthService, profileEnv, manualLoginCommand
 
 /**
  * Profile-scoped agy auth: signed-in status and interactive login via

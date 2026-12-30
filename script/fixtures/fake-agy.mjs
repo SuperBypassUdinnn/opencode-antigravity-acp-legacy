@@ -45,9 +45,11 @@ const notify = (sessionId, update) => {
 // Sessions created with both the systemPrompt.append meta and a non-empty
 // mirrored MCP list reject their first prompt the way agy 1.6.3 does. The
 // plugin must degrade once (drop the append, keep the MCP mirror) and retry.
-// Only the primary ACP child (managed gemini dir, not the aux home) exhibits
+// Only the primary ACP child (managed gemini dir, not the aux cli dir) exhibits
 // the packaged behavior below.
-const primaryChild = args.includes("--gemini-dir") && !args.some((arg) => arg.includes("aux-home"))
+const cliDirIndex = args.indexOf("--cli_dir_name")
+const isAuxChild = args.some((arg) => arg.includes("aux-home")) || (cliDirIndex !== -1 && args[cliDirIndex + 1] === "aux")
+const primaryChild = args.includes("--gemini-dir") && !isAuxChild
 const primarySessions = new Set()
 const exhaustSessions = new Set()
 // Concurrent permission requests issued during the packaged prompt. Both must
