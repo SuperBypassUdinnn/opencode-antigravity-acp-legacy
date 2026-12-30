@@ -2676,7 +2676,7 @@ describe("Tool exposure wiring", () => {
       mcp: emptyCatalog(),
       toolExposure: {
         enabled: true,
-        allowlist: ["preset:v1", "shell"],
+        allowlist: ["preset:v1", "shell", "read"],
         bridgeUrl,
         bridgeToken,
       },
@@ -2696,7 +2696,8 @@ describe("Tool exposure wiring", () => {
     expect(envMap.get("ACP_TOOL_BRIDGE_TOKEN")).toBe(bridgeToken)
     const allowlistEnv = envMap.get("ACP_TOOL_EXPOSE_ALLOWLIST") ?? ""
     expect(allowlistEnv.split(",")).toContain("subagent")
-    expect(allowlistEnv.split(",")).not.toContain("shell")
+    expect(allowlistEnv.split(",")).toContain("shell")
+    expect(allowlistEnv.split(",")).not.toContain("read")
 
     const bridgeDiag = diagnostics.find((entry) => entry.message.includes("bridge injected"))
     expect(bridgeDiag).toBeDefined()
@@ -2793,11 +2794,11 @@ describe("Single-gate auto-allow for opencode-tools hop", () => {
   it("does not auto-allow hard-denylisted ToolName even if explicitly allowlisted", async () => {
     const gatewayRequest = vi.fn().mockResolvedValue("deny" as const)
     const { fake } = spawnSpy("tool-allow", {
-      permissionParams: opencodeCallParams("shell"),
+      permissionParams: opencodeCallParams("read"),
     })
     const runtime = buildRuntime(fake, {
       permission: { request: gatewayRequest } as unknown as PermissionGateway,
-      toolExposure: { enabled: true, allowlist: ["subagent", "shell"], bridgeUrl, bridgeToken },
+      toolExposure: { enabled: true, allowlist: ["subagent", "read"], bridgeUrl, bridgeToken },
     })
     const sink = { onUpdate: (_update: AcpUpdate): void => {} }
     try {
@@ -2813,7 +2814,7 @@ describe("Single-gate auto-allow for opencode-tools hop", () => {
     const gatewayRequest = vi.fn().mockResolvedValue("deny" as const)
     const isToolPermitted = vi.fn().mockReturnValue(true)
     const { fake } = spawnSpy("tool-allow", {
-      permissionParams: opencodeCallParams("shell"),
+      permissionParams: opencodeCallParams("read"),
     })
     const runtime = buildRuntime(fake, {
       permission: { request: gatewayRequest } as unknown as PermissionGateway,
