@@ -36,6 +36,37 @@ describe("active router indirection", () => {
     expect(() => activeFetch()).toThrow(/disposed/)
   })
 
+  it("isolates sibling locations so setup in one location never hijacks another", () => {
+    const locA = "/workspace/repo-a"
+    const locB = "/workspace/repo-b"
+    const genA1 = setActiveRouter(fetchA, locA)
+    const genB = setActiveRouter(fetchB, locB)
+
+    // Registering location B must not overwrite location A's router.
+    expect(activeFetch(locA)).toBe(fetchA)
+    expect(activeFetch(locB)).toBe(fetchB)
+
+    // Reloading location A updates only location A; stale cleanup is a no-op.
+    const fetchA2 = async () => new Response("a2")
+    const genA2 = setActiveRouter(fetchA2, locA)
+    clearActiveRouter(genA1, locA)
+    expect(activeFetch(locA)).toBe(fetchA2)
+    expect(activeFetch(locB)).toBe(fetchB)
+
+    // Clearing location A does not disturb location B; monotonic token prevents reuse.
+    clearActiveRouter(genA2, locA)
+    expect(() => activeFetch(locA)).toThrow(/disposed/)
+    expect(activeFetch(locB)).toBe(fetchB)
+
+    const genA3 = setActiveRouter(fetchA, locA)
+    expect(genA3).toBeGreaterThan(genA2)
+    clearActiveRouter(genA2, locA)
+    expect(activeFetch(locA)).toBe(fetchA)
+
+    clearActiveRouter(genA3, locA)
+    clearActiveRouter(genB, locB)
+  })
+
   it("shares the registry across module re-evaluations", async () => {
     // A host reload can re-evaluate the module graph (require.cache cleared),
     // producing a fresh module instance. Closures bound to the old instance
