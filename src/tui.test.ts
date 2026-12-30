@@ -20,6 +20,24 @@
 
 import { beforeEach, describe, expect, it, vi, type Mock } from "vitest"
 
+type MockQuotaKeyHandler = (key: {
+  name: string
+  ctrl?: boolean
+  meta?: boolean
+  option?: boolean
+  super?: boolean
+  preventDefault: () => void
+  stopPropagation: () => void
+}) => void
+
+const mockQuotaKeyHandlers: MockQuotaKeyHandler[] = []
+
+vi.mock("@opentui/solid", () => ({
+  useKeyboard: (handler: MockQuotaKeyHandler) => {
+    mockQuotaKeyHandlers.push(handler)
+  },
+}))
+
 vi.mock("@opentui/solid/jsx-dev-runtime", () => ({
   jsxDEV: (type: string, props: Record<string, unknown>) => ({ type, props }),
   Fragment: (props: { children?: unknown }) => props.children,
@@ -629,13 +647,23 @@ describe("showStatus", () => {
         profileRetryAfterReview: vi.fn().mockResolvedValue({ ok: true }),
       },
     })
-    ui.dialog.select.mockResolvedValueOnce("retry").mockResolvedValueOnce("back")
+    let message = ""
+    ui.dialog.show
+      .mockImplementationOnce((render: () => unknown) => {
+        mockQuotaKeyHandlers.length = 0
+        message = renderedText(render())
+        mockQuotaKeyHandlers[0]!({ name: "x", preventDefault: vi.fn(), stopPropagation: vi.fn() })
+      })
+      .mockImplementationOnce((render: () => unknown, onClose?: () => void) => {
+        render()
+        onClose?.()
+      })
     ui.dialog.confirm.mockResolvedValueOnce(true)
 
     await showStatus(ctx)
 
     expect(rpc.status).toHaveBeenCalledWith({ sessionID: "sess-1" })
-    const message = optionsOf<{ options: Array<{ title: string }> }>(ui.dialog.select).options.map((o) => o.title).join("\n")
+    expect(ui.dialog.select).not.toHaveBeenCalled()
     expect(message).toContain("work")
     expect(message).toContain("/tmp/work-home")
     expect(message).toContain("plugin")
@@ -662,7 +690,16 @@ describe("showStatus", () => {
         profileRetryAfterReview: vi.fn().mockResolvedValue({ ok: true }),
       },
     })
-    ui.dialog.select.mockResolvedValueOnce("retry").mockResolvedValueOnce("back")
+    ui.dialog.show
+      .mockImplementationOnce((render: () => unknown) => {
+        mockQuotaKeyHandlers.length = 0
+        render()
+        mockQuotaKeyHandlers[0]!({ name: "x", preventDefault: vi.fn(), stopPropagation: vi.fn() })
+      })
+      .mockImplementationOnce((render: () => unknown, onClose?: () => void) => {
+        render()
+        onClose?.()
+      })
     ui.dialog.confirm.mockResolvedValueOnce(false)
 
     await showStatus(ctx)
@@ -679,14 +716,18 @@ describe("showStatus", () => {
         }),
       },
     })
-    ui.dialog.select.mockResolvedValueOnce("back")
+    let message = ""
+    ui.dialog.show.mockImplementationOnce((render: () => unknown, onClose?: () => void) => {
+      message = renderedText(render())
+      onClose?.()
+    })
 
     await showStatus(ctx)
 
-    const message = optionsOf<{ options: Array<{ title: string }> }>(ui.dialog.select).options.map((o) => o.title).join("\n")
     expect(message).toContain("Runtime")
     expect(message).toContain("ACP")
     expect(message).not.toContain("Bench")
+    expect(message).not.toContain("x retry after review")
     expect(ui.dialog.confirm).not.toHaveBeenCalled()
   })
 })
@@ -1037,7 +1078,7 @@ describe("showSettings", () => {
 })
 
 describe("showQuota", () => {
-  it("opens with force: false and refreshes with force: true", async () => {
+  it("opens view-only quota with force: false and refreshes on r with force: true", async () => {
     const { ctx, ui, rpc } = makeContext({
       rpc: {
         status: vi.fn().mockResolvedValueOnce({
@@ -1048,21 +1089,30 @@ describe("showQuota", () => {
       },
       now: () => now,
     })
-    ui.dialog.select.mockResolvedValueOnce("refresh").mockResolvedValueOnce("back")
+    const texts: string[] = []
+    ui.dialog.show
+      .mockImplementationOnce((render: () => unknown) => {
+        mockQuotaKeyHandlers.length = 0
+        texts.push(renderedText(render()))
+        mockQuotaKeyHandlers[0]!({ name: "r", preventDefault: vi.fn(), stopPropagation: vi.fn() })
+      })
+      .mockImplementationOnce((render: () => unknown, onClose?: () => void) => {
+        texts.push(renderedText(render()))
+        onClose?.()
+      })
 
     await showQuota(ctx)
 
+    expect(ui.dialog.select).not.toHaveBeenCalled()
     expect(rpc.quotaGet).toHaveBeenNthCalledWith(1, { profileID: "default", force: false })
     expect(rpc.quotaGet).toHaveBeenNthCalledWith(2, { profileID: "default", force: true })
-    const firstCall = optionsOf<{ options: Array<{ title: string; description?: string }> }>(ui.dialog.select, 0)
-    const firstText = firstCall.options.map((o) => `${o.title} ${o.description ?? ""}`).join("\n")
-    expect(firstText).toContain("fresh")
-    expect(firstText).toContain("6-hour")
+    expect(texts[0]).toContain("fresh")
+    expect(texts[0]).toContain("6-hour")
     expect(optionsOf<{ variant?: string }>(ui.toast.show, 0).variant).toBe("info")
     expect(optionsOf<{ variant?: string }>(ui.toast.show, 1).variant).toBe("info")
   })
 
-  it("quota failure offers a profile select and re-queries the chosen profile", async () => {
+  it("quota failure offers a profile select via s and re-queries the chosen profile", async () => {
     const { ctx, ui, rpc } = makeContext({
       rpc: {
         status: vi.fn().mockResolvedValueOnce({
@@ -1076,10 +1126,18 @@ describe("showQuota", () => {
       },
       now: () => now,
     })
-    ui.dialog.select
-      .mockResolvedValueOnce("switch")
-      .mockResolvedValueOnce("work")
-      .mockResolvedValueOnce("back")
+    const texts: string[] = []
+    ui.dialog.show
+      .mockImplementationOnce((render: () => unknown) => {
+        mockQuotaKeyHandlers.length = 0
+        texts.push(renderedText(render()))
+        mockQuotaKeyHandlers[0]!({ name: "s", preventDefault: vi.fn(), stopPropagation: vi.fn() })
+      })
+      .mockImplementationOnce((render: () => unknown, onClose?: () => void) => {
+        texts.push(renderedText(render()))
+        onClose?.()
+      })
+    ui.dialog.select.mockResolvedValueOnce("work")
 
     await showQuota(ctx)
 
@@ -1089,8 +1147,7 @@ describe("showQuota", () => {
     const switchSelect = findCall(ui.dialog.select, (o) => (o as { title?: string }).title === "Switch profile")
     expect(switchSelect).toBeDefined()
     expect((switchSelect as { options: { title: string }[] }).options.map((o) => o.title)).toEqual(["work"])
-    const workQuota = findCall(ui.dialog.select, (o) => (o as { title?: string }).title === "Quota — work")
-    expect(workQuota).toBeDefined()
+    expect(texts[1]).toContain("Quota — work")
   })
 
   it("quota failure cancelled returns to the menu without selecting or re-querying", async () => {
@@ -1106,7 +1163,10 @@ describe("showQuota", () => {
       },
       now: () => now,
     })
-    ui.dialog.select.mockResolvedValueOnce("back")
+    ui.dialog.show.mockImplementationOnce((render: () => unknown, onClose?: () => void) => {
+      render()
+      onClose?.()
+    })
 
     await showQuota(ctx)
 

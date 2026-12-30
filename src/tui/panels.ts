@@ -363,52 +363,30 @@ export async function showStatus(ctx: DashboardContext): Promise<void> {
     }
     lines.push("Runtime: ACP via agy (opencode-antigravity-acp)")
 
-    const options: Array<{ title: string; value: string; description?: string }> = [
-      ...lines.map((line, index) => ({
-        title: line,
-        value: `__status_${index}__`,
-      })),
-      {
-        title: "Refresh status",
-        value: "refresh",
-        description: "Re-check login status bypassing the 30-second cache",
-      },
-    ]
-    if (result.bench !== undefined && result.activeProfile !== undefined) {
-      options.push({
-        title: "Retry after review",
-        value: "retry",
-        description: `Clear bench for profile ${result.activeProfile.id} after review`,
-      })
-    }
-    options.push({
-      title: "Back",
-      value: "back",
-      description: "Return to the dashboard menu",
-    })
+    const canRetry = result.bench !== undefined && result.activeProfile !== undefined
+    const bindings: Record<string, "refresh" | "retry"> = canRetry
+      ? { r: "refresh", x: "retry" }
+      : { r: "refresh" }
+    const footerHint = canRetry
+      ? "r refresh   x retry after review   esc close"
+      : "r refresh   esc close"
 
-    let refreshRequested = false
-    const choice = await ui.dialog.select({
-      title: "Antigravity status",
-      options,
-      actions: [
-        {
-          bind: "r",
-          title: "Refresh status",
-          selection: "none",
-          onTrigger: () => {
-            refreshRequested = true
-            ui.dialog.clear()
-          },
-        },
-      ],
-    })
+    const { renderInfoView } = await import("./view")
+    const action = await showKeyedInfoDialog<"refresh" | "retry">(ui.dialog, (onAction) =>
+      renderInfoView({
+        title: "Antigravity status",
+        lines,
+        bindings,
+        footerHint,
+        onAction,
+      }),
+    )
 
-    if (refreshRequested || choice === "refresh") {
+    if (action === "refresh") {
       force = true
       continue
     }
-    if (choice === "retry" && result.bench !== undefined && result.activeProfile !== undefined) {
+    if (action === "retry" && canRetry && result.bench !== undefined && result.activeProfile !== undefined) {
       const confirmed = await ui.dialog.confirm({
         title: "Retry after review",
         message: `The session profile ${result.activeProfile.id} is benched (${result.bench.kind}). Clearing the bench requires an explicit retry after review. Retry now?`,
@@ -430,7 +408,7 @@ export async function showStatus(ctx: DashboardContext): Promise<void> {
       }
       continue
     }
-    if (choice === undefined || choice === "back") return
+    return
   }
 }
 
@@ -862,9 +840,10 @@ async function recheckLoginStatus(ctx: DashboardContext, profileID: string): Pro
   }
 }
 
-/** Quota: single looping `ui.dialog.select` showing cache state, bucket rows
- * (or error line), in-place Refresh quota (also bound to `r`), Switch profile,
- * and Back — zero post-close confirm popup. Never calls profileSelect. */
+/** Quota: view-only `ui.dialog.show` panel displaying cache freshness and
+ * bucket rows (or error line) without a Search bar or selectable rows. Key
+ * bindings: `r` refreshes (bypassing the 60s cache), `s` switches profile
+ * without changing session binding, and `esc` returns to the dashboard menu. */
 export async function showQuota(ctx: DashboardContext): Promise<void> {
   const { rpc, ui, currentSessionID, now } = ctx
   let profileID: string
@@ -894,51 +873,23 @@ export async function showQuota(ctx: DashboardContext): Promise<void> {
 
     const state = formatQuotaCacheState(result.fetchedAt, now ? now() : Date.now())
     const rows = result.ok ? quotaRows(result.buckets) : [`Error: ${result.error}`]
-    const options: Array<{ title: string; value: string; description?: string }> = [
-      { title: `Profile: ${profileID}`, value: "__info_header__", description: state.label },
-      ...rows.map((row, index) => ({
-        title: row,
-        value: `__info_row_${index}__`,
-      })),
-      {
-        title: "Refresh quota (bypass 60s cache)",
-        value: "refresh",
-        description: "Force a fresh `agy usage --json` fetch",
-      },
-      {
-        title: "Switch profile",
-        value: "switch",
-        description: "View quota for another profile (does not change session binding)",
-      },
-      {
-        title: "Back",
-        value: "back",
-        description: "Return to the dashboard menu",
-      },
-    ]
+    const { renderInfoView } = await import("./view")
+    const action = await showKeyedInfoDialog<"refresh" | "switch">(ui.dialog, (onAction) =>
+      renderInfoView({
+        title: `Quota — ${profileID}`,
+        subtitle: state.label,
+        lines: rows,
+        bindings: { r: "refresh", s: "switch" },
+        footerHint: "r refresh   s switch profile   esc close",
+        onAction,
+      }),
+    )
 
-    let refreshRequested = false
-    const choice = await ui.dialog.select({
-      title: `Quota — ${profileID}`,
-      options,
-      actions: [
-        {
-          bind: "r",
-          title: "Refresh quota",
-          selection: "none",
-          onTrigger: () => {
-            refreshRequested = true
-            ui.dialog.clear()
-          },
-        },
-      ],
-    })
-
-    if (refreshRequested || choice === "refresh") {
+    if (action === "refresh") {
       force = true
       continue
     }
-    if (choice === "switch") {
+    if (action === "switch") {
       const outcome = await switchProfileForQuota(ctx, profileID)
       if (outcome.kind === "switched") {
         profileID = outcome.profileID
@@ -951,10 +902,40 @@ export async function showQuota(ctx: DashboardContext): Promise<void> {
       }
       continue
     }
-    if (choice === undefined || choice === "back") {
-      return
-    }
+    return
   }
+}
+
+async function showKeyedInfoDialog<Action extends string, Content = unknown>(
+  dialog: WideContentDialog<Content> & { clear(): void },
+  render: (onAction: (action: Action) => void) => Content,
+): Promise<Action | "close"> {
+  let closed = false
+  let settled = false
+  let resolveAction!: (action: Action | "close") => void
+  const wait = new Promise<Action | "close">((resolve) => {
+    resolveAction = resolve
+  })
+  const done = (action: Action | "close"): void => {
+    if (settled) return
+    settled = true
+    resolveAction(action)
+  }
+  dialog.show(
+    () =>
+      render((action) => {
+        done(action)
+        dialog.clear()
+      }),
+    () => {
+      closed = true
+      done("close")
+    },
+  )
+  if (!closed) {
+    dialog.set({ size: "large", centered: true })
+  }
+  return wait
 }
 
 /** Outcome of offering a profile switch inside the Quota dialog. */

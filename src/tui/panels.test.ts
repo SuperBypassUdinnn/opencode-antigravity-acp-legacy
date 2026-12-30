@@ -13,6 +13,24 @@
 
 import { describe, expect, it, vi } from "vitest"
 
+type MockKeyHandler = (key: {
+  name: string
+  ctrl?: boolean
+  meta?: boolean
+  option?: boolean
+  super?: boolean
+  preventDefault: () => void
+  stopPropagation: () => void
+}) => void
+
+const mockKeyboardHandlers: MockKeyHandler[] = []
+
+vi.mock("@opentui/solid", () => ({
+  useKeyboard: (handler: MockKeyHandler) => {
+    mockKeyboardHandlers.push(handler)
+  },
+}))
+
 vi.mock("@opentui/solid/jsx-dev-runtime", () => ({
   jsxDEV: (type: string, props: Record<string, unknown>) => ({ type, props }),
   Fragment: (props: { children?: unknown }) => props.children,
@@ -800,8 +818,9 @@ describe("showProfiles (nested ESC, email/bench, Home pending)", () => {
   })
 })
 
-describe("showQuota (in-place looping select)", () => {
-  it("renders rows, Refresh, Switch profile, and Back in one select with bind: r and zero confirm popup", async () => {
+describe("showQuota (view-only dialog with r/s/esc)", () => {
+  it("renders view-only quota via dialog.show and refreshes on r without opening dialog.select", async () => {
+    mockKeyboardHandlers.length = 0
     const { ctx, rpc, ui } = makePanelHarness({
       currentSessionID: "sess-1",
       now: () => now,
@@ -826,38 +845,34 @@ describe("showQuota (in-place looping select)", () => {
       },
     })
 
-    ui.dialog.select
-      .mockImplementationOnce(async (opts: {
-        options: Array<{ title: string; value: string; disabled?: boolean }>
-        actions?: Array<{ bind: string; title: string; selection?: string; onTrigger: () => void }>
-      }) => {
-        expect(opts.options.some((o) => o.title.includes("75%"))).toBe(false)
-        expect(opts.options.some((o) => o.title.includes("80%"))).toBe(true)
-        // DialogSelect filters out disabled===true options, so info rows must stay enabled.
-        expect(opts.options.every((o) => o.disabled !== true)).toBe(true)
-        expect(opts.options.some((o) => o.value === "refresh")).toBe(true)
-        expect(opts.options.some((o) => o.value === "switch")).toBe(true)
-        expect(opts.options.some((o) => o.value === "back")).toBe(true)
-        const refreshAction = opts.actions?.find((a) => a.bind === "r")
-        expect(refreshAction).toBeDefined()
-        refreshAction!.onTrigger()
-        return undefined
+    const renderedTexts: string[] = []
+    ui.dialog.show
+      .mockImplementationOnce((render: () => unknown) => {
+        mockKeyboardHandlers.length = 0
+        renderedTexts.push(JSON.stringify(render()))
+        mockKeyboardHandlers[0]!({ name: "r", preventDefault: vi.fn(), stopPropagation: vi.fn() })
       })
-      .mockImplementationOnce(async (opts: { options: Array<{ title: string; value: string }> }) => {
-        expect(opts.options.some((o) => o.title.includes("75%"))).toBe(true)
-        return "back"
+      .mockImplementationOnce((render: () => unknown, onClose?: () => void) => {
+        renderedTexts.push(JSON.stringify(render()))
+        onClose?.()
       })
 
     await showQuota(ctx)
 
+    expect(ui.dialog.select).not.toHaveBeenCalled()
     expect(ui.dialog.alert).not.toHaveBeenCalled()
     expect(ui.dialog.confirm).not.toHaveBeenCalled()
     expect(ui.dialog.clear).toHaveBeenCalledTimes(1)
+    expect(ui.dialog.set).toHaveBeenCalledWith({ size: "large", centered: true })
+    expect(renderedTexts[0]).toContain("80%")
+    expect(renderedTexts[0]).toContain("r refresh   s switch profile   esc close")
+    expect(renderedTexts[1]).toContain("75%")
     expect(rpc.quotaGet).toHaveBeenNthCalledWith(1, { profileID: "default", force: false })
     expect(rpc.quotaGet).toHaveBeenNthCalledWith(2, { profileID: "default", force: true })
   })
 
-  it("refreshes on menu item and switches profile in place without calling profileSelect", async () => {
+  it("switches profile on s key without calling profileSelect", async () => {
+    mockKeyboardHandlers.length = 0
     const { ctx, rpc, ui } = makePanelHarness({
       currentSessionID: "sess-1",
       now: () => now,
@@ -871,22 +886,26 @@ describe("showQuota (in-place looping select)", () => {
         }),
         quotaGet: vi.fn()
           .mockResolvedValueOnce({ ok: true, profileID: "default", buckets: [], fetchedAt: now })
-          .mockResolvedValueOnce({ ok: true, profileID: "default", buckets: [], fetchedAt: now + 500 })
           .mockResolvedValueOnce({ ok: true, profileID: "work", buckets: [{ label: "5h", window: "5h", remainingPercent: 99 }], fetchedAt: now + 1_000 }),
       },
     })
-    ui.dialog.select
-      .mockResolvedValueOnce("refresh")
-      .mockResolvedValueOnce("switch")
-      .mockResolvedValueOnce("work")
-      .mockResolvedValueOnce(undefined)
+    ui.dialog.show
+      .mockImplementationOnce((render: () => unknown) => {
+        mockKeyboardHandlers.length = 0
+        render()
+        mockKeyboardHandlers[0]!({ name: "s", preventDefault: vi.fn(), stopPropagation: vi.fn() })
+      })
+      .mockImplementationOnce((render: () => unknown, onClose?: () => void) => {
+        expect(JSON.stringify(render())).toContain("99%")
+        onClose?.()
+      })
+    ui.dialog.select.mockResolvedValueOnce("work")
 
     await showQuota(ctx)
 
     expect(rpc.profileSelect).not.toHaveBeenCalled()
     expect(rpc.quotaGet).toHaveBeenNthCalledWith(1, { profileID: "default", force: false })
-    expect(rpc.quotaGet).toHaveBeenNthCalledWith(2, { profileID: "default", force: true })
-    expect(rpc.quotaGet).toHaveBeenNthCalledWith(3, { profileID: "work", force: false })
+    expect(rpc.quotaGet).toHaveBeenNthCalledWith(2, { profileID: "work", force: false })
   })
 })
 
@@ -1033,8 +1052,9 @@ describe("showSettings (nested ESC + typed editors)", () => {
   })
 })
 
-describe("showStatus (accountEmail + Refresh status)", () => {
-  it("displays accountEmail and refreshes with force: true", async () => {
+describe("showStatus (view-only dialog with r/x/esc)", () => {
+  it("displays accountEmail and refreshes on r with force: true without opening dialog.select", async () => {
+    mockKeyboardHandlers.length = 0
     const { ctx, rpc, ui } = makePanelHarness({
       currentSessionID: "sess-1",
       rpc: {
@@ -1050,20 +1070,24 @@ describe("showStatus (accountEmail + Refresh status)", () => {
       },
     })
 
-    ui.dialog.select
-      .mockImplementationOnce(async (opts: { options: Array<{ title: string; value: string; disabled?: boolean }> }) => {
-        expect(opts.options.some((o) => o.title.includes("me@example.com"))).toBe(true)
-        expect(opts.options.every((o) => o.disabled !== true)).toBe(true)
-        return "refresh"
+    const renderedTexts: string[] = []
+    ui.dialog.show
+      .mockImplementationOnce((render: () => unknown) => {
+        mockKeyboardHandlers.length = 0
+        renderedTexts.push(JSON.stringify(render()))
+        mockKeyboardHandlers[0]!({ name: "r", preventDefault: vi.fn(), stopPropagation: vi.fn() })
       })
-      .mockImplementationOnce(async (opts: { options: Array<{ title: string; value: string; disabled?: boolean }> }) => {
-        expect(opts.options.some((o) => o.title.includes("fresh@example.com"))).toBe(true)
-        expect(opts.options.every((o) => o.disabled !== true)).toBe(true)
-        return "back"
+      .mockImplementationOnce((render: () => unknown, onClose?: () => void) => {
+        renderedTexts.push(JSON.stringify(render()))
+        onClose?.()
       })
 
     await showStatus(ctx)
 
+    expect(ui.dialog.select).not.toHaveBeenCalled()
+    expect(renderedTexts[0]).toContain("me@example.com")
+    expect(renderedTexts[0]).toContain("r refresh   esc close")
+    expect(renderedTexts[1]).toContain("fresh@example.com")
     expect(rpc.status).toHaveBeenNthCalledWith(1, { sessionID: "sess-1" })
     expect(rpc.status).toHaveBeenNthCalledWith(2, { sessionID: "sess-1", force: true })
   })
@@ -1185,7 +1209,8 @@ describe("additional edge cases", () => {
     expect(onStateChanged).toHaveBeenCalledTimes(1)
   })
 
-  it("showStatus offers Retry after review when benched and notifies state change", async () => {
+  it("showStatus offers Retry after review via x when benched and notifies state change", async () => {
+    mockKeyboardHandlers.length = 0
     const { ctx, rpc, ui, onStateChanged } = makePanelHarness({
       currentSessionID: "sess-1",
       rpc: {
@@ -1204,7 +1229,16 @@ describe("additional edge cases", () => {
         profileRetryAfterReview: vi.fn().mockResolvedValueOnce({ ok: true }),
       },
     })
-    ui.dialog.select.mockResolvedValueOnce("retry").mockResolvedValueOnce("back")
+    ui.dialog.show
+      .mockImplementationOnce((render: () => unknown) => {
+        mockKeyboardHandlers.length = 0
+        expect(JSON.stringify(render())).toContain("x retry after review")
+        mockKeyboardHandlers[0]!({ name: "x", preventDefault: vi.fn(), stopPropagation: vi.fn() })
+      })
+      .mockImplementationOnce((render: () => unknown, onClose?: () => void) => {
+        expect(JSON.stringify(render())).not.toContain("x retry after review")
+        onClose?.()
+      })
     ui.dialog.confirm.mockResolvedValueOnce(true)
 
     await showStatus(ctx)
