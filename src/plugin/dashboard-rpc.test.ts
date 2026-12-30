@@ -420,18 +420,69 @@ describe("registerDashboardRpc routing", () => {
   it("profileLoginStart returns alreadySignedIn and accountEmail when force is omitted or false", async () => {
     const workHome = "/tmp/ag-rpc-already-home"
     const services = makeServices()
-    services.profiles.list.mockResolvedValueOnce([{ id: "work", home: workHome, builtin: false, ownership: "plugin", currentDefault: false }])
-    services.auth.status.mockResolvedValueOnce({ signedIn: true, message: "signed in", accountEmail: "signed@example.com" })
+    services.profiles.list
+      .mockResolvedValueOnce([{ id: "work", home: workHome, builtin: false, ownership: "plugin", currentDefault: false }])
+      .mockResolvedValueOnce([{ id: "work", home: workHome, builtin: false, ownership: "plugin", currentDefault: false }])
+    services.auth.status
+      .mockResolvedValueOnce({ signedIn: true, message: "signed in", accountEmail: "signed@example.com" })
+      .mockResolvedValueOnce({ signedIn: true, message: "signed in", accountEmail: "signed@example.com" })
     const ctx = registerRpc(services)
     const handlers = await handlersOf(ctx)
-    const result = await call<{ ok: boolean; message: string; alreadySignedIn?: boolean; accountEmail?: string; url?: string }>(handlers, "profileLoginStart", { profileID: "work" })
+    const omitted = await call<{ ok: boolean; message: string; alreadySignedIn?: boolean; accountEmail?: string; url?: string }>(handlers, "profileLoginStart", { profileID: "work" })
+    const explicitFalse = await call<{ ok: boolean; message: string; alreadySignedIn?: boolean; accountEmail?: string; url?: string }>(handlers, "profileLoginStart", { profileID: "work", force: false })
     expect(mockedSpawn).not.toHaveBeenCalled()
-    expect(result).toEqual({
+    expect(omitted).toEqual({
       ok: true,
       message: "profile work is already signed in",
       alreadySignedIn: true,
       accountEmail: "signed@example.com",
     })
+    expect(explicitFalse).toEqual({
+      ok: true,
+      message: "profile work is already signed in",
+      alreadySignedIn: true,
+      accountEmail: "signed@example.com",
+    })
+  })
+
+  it("profileLoginComplete returns failure and cleans up pendingLogins on non-zero exit during force overwrite", async () => {
+    const workHome = "/tmp/ag-rpc-overwrite-fail-home"
+    const services = makeServices()
+    const profile: ProfileInfo = { id: "overwrite-fail", home: workHome, builtin: false, ownership: "plugin", currentDefault: false }
+    services.profiles.list
+      .mockResolvedValueOnce([profile]) // start
+      .mockResolvedValueOnce([profile]) // first complete (non-zero exit)
+      .mockResolvedValueOnce([profile]) // second complete (must report expired)
+    // Prior credentials remain signed in on disk when overwrite exits non-zero.
+    services.auth.status.mockResolvedValue({ signedIn: true, message: "signed in", accountEmail: "prior@example.com" })
+    const controlled = makeControlledChild()
+    mockedSpawn.mockReturnValue(controlled.child)
+    const ctx = registerRpc(services)
+    const handlers = await handlersOf(ctx)
+
+    const startPromise = call<{ ok: boolean; message: string; url?: string }>(handlers, "profileLoginStart", { profileID: "overwrite-fail", force: true })
+    await Promise.resolve()
+    await Promise.resolve()
+    controlled.emitStdout("https://accounts.example.com/overwrite\n")
+    const start = await startPromise
+    expect(start.ok).toBe(true)
+
+    const completePromise = call<{ ok: boolean; message: string; manualCommand?: string; accountEmail?: string }>(handlers, "profileLoginComplete", { profileID: "overwrite-fail", code: "bad-overwrite-code" })
+    await Promise.resolve()
+    await Promise.resolve()
+    controlled.emitStderr("invalid_grant\n")
+    controlled.emitExit(1)
+    const result = await completePromise
+
+    expect(result.ok).toBe(false)
+    expect(result.message).toBe("login did not complete for profile overwrite-fail")
+    expect(result.accountEmail).toBeUndefined()
+    expect(result.manualCommand).toBe(`HOME="${workHome}" agy login --no-browser`)
+    expect(services.auth.invalidate).toHaveBeenCalledWith("overwrite-fail")
+
+    const retryComplete = await call<{ ok: boolean; message: string }>(handlers, "profileLoginComplete", { profileID: "overwrite-fail", code: "another-code" })
+    expect(retryComplete.ok).toBe(false)
+    expect(retryComplete.message).toBe("login session expired; start again")
   })
 
   it("profileLoginStart({ profileID, force: true }) bypasses alreadySignedIn and returns URL", async () => {
@@ -752,8 +803,7 @@ describe("registerDashboardRpc routing", () => {
     services.auth.status
       .mockResolvedValueOnce({ signedIn: false, message: "not signed in" }) // start 1
       .mockResolvedValueOnce({ signedIn: false, message: "not signed in" }) // start 2
-      .mockResolvedValueOnce({ signedIn: false, message: "not signed in" }) // complete 1 verify
-      .mockResolvedValueOnce({ signedIn: true, message: "signed in" })      // complete 2 verify
+      .mockResolvedValueOnce({ signedIn: true, message: "signed in" })      // complete 2 verify (complete 1 exited 1)
     const first = makeControlledChild()
     const second = makeControlledChild()
     mockedSpawn.mockReturnValueOnce(first.child).mockReturnValueOnce(second.child)

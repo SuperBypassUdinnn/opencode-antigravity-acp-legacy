@@ -423,6 +423,10 @@ export function registerDashboardRpc(
       }
 
       auth.invalidate(input.profileID)
+      if (exitCode !== 0) {
+        return loginFailure(profile.home, `login did not complete for profile ${input.profileID}`)
+      }
+
       const verified = await auth.status(input.profileID, { force: true })
       if (!verified.signedIn) {
         return loginFailure(profile.home, `login did not complete for profile ${input.profileID}`)
