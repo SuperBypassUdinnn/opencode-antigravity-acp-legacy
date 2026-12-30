@@ -891,7 +891,7 @@ describe("showQuota (in-place looping select)", () => {
 describe("showSettings (nested ESC + typed editors)", () => {
   it("returns to Settings list on ESC from edit and supports boolean select", async () => {
     const boolSetting = view({
-      key: "acp_tool_narration" as SettingView["key"],
+      key: "acp_sandbox",
       valueType: "boolean",
       effective: true,
       defaultValue: false,
@@ -936,7 +936,7 @@ describe("showSettings (nested ESC + typed editors)", () => {
     })
   })
 
-  it("supports enum and optional enum with (unset) mapped to undefined", async () => {
+  it("supports enum and optional enum with (unset) mapped to JSON-safe null", async () => {
     const optEnum = view({
       key: "acp_thought_level",
       valueType: "enum",
@@ -979,14 +979,19 @@ describe("showSettings (nested ESC + typed editors)", () => {
       confirmRisky: false,
     })
     expect(rpc.settingsSave).toHaveBeenNthCalledWith(2, {
-      updates: { acp_thought_level: undefined },
+      updates: { acp_thought_level: null },
+      confirmRisky: false,
+    })
+    const secondPayload = rpc.settingsSave.mock.calls[1]?.[0]
+    expect(JSON.parse(JSON.stringify(secondPayload))).toEqual({
+      updates: { acp_thought_level: null },
       confirmRisky: false,
     })
   })
 
   it("parses JSON array and comma-separated string-array inputs", async () => {
     const arrSetting = view({
-      key: "acp_expose_capabilities" as SettingView["key"],
+      key: "acp_mcp_include",
       valueType: "string-array",
       effective: ["a"],
       defaultValue: [],
@@ -1125,7 +1130,7 @@ describe("showQuickProfilePicker", () => {
 describe("additional edge cases", () => {
   it("rejects invalid number and invalid JSON string-array inputs without saving", async () => {
     const numSetting = view({ key: "acp_idle_ms", valueType: "number", effective: 600000 })
-    const arrSetting = view({ key: "acp_expose_capabilities" as SettingView["key"], valueType: "string-array", effective: [] })
+    const arrSetting = view({ key: "acp_mcp_include", valueType: "string-array", effective: [] })
     const { ctx, rpc, ui } = makePanelHarness({
       rpc: {
         settingsList: vi.fn().mockResolvedValue({

@@ -6,8 +6,9 @@
  * Dashboard panel helpers and action flows for the `/antigravity` TUI.
  *
  * Everything here is pure over an injected context `{ rpc; ui; location;
- * currentSessionID?; now? }`: host dialogs and toasts plus the text view
- * adapter in `./view`, no web UI, no client-side credential or token storage.
+ * currentSessionID?; now?; pendingProfile?; onStateChanged? }`: host dialogs
+ * and toasts plus the text view adapter in `./view`, no web UI, no client-side
+ * credential or token storage.
  * Every panel action calls dashboard RPC methods only and never imports native
  * account modules.
  *
@@ -1037,7 +1038,7 @@ async function promptSettingValue(ui: DashboardContext["ui"], view: SettingView)
         : undefined
     const selected = await ui.dialog.select({ title, current, options })
     if (selected === undefined) return { kind: "cancel" }
-    return { kind: "value", value: selected === UNSET_SENTINEL ? undefined : selected }
+    return { kind: "value", value: selected === UNSET_SENTINEL ? null : selected }
   }
 
   if (view.valueType === "number") {

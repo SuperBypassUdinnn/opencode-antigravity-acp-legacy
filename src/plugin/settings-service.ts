@@ -231,7 +231,8 @@ export class SettingsService {
         notEditableKeys.push(key)
         continue
       }
-      if (configRecord[settingKey] !== value && def.applies === "spawn") {
+      const nextValue = value === null || value === undefined ? def.defaultValue : value
+      if (configRecord[settingKey] !== nextValue && def.applies === "spawn") {
         changedSpawnKeys.push(settingKey)
       }
       if (
