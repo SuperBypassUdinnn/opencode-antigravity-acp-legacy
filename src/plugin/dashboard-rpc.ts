@@ -1,5 +1,5 @@
 // Purpose: Defines the antigravity.dashboard RPC (status, profiles, single-stage login, quota, settings, doctor) and registers handlers routing to backing services while never leaking tokens, raw stderr, or backup contents.
-// Data & Logic Flow: registerDashboardRpc wires methods to profiles/list/create/delete, router.selectSessionProfile, health, quota, auth (with TTL cache invalidation on mutations), settings, and doctor; login holds one agy login child per profile in pendingLogins and pastes the code into the same child on complete, with force overwrite, timeouts, and no respawn after expiry.
+// Data & Logic Flow: registerDashboardRpc wires methods to profiles/list/create/delete/rename, router.selectSessionProfile, health, quota, auth (with TTL cache invalidation on mutations), settings, and doctor; login holds one agy login child per profile in pendingLogins and pastes the code into the same child on complete, with force overwrite, timeouts, and no respawn after expiry.
 // Key Components: AntigravityDashboardRpc, registerDashboardRpc, DashboardRpcServices, PendingLogin, pendingLogins, startAgyLogin, loginFailure
 
 /**
@@ -36,7 +36,7 @@ import type { RpcHandlers } from "@opencode/plugin/promise/rpc"
 
 import type { DoctorReport } from "./doctor"
 import type { BenchRecord, ProfileHealthService } from "./profiles/health"
-import type { ProfileInfo } from "./profiles/service"
+import type { ProfileInfo, RenameProfileResult } from "./profiles/service"
 import type { ProfileRequestRouter } from "./profiles/router"
 import type { QuotaService } from "./profiles/quota"
 import type { AgyAuthService } from "./profiles/auth"
@@ -121,6 +121,7 @@ export const AntigravityDashboardRpc = Rpc.define({
           previous: z.string().optional(),
           unchanged: z.boolean().optional(),
           hadStoredSession: z.boolean().optional(),
+          continuedConversation: z.boolean().optional(),
         }),
         z.object({
           ok: z.literal(false),
@@ -139,6 +140,16 @@ export const AntigravityDashboardRpc = Rpc.define({
         deleted: z.boolean(),
         clearedSessions: z.array(z.string()),
         homeStatus: z.enum(["removed", "retained", "not-owned"]),
+      }),
+    },
+    profileRename: {
+      input: z.object({ fromID: z.string().min(1), toID: z.string().min(1) }),
+      output: z.object({
+        ok: z.literal(true),
+        profile: Profile,
+        previousID: z.string(),
+        unchanged: z.boolean(),
+        updatedSessions: z.array(z.string()),
       }),
     },
     profileRetryAfterReview: {
@@ -243,6 +254,7 @@ export interface DashboardRpcServices {
     create(input: { id: string; home?: string }): Promise<ProfileInfo>
     setDefault(profileID: string): Promise<void>
     deleteProfile(profileID: string, options: { deleteHome: boolean }): Promise<{ deleted: true; clearedSessions: string[]; homeStatus: "removed" | "retained" | "not-owned" }>
+    renameProfile(input: { fromID: string; toID: string }): Promise<RenameProfileResult>
     resolveForSession(sessionID: string): Promise<ProfileInfo>
   }
   router: ProfileRequestRouter
@@ -318,6 +330,24 @@ export function registerDashboardRpc(
       const result = await profiles.deleteProfile(input.profileID, { deleteHome: input.deleteHome })
       auth.invalidate(input.profileID)
       return { deleted: true, clearedSessions: result.clearedSessions, homeStatus: result.homeStatus }
+    },
+
+    profileRename: async (input) => {
+      const result = await profiles.renameProfile({ fromID: input.fromID, toID: input.toID })
+      if (!result.unchanged) {
+        const idsToInvalidate = new Set<string>([input.fromID, result.previousID, result.profile.id])
+        for (const id of idsToInvalidate) {
+          auth.invalidate(id)
+          quota.invalidate(id)
+        }
+      }
+      return {
+        ok: true as const,
+        profile: pickProfile(result.profile),
+        previousID: result.previousID,
+        unchanged: result.unchanged,
+        updatedSessions: result.updatedSessions,
+      }
     },
 
     profileRetryAfterReview: async (input) => {
@@ -510,6 +540,7 @@ export function registerDashboardRpc(
     profileSelect: wrap("profileSelect"),
     profileSetDefault: wrap("profileSetDefault"),
     profileDelete: wrap("profileDelete"),
+    profileRename: wrap("profileRename"),
     profileRetryAfterReview: wrap("profileRetryAfterReview"),
     profileLoginStart: wrap("profileLoginStart"),
     profileLoginComplete: wrap("profileLoginComplete"),

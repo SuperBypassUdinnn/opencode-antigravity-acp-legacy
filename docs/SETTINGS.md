@@ -5,9 +5,10 @@ setting registry (`src/plugin/config/registry.ts`) is the single source for
 this table, the Zod schema, the defaults, and `assets/antigravity.schema.json`.
 
 Precedence (lowest to highest): schema defaults, user config, project config.
-`profiles`, `default_profile`, and `max_profiles` are user-config only: if present
-in a project config they are ignored and reported by doctor. Other valid project
-keys still apply, and project configs are never auto-written by the plugin.
+`profiles`, `default_profile`, `builtin_profile_name`, and `max_profiles` are
+user-config only: if present in a project config they are ignored and reported
+by doctor. Other valid project keys still apply, and project configs are never
+auto-written by the plugin.
 
 Keys marked `risky` change security-sensitive behavior and require explicit
 confirmation before saving in the settings editor.

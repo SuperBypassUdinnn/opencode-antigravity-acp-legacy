@@ -63,16 +63,17 @@ windows.
 ## Configuration schema v2
 
 All settings live in `antigravity.json` (user or project config). Precedence:
-schema defaults, user config, project config. `profiles`,
-`default_profile`, and `max_profiles` are user-config only; present in a project
-config they are ignored with a doctor diagnostic while other valid project keys
-still apply.
+schema defaults, user config, project config. `profiles`, `default_profile`,
+`builtin_profile_name`, and `max_profiles` are user-config only; present in a
+project config they are ignored with a doctor diagnostic while other valid
+project keys still apply.
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
 | `config_version` | number | `2` | Config format version. |
 | `profiles` | object | `{}` | Named profile map; user-config only. |
-| `default_profile` | string | `"default"` | Profile for new or unmapped sessions; user-config only. |
+| `default_profile` | string | `"system"` | Profile for new or unmapped sessions (legacy `"default"` resolves to the built-in profile); user-config only. |
+| `builtin_profile_name` | string | `"system"` | Display ID for the built-in profile (`"default"` stays reserved as a legacy alias); user-config only. |
 | `max_profiles` | integer 1-10 | `5` | Upper bound on named profiles; user-config only. |
 | `acp_aux_requests` | `"agy" \| "skip"` | `"agy"` | Auxiliary request handling. |
 | `acp_auto_compact_override` | string | `"85%"` | `50%`-`95%` or >=128K tokens; validated against model window. |
