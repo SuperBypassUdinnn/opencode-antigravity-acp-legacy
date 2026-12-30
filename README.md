@@ -49,22 +49,29 @@ HOME=<profile home> agy login --no-browser
 Then select an `antigravity-acp/*` model in the model picker, for example
 `antigravity-acp/gemini-4-neon`.
 
-## Credential ownership and $HOME scoping
+## Credential ownership and profile isolation
 
-Credentials are owned by `agy` and scoped by `$HOME`. Each profile runs `agy` with
-its own `HOME`, so two profiles never share credential state, runtime children,
-conversation mapping, health state, or auxiliary sessions. `--gemini-dir`,
-`XDG_CONFIG_HOME`, `GEMINI_HOME`, and `acp_gemini_dir` do **not** isolate
-credentials; never describe `--gemini-dir` as credential isolation. There is no
-credential pooling across users or profiles: one set of per-user credentials per
-server instance. Unless `acp_gemini_dir` is explicitly set, a named profile runs
-`agy` with `mcpScope` inherit (no `--gemini-dir`), so agy resolves state and
-credentials under the named profile's own `$HOME`; the built-in `default` profile
-keeps its configured scope (managed default).
+Credentials and agy state are owned by `agy` and isolated per profile under
+`<profile home>/.gemini`. Login, status, logout, and quota commands run with
+`HOME=<profile home>` and file-token storage pinned
+(`AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true`), so each profile signs in and stores its
+token under its own home. On agy 1.6.4, file-token storage plus
+`--gemini-dir <profile home>/.gemini` redirects both state and credential lookup;
+ACP runtime children therefore keep the real user `HOME` so shell tools resolve
+`~`, `$HOME`, and shared caches normally while credentials, conversations, brain,
+and plugin state stay isolated per profile. `XDG_CACHE_HOME`, `UV_CACHE_DIR`, and
+`NPM_CONFIG_CACHE` default to the real user cache locations unless the host
+environment overrides them, and `REAL_HOME` always names the real user home. An
+explicit `acp_gemini_dir` wins for any profile. The built-in `default` profile
+runs under the real `HOME` and keeps its configured scope (managed default,
+OS keyring login).
 
-The plugin never copies, exports, imports, or pools credentials, never logs tokens
-or account identifiers, and never writes backup contents to logs. Backups are mode
-`0600` in a `0700` directory.
+Two profiles never share credentials, runtime children, conversation mapping,
+health state, or auxiliary sessions. There is no credential pooling across users
+or profiles: one set of per-user credentials per server instance. The plugin never
+copies, exports, imports, or pools credentials, never logs tokens or account
+identifiers, and never writes backup contents to logs. Backups are mode `0600` in
+a `0700` directory.
 
 ## Profiles and isolated homes
 
@@ -102,7 +109,7 @@ values) require explicit confirmation before saving in the settings editor.
 
 The plugin logs no tokens, account identifiers, credential backup contents, or raw
 login identity. Doctor reports and settings views contain only validation reasons,
-paths, and URLs. Profile credentials stay owned by `agy` and scoped by `$HOME`.
+paths, and URLs. Profile credentials stay owned by `agy` and isolated per profile.
 
 ## Dashboard, quota, login, and bench workflow
 
@@ -129,12 +136,12 @@ status, profiles, quota, settings, doctor, migrate.
   removed and preserved keys; refuses on invalid JSON and never writes the project
   file.
 
-Login runs in a single stage under the profile environment using
-`agy login --no-browser`. Auxiliary connections (`title`, `generate`, and
-fallback/override `compaction`) pass `--cli_dir_name aux` so they share that
-single primary login while isolating deny-all settings under
-`<profile home>/.gemini/antigravity-cli/aux/settings.json` (no second
-`aux-home` sign-in is required). Re-running Login on an already-signed-in
+Login runs in a single stage under the profile login environment
+(`HOME=<profile home>`, file-token storage pinned) using `agy login --no-browser`.
+Auxiliary connections (`title`, `generate`, and fallback/override `compaction`)
+pass `--cli_dir_name aux` so they share that single primary login while isolating
+deny-all settings under `<profile home>/.gemini/antigravity-cli/aux/settings.json`
+(no second `aux-home` sign-in is required). Re-running Login on an already-signed-in
 profile prompts to overwrite existing credentials without deleting them first;
 cancelling leaves the existing login intact. Login uses bounded output capture,
 sign-in URL extraction, pasted-code completion, and `agy login --status`
@@ -177,9 +184,12 @@ margin.
 - Auxiliary `title`, `compaction`, and `generate` requests run in isolated agy ACP
   sessions per function, execute no tools, and fail locally without provider or
   profile fallback when `acp_aux_requests` is `skip`.
-- **S8 result:** `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true` is pinned in the
-  non-default-HOME profile environment only (verified file-path token storage with
-  a desktop keyring present). Default-HOME sessions are unchanged.
+- **S8 and P-20261230-02 result:** `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true` is
+  pinned for every non-builtin profile login and ACP runtime environment (verified
+  file-path token storage with a desktop keyring present). Named-profile ACP
+  runtime children keep the real `HOME` and isolate via
+  `--gemini-dir <profile.home>/.gemini`; login/quota commands keep
+  `HOME=<profile home>`. Builtin `default` sessions are unchanged.
 - Plugin reloads (host reconciliation) never strand an in-flight turn: the aisdk
   fetch resolves through a process-wide active-router indirection, so closures
   captured by an earlier plugin generation delegate to the newest router, and
@@ -251,13 +261,36 @@ log sink for hook errors or silent hooks; doctor reports the strict posture
 shim heartbeat counters. Residual gap: shell commands that redirect into media
 paths bypass the path-argument deny rule. The shim never logs payload contents.
 
-## Tool exposure bridge (Phase A)
+## Tool exposure bridge and Mode A native subagent guard
 
 `acp_tool_expose` (default off) injects a local `opencode-tools` stdio MCP
-aggregator into agy's MCP resolution, and `acp_tool_expose_allowlist` gates
-which canary capabilities it serves (currently `gamepad-list`). The bridge
-never forwards OpenCode tool definitions into agy, and generic in-session
-execution of OpenCode tools stays parked on upstream
+aggregator into agy's MCP resolution, and `acp_tool_expose_allowlist` selects
+which OpenCode tools and local capabilities it serves. When the bridge is active
+and `subagent` is exposed (Mode A), the plugin provisions the shared
+`policy-enforcer` agy hook bundle under the profile's persistent gemini root and
+a per-root state file under
+`<gemini root>/antigravity-cli/plugin_data/policy-enforcer/state.json` (mode
+`0600`).
+
+- `acp_native_subagent_guard` (boolean, default `true`) denies agy's native
+  `invoke_subagent` in every Mode A conversation (including bridged child and
+  shadow conversations). Mode B, when no `subagent` bridge is active, is always
+  pass-through.
+- `acp_native_subagent_allowlist` (string[] of OpenCode session IDs, default
+  `[]`) permits native `invoke_subagent` only for the conversation mapped to a
+  listed OpenCode session; the exemption is never inherited by bridged child or
+  shadow conversations.
+- The deny reason names both config keys and the mapped OpenCode session id and
+  directs the model to
+  `call_mcp_tool(ServerName="opencode-tools", ToolName="subagent", Arguments={ agent, description, prompt, sessionID? })`.
+- The hook fails open with `{}` on missing/corrupt state or hook error and logs
+  one synchronous JSON line to the bounded
+  `<gemini root>/antigravity-cli/plugin_data/policy-enforcer/policy.log`.
+  Separate agy hook bundles are evaluated lexicographically (`deid-adapter`
+  before `policy-enforcer`); deny always wins.
+
+The bridge never forwards OpenCode tool definitions into agy, and generic
+in-session execution of OpenCode tools stays parked on upstream
 `anomalyco/opencode#47541` and `#71839`.
 
 ## npm name caveat

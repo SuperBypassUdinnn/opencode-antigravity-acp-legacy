@@ -1,7 +1,7 @@
 # Antigravity ACP API Specification
 
 **Version:** 3.0.0  
-**Last Updated:** 2026-12-21  
+**Last Updated:** 2026-12-30
 **Status:** ACP-only reference. The plugin delegates all inference to Google's
 official `agy` binary over the Agent Client Protocol (ACP) and performs zero
 direct requests to Google endpoints.
@@ -83,12 +83,14 @@ still apply.
 | `acp_permission_fallback` | `"deny" \| "allow"` | `"deny"` | Default permission decision (risky when `allow`). |
 | `acp_auto_approve` | boolean | `false` | Opt-in tool execution (risky when true). |
 | `acp_mcp_scope` | `"managed" \| "isolated" \| "inherit" \| "custom"` | `"managed"` | agy Gemini root scope. |
-| `acp_gemini_dir` | string | `""` | Gemini root for `custom` scope; never credential isolation. |
+| `acp_gemini_dir` | string | `""` | Gemini root for `custom` scope. On agy 1.6.4 with file-token storage pinned, `--gemini-dir` redirects credential lookup as well as state; login/quota commands still use the profile HOME. |
 | `acp_mcp_include` | string[] | `[]` | Mirrored MCP servers to include. |
 | `acp_mcp_exclude` | string[] | `[]` | Mirrored MCP servers to exclude (wins over include). |
 | `acp_max_concurrent_children` | integer >= 1 | `4` | Cap on concurrent `agy acp` children. |
 | `acp_thought_level` | `"low" \| "medium" \| "high" \| "xhigh"` | unset | Per-turn reasoning effort override. |
 | `acp_tool_narration` | `"summary" \| "full" \| "off"` | `"summary"` | Tool narration fallback. |
+| `acp_native_subagent_guard` | boolean | `true` | Deny agy native `invoke_subagent` via the policy-enforcer PreToolUse hook while Mode A is active; Mode B is pass-through. |
+| `acp_native_subagent_allowlist` | string[] | `[]` | OpenCode session IDs exempt from the Mode A native subagent guard; applies only to the conversation mapped to the listed session, never inherited by child/shadow conversations. |
 | `debug` | boolean | `false` | Debug logging to plugin-owned state. |
 
 ## Tool display
@@ -100,13 +102,38 @@ narration (`summary` one line per call, `full` per status change, `off` none).
 The mapping table affects display only and never forwards OpenCode tool
 definitions into agy.
 
+## Mode A native subagent guard
+
+When the tool-exposure bridge is active and `subagent` is exposed (Mode A), the
+plugin provisions the shared `policy-enforcer` agy hook bundle and writes atomic
+per-gemini-root state at
+`<gemini root>/antigravity-cli/plugin_data/policy-enforcer/state.json` (mode
+`0600`). The hook denies native `invoke_subagent` (`self` and writer roles) in
+every Mode A conversation, including bridged child and shadow conversations,
+with a reason that names `acp_native_subagent_allowlist`,
+`acp_native_subagent_guard`, and the mapped OpenCode session ID, and directs the
+model to
+`call_mcp_tool(ServerName="opencode-tools", ToolName="subagent", Arguments={ agent, description, prompt, sessionID? })`.
+`acp_native_subagent_allowlist` exempts only the conversation mapped to a listed
+OpenCode session and is never inherited by bridged children. Mode B, other
+tools, and `acp_native_subagent_guard: false` pass through with `{}`. Missing or
+corrupt state and hook errors fail open with `{}` and log synchronously to the
+size-capped `policy.log` beside the state file. Separate agy bundles execute in
+lexicographic order (`deid-adapter` before `policy-enforcer`) and a deny always
+wins.
+
 ## Profiles
 
 The built-in `default` profile uses the real `$HOME` and cannot be deleted.
 Named profiles use plugin-managed isolated directories or validated custom
-absolute paths. Each profile runs `agy` with its own `HOME`; credentials are
-owned by `agy` and scoped by `$HOME`. `--gemini-dir`, `XDG_CONFIG_HOME`,
-`GEMINI_HOME`, and `acp_gemini_dir` do not isolate credentials.
+absolute paths, with credentials, conversations, and plugin state under
+`<profile home>/.gemini`. Auth/login/quota commands run with
+`HOME=<profile home>` and pinned file-token storage. ACP runtime children keep
+the real user `HOME` so `~` and shared caches resolve normally, pin
+`AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true`, and pass
+`--gemini-dir <profile home>/.gemini` (on agy 1.6.4 this redirects credential
+lookup as well as state). An explicit `acp_gemini_dir` wins; the builtin
+`default` keeps its configured scope and OS keyring login.
 
 ## Notices and benching
 

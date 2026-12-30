@@ -27,7 +27,7 @@ confirmation before saving in the settings editor.
 | `acp_permission_fallback` | `"deny"` | acp-config | turn | verified | 1.6.0 | both | risky | Default permission decision when the ACP transport cannot determine the user's intent: deny blocks, allow proceeds. Risky when allow. |
 | `acp_auto_approve` | `false` | spawn-flag | spawn | verified | 1.6.0 | both | risky | Opt-in tool execution for the ACP transport: agy is spawned with --dangerously-skip-permissions. Risky when true. |
 | `acp_mcp_scope` | `"managed"` | spawn-flag | spawn | verified | 1.6.0 | both | - | Scope of the agy child's Gemini root: managed (persistent shared directory), isolated (temporary per connection), inherit (the user's own root), or custom (acp_gemini_dir). |
-| `acp_gemini_dir` | `""` | spawn-flag | spawn | verified | 1.6.0 | both | - | Gemini/agy settings directory used when acp_mcp_scope is custom, passed to agy acp --gemini-dir unchanged. Never credential isolation. |
+| `acp_gemini_dir` | `""` | spawn-flag | spawn | verified | 1.6.0 | both | - | Gemini/agy settings directory used when acp_mcp_scope is custom, passed to agy acp --gemini-dir unchanged. On agy 1.6.4 with file-token storage pinned, --gemini-dir redirects credential lookup as well as state, isolating named profiles without rewriting HOME; login/quota commands still use the profile HOME. |
 | `acp_mcp_include` | `[]` | spawn-flag | spawn | verified | 1.6.0 | both | - | MCP server names included when mirroring OpenCode MCP servers into agy sessions. An empty list includes every enabled server. |
 | `acp_mcp_exclude` | `[]` | spawn-flag | spawn | verified | 1.6.0 | both | - | MCP server names excluded from the mirrored catalog. Exclude always wins over include. |
 | `acp_max_concurrent_children` | `4` | spawn-flag | spawn | verified | 1.6.0 | both | - | Maximum concurrent agy acp child processes across all host locations. Requests beyond the cap wait FIFO; they are never failed fast. |
@@ -39,24 +39,13 @@ confirmation before saving in the settings editor.
 | `acp_deid_strict_deny_tools` | `[]` | acp-config | turn | verified | 1.6.3 | both | - | Strict-mode force-deny list (deid): agy built-in or MCP tool names always denied in strict mode, added on top of the built-in exfil rules. Built-in rules cannot be disabled. Baked into the shim env at provisioning. |
 | `acp_tool_expose` | `false` | acp-config | turn | verified | 1.6.3 | both | - | Opt-in bridge of allowlisted OpenCode-owned tools and capabilities as MCP tools for agy. Default off; empty allowlist exposes nothing. Entries support exact names, <namespace>:* wildcards, and presets (preset:coding, preset:gui, preset:v1); a non-overridable built-in denylist always blocks core built-in and loop tools. Calls are permission-gated through the existing gateway. Auxiliary sessions never see bridged tools. |
 | `acp_tool_expose_allowlist` | `[]` | acp-config | turn | verified | 1.6.3 | both | - | Allowlist of OpenCode-owned tool and capability entries bridged as MCP tools for agy when acp_tool_expose is on. Supports exact tool ids/names, <namespace>:* wildcards, and presets (preset:coding, preset:gui, preset:v1). A non-overridable built-in denylist always blocks core built-in and loop tools (read, write, edit, patch, shell, grep, glob, question, todowrite, execute, file_diff, cancel). Empty allowlist exposes nothing; uninstalled entries are ignored silently. Calls are permission-gated through the existing gateway. Auxiliary sessions never see bridged tools. |
+| `acp_native_subagent_guard` | `true` | acp-config | turn | verified | 1.6.4 | both | - | Deny agy native invoke_subagent through the policy-enforcer PreToolUse hook while Mode A is active (acp_tool_expose on and OpenCode subagent bridged). Default true; set false to disable the guard. Mode B is always pass-through. |
+| `acp_native_subagent_allowlist` | `[]` | acp-config | turn | verified | 1.6.4 | both | - | OpenCode session IDs permitted to call agy native invoke_subagent in Mode A despite acp_native_subagent_guard. The exemption applies only to the conversation mapped to the listed OpenCode session and is never inherited by bridged child or shadow conversations. |
 | `acp_subagent_shadow_sessions` | `true` | acp-config | turn | verified | 1.6.4 | both | - | Mirror agy invoke_subagent tool calls into read-only shadow OpenCode child sessions (metadata source subagent) and correlate the child conversation id and final report through the provisioned subagent-reporter hook bundle. Set false to disable shadow sessions and reporter provisioning. |
 | `acp_revert_checkpoints` | `5` | acp-config | turn | verified | 1.6.4 | both | - | Maximum frozen user-turn agy session checkpoints retained per primary session via proactive session/fork so reverts keep full context occupancy without replayFresh. Set 0 to disable proactive checkpointing and rely on replayFresh only. |
 | `acp_revert_max_forks_per_process` | `24` | acp-config | turn | verified | 1.6.4 | both | - | Recycle the idle primary agy acp child once this many proactive session/fork calls have been issued on that process, bounding agy 1.6.4 SQLite FD and RSS retention across forks. |
 | `acp_revert_prune_on_recycle` | `false` | acp-config | turn | verified | 1.6.4 | both | - | Opt-in cleanup: after closing or recycling the idle primary agy child, unlink conversation .db/-wal/-shm files for expired or abandoned revert checkpoints. Fail-open; disabled by default to stay strictly inside ACP RPC boundaries. |
 | `debug` | `false` | dashboard | dashboard | verified | 1.6.0 | both | - | Enable debug logging to plugin-owned state. No secrets are logged. |
-
-## Tool exposure bridge requirements
-
-Generic OpenCode tool bridging (`acp_tool_expose: true` with OpenCode tool ids,
-`<namespace>:*` wildcards, or presets such as `preset:coding`, `preset:gui`, or
-`preset:v1`) requires a host exposing `ctx.session.tool.{execute,definitions}`.
-On hosts lacking that surface, the plugin starts no loopback HTTP bridge, fails
-closed to local capabilities only (such as explicit `gamepad-list`), and
-reports the status in Doctor (`expose.hostToolExecuteSupported`, `presets`, and
-`expose.diagnostic`). When the loopback bridge is active on a primary session,
-the ACP hop for allowlisted non-denylisted `opencode-tools` calls is auto-allowed
-so OpenCode's `permission.assert(...)` inside `ctx.session.tool.execute` acts
-as the single interactive permission gate.
 
 ## Obsolete keys
 Every native key removed in v2 is obsolete: account rotation and selection,

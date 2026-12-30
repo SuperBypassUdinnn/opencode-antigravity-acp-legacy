@@ -17,8 +17,11 @@ binary is meant.
 **Antigravity**: Google's product surface that `agy` signs in to. _Avoid_ using
 it for the binary or for this plugin.
 
-**Profile**: A named account scope with its own `$HOME`, credentials, and
-isolated `agy acp` children. _Avoid_ "account" for the profile concept.
+**Profile**: A named account scope with its own home directory owning isolated
+credentials and state under `.gemini`, plus isolated `agy acp` children. ACP
+runtime children keep the real user `HOME` for child shells and isolate via
+`--gemini-dir <profile home>/.gemini`; login/quota commands run with
+`HOME=<profile home>`. _Avoid_ "account" for the profile concept.
 
 **Bench**: A persisted health state that blocks a profile from serving
 requests until an explicit `retry after review`. _Avoid_ "ban" or "disable".
@@ -75,5 +78,25 @@ OpenCode's MCP catalog at the aggregator over stdio with
 `ACP_TOOL_EXPOSE_ALLOWLIST` baked into the server environment.
 
 **Tool exposure**: The opt-in MCP-tool bridge (`acp_tool_expose` /
-`acp_tool_expose_allowlist`) surfacing plugin capabilities as MCP tools;
-default off, empty allowlist exposes nothing.
+`acp_tool_expose_allowlist`) surfacing OpenCode tools and plugin capabilities as
+MCP tools; default off, empty allowlist exposes nothing.
+
+**Mode A**: The dynamic overlay state when the tool-exposure bridge is active
+and OpenCode's `subagent` tool is exposed; subagent work routes through
+`call_mcp_tool` on `opencode-tools` and the native subagent guard is active.
+_Avoid_ using "exposed mode" for it.
+
+**Mode B**: The default overlay state when the bridge is inactive or `subagent`
+is not exposed; native `invoke_subagent` is permitted for bounded read-only use
+and the native subagent guard is pass-through.
+
+**Policy enforcer**: The shared agy hook bundle under
+`<geminiRoot>/config/plugins/policy-enforcer/` plus plugin-written per-gemini-root
+state and log (`antigravity-cli/plugin_data/policy-enforcer/`), evaluating
+deterministic `PreToolUse` policy; currently the Mode A native subagent guard.
+
+**Native subagent guard**: The policy-enforcer rule controlled by
+`acp_native_subagent_guard` and `acp_native_subagent_allowlist` that denies agy
+native `invoke_subagent` in every Mode A conversation with remediation to the
+bridged `opencode-tools` `subagent` tool, except for an allowlisted mapped
+conversation (never inherited by children).

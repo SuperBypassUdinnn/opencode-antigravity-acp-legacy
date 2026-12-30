@@ -109,7 +109,7 @@
     "acp_gemini_dir": {
       "default": "",
       "type": "string",
-      "description": "Gemini/agy settings directory used when acp_mcp_scope is custom, passed to agy acp --gemini-dir unchanged. Never credential isolation."
+      "description": "Gemini/agy settings directory used when acp_mcp_scope is custom, passed to agy acp --gemini-dir unchanged. On agy 1.6.4 with file-token storage pinned, --gemini-dir redirects credential lookup as well as state, isolating named profiles without rewriting HOME; login/quota commands still use the profile HOME."
     },
     "acp_mcp_include": {
       "default": [],
@@ -216,6 +216,19 @@
         "type": "string"
       },
       "description": "Allowlist of OpenCode-owned tool and capability entries bridged as MCP tools for agy when acp_tool_expose is on. Supports exact tool ids/names, <namespace>:* wildcards, and presets (preset:coding, preset:gui, preset:v1). A non-overridable built-in denylist always blocks core built-in and loop tools (read, write, edit, patch, shell, grep, glob, question, todowrite, execute, file_diff, cancel). Empty allowlist exposes nothing; uninstalled entries are ignored silently. Calls are permission-gated through the existing gateway. Auxiliary sessions never see bridged tools."
+    },
+    "acp_native_subagent_guard": {
+      "default": true,
+      "type": "boolean",
+      "description": "Deny agy native invoke_subagent through the policy-enforcer PreToolUse hook while Mode A is active (acp_tool_expose on and OpenCode subagent bridged). Default true; set false to disable the guard. Mode B is always pass-through."
+    },
+    "acp_native_subagent_allowlist": {
+      "default": [],
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "OpenCode session IDs permitted to call agy native invoke_subagent in Mode A despite acp_native_subagent_guard. The exemption applies only to the conversation mapped to the listed OpenCode session and is never inherited by bridged child or shadow conversations."
     },
     "acp_subagent_shadow_sessions": {
       "default": true,

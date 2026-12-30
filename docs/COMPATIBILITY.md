@@ -10,7 +10,7 @@ the known limits and remote/server deployment posture.
 | Component | Version | How measured |
 | --- | --- | --- |
 | OpenCode CLI / server | `v2.6.6` | `opencode --version` |
-| agy | `1.6.0` | `agy --version` |
+| agy | `1.6.4` | `agy --version` (P-20261230 spikes) |
 | OpenCode plugin host | `@opencode/plugin ^2.1.2` | package.json dependency |
 | Zod | `^4.6.7` | package.json dependency |
 
@@ -107,7 +107,16 @@ and the configured narration value so operators can see which is active.
   local capabilities (such as `gamepad-list`) eligible. Auxiliary sessions
   always receive `[]` MCP servers (`mcp(*)` in the aux deny list) and the
   bridge rejects `isAux: true` calls with 403. An unavailable daemon or bridge
-  peer fails closed as an MCP error rather than hanging a turn.
+  peer fails closed as an MCP error rather than hanging a turn. In Mode A the
+  policy-enforcer `PreToolUse` hook denies agy native `invoke_subagent` by
+  default (`acp_native_subagent_guard: true`, per-conversation
+  `acp_native_subagent_allowlist` exemptions) and fails open with `{}` and a
+  bounded `policy.log` entry on missing/corrupt state.
+- Named-profile ACP runtime children keep the real user `HOME` so shell `~` and
+  shared caches resolve normally; credential isolation relies on
+  `--gemini-dir <profile.home>/.gemini` with
+  `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true`, verified on agy 1.6.4. Login, status,
+  and quota commands keep `HOME=<profile home>`.
 - The npm package name `opencode-antigravity-acp` is taken by an unrelated
   plugin; any future publish uses a scoped name decided at Task 16, and the two
   plugins must not be installed together.

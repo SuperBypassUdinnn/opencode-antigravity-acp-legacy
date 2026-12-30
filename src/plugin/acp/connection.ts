@@ -45,9 +45,9 @@ export interface AcpConnectionOptions {
   geminiDir?: string
   cliDirName?: string
   disableTelemetry: boolean
-  // The fully-built child environment (e.g. a profile-specific spawn env with
-  // HOME set and credential variables stripped). Used as-is; real HOME is never
-  // merged back in. AGY_CLI_DISABLE_AUTO_UPDATE is always added.
+  // The fully-built child environment (e.g. a profile-specific runtime spawn
+  // env with real HOME/cache paths retained and S1 credential variables
+  // stripped). Used as-is; AGY_CLI_DISABLE_AUTO_UPDATE is always added.
   env?: NodeJS.ProcessEnv
   onDiagnostic?: (level: "warn" | "debug", message: string, fields?: Record<string, unknown>) => void
   spawnProcess?: SpawnAcpProcess

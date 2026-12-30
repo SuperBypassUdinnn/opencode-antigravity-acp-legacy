@@ -47,7 +47,7 @@ import { ProfileRequestRouter } from "./plugin/profiles/router"
 import { ProfileRuntimeManager } from "./plugin/profiles/runtime-manager"
 import { ProfileService, type ProfileInfo } from "./plugin/profiles/service"
 import { createSessionProfileStore } from "./plugin/profiles/store"
-import { buildProfileEnvironment, S1_BLOCKED_ENV_VARIABLES } from "./plugin/profiles/dotfiles"
+import { buildProfileRuntimeEnvironment, S1_BLOCKED_ENV_VARIABLES } from "./plugin/profiles/dotfiles"
 import { createProfileHealthStore, ProfileHealthService } from "./plugin/profiles/health"
 import { runCommand } from "./plugin/profiles/command-runner"
 import { QuotaService } from "./plugin/profiles/quota"
@@ -254,6 +254,7 @@ export const AntigravityV2Plugin = Plugin.define({
       }
     }
     let exposedToolIds = new Set<string>()
+    let nativeSubagentBridged = false
     const refreshExposedTools = async (): Promise<string[] | undefined> => {
       if (bridgeServer === undefined || sessionToolAPI === undefined) return undefined
       try {
@@ -269,8 +270,12 @@ export const AntigravityV2Plugin = Plugin.define({
           seen.add(adapter.toolName)
         }
         exposedToolIds = seen
+        nativeSubagentBridged = seen.has("subagent")
+        manager?.setNativeSubagentBridged(nativeSubagentBridged)
         return ids
       } catch (error) {
+        nativeSubagentBridged = false
+        manager?.setNativeSubagentBridged(false)
         onDiagnostic("warn", "ACP: failed to refresh exposed tool definitions; keeping Mode B overlay", {
           error: error instanceof Error ? error.name : String(error),
         })
@@ -457,12 +462,20 @@ export const AntigravityV2Plugin = Plugin.define({
       mcp: acpMcp,
       forms: acpFormGateway,
       onDiagnostic,
-      buildProfileEnvironment,
+      buildProfileRuntimeEnvironment,
       baseEnv: process.env,
       blockedVariables: S1_BLOCKED_ENV_VARIABLES,
       provisionSubagentReporter: subagentShadowEnabled && shadowSessionApi !== undefined,
+      policyEnforcer: {
+        enabled: bridgeServer !== undefined,
+        provisionHook: true,
+        guardEnabled: acpConfig.acp_native_subagent_guard !== false,
+        allowlist: acpConfig.acp_native_subagent_allowlist ?? [],
+        subagentBridged: nativeSubagentBridged,
+      },
       healthStore,
     })
+    manager.setNativeSubagentBridged(nativeSubagentBridged)
     // The manager resolves session -> profile -> persistent gemini root, so it
     // backs the shadow bridge's events lookups from here on.
     const activeManager = manager

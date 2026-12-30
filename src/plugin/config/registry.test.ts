@@ -39,6 +39,8 @@ const REGISTRY_KEYS = [
   "acp_deid_strict_deny_tools",
   "acp_tool_expose",
   "acp_tool_expose_allowlist",
+  "acp_native_subagent_guard",
+  "acp_native_subagent_allowlist",
   "acp_subagent_shadow_sessions",
   "acp_revert_checkpoints",
   "acp_revert_max_forks_per_process",
@@ -100,9 +102,9 @@ const schemaPath = new URL("../../../assets/antigravity.schema.json", import.met
 const docsPath = new URL("../../../docs/SETTINGS.md", import.meta.url);
 
 describe("setting registry key count and coverage", () => {
-  it("has exactly 30 verified v2 keys with unique names", () => {
-    expect(SETTINGS).toHaveLength(30);
-    expect(new Set(SETTINGS.map((def) => def.key)).size).toBe(30);
+  it("has exactly 32 verified v2 keys with unique names", () => {
+    expect(SETTINGS).toHaveLength(32);
+    expect(new Set(SETTINGS.map((def) => def.key)).size).toBe(32);
     for (const def of SETTINGS) {
       expect(def.status).toBe("verified");
     }
@@ -151,6 +153,8 @@ describe("setting defaults", () => {
     expect(DEFAULT_CONFIG.acp_deid_strict_deny_tools).toEqual([]);
     expect(DEFAULT_CONFIG.acp_tool_expose).toBe(false);
     expect(DEFAULT_CONFIG.acp_tool_expose_allowlist).toEqual([]);
+    expect(DEFAULT_CONFIG.acp_native_subagent_guard).toBe(true);
+    expect(DEFAULT_CONFIG.acp_native_subagent_allowlist).toEqual([]);
     expect(DEFAULT_CONFIG.acp_aux_requests).toBe("agy");
     expect(DEFAULT_CONFIG.acp_compaction_strategy).toBe("in-place");
     expect(DEFAULT_CONFIG).not.toHaveProperty("acp_auto_compact_override");
@@ -340,6 +344,33 @@ describe("acp_tool_expose settings", () => {
     });
     expect(parsed.acp_tool_expose).toBe(true);
     expect(parsed.acp_tool_expose_allowlist).toEqual(["read", "write"]);
+  });
+});
+
+describe("acp_native_subagent_guard settings", () => {
+  it("defaults acp_native_subagent_guard to true and acp_native_subagent_allowlist to []", () => {
+    const parsed = AntigravityConfigSchema.parse({});
+    expect(parsed.acp_native_subagent_guard).toBe(true);
+    expect(parsed.acp_native_subagent_allowlist).toEqual([]);
+  });
+  it("rejects non-boolean guard and non-string-list allowlist values", () => {
+    expect(() =>
+      AntigravityConfigSchema.parse({ acp_native_subagent_guard: "yes" as unknown as boolean }),
+    ).toThrow();
+    expect(() =>
+      AntigravityConfigSchema.parse({ acp_native_subagent_allowlist: "ses_1" as unknown as string[] }),
+    ).toThrow();
+    expect(() =>
+      AntigravityConfigSchema.parse({ acp_native_subagent_allowlist: [1] as unknown as string[] }),
+    ).toThrow();
+  });
+  it("accepts explicit guard false and allowlisted session ids", () => {
+    const parsed = AntigravityConfigSchema.parse({
+      acp_native_subagent_guard: false,
+      acp_native_subagent_allowlist: ["ses_1", "ses_2"],
+    });
+    expect(parsed.acp_native_subagent_guard).toBe(false);
+    expect(parsed.acp_native_subagent_allowlist).toEqual(["ses_1", "ses_2"]);
   });
 });
 

@@ -58,6 +58,8 @@ const acpConfigMock = {
   acp_tool_narration: "summary",
   acp_tool_expose: false,
   acp_tool_expose_allowlist: [] as string[],
+  acp_native_subagent_guard: true,
+  acp_native_subagent_allowlist: [] as string[],
   acp_thought_level: undefined,
   default_profile: "default",
   profiles: {},
@@ -111,6 +113,7 @@ vi.mock("./plugin/profiles/runtime-manager", () => ({
     }))
     this.hasLiveRuntime = vi.fn(() => false)
     this.hasLiveTurn = vi.fn(() => false)
+    this.setNativeSubagentBridged = vi.fn()
     this.dispose = vi.fn(async () => undefined)
   }),
 }))
@@ -602,7 +605,14 @@ describe("AntigravityV2Plugin ACP-only setup", () => {
       ]
 
       const adapter = await host()
-      const opts = (vi.mocked(ProfileRuntimeManager).mock.calls[0]?.[0] as {
+      const managerArgs = vi.mocked(ProfileRuntimeManager).mock.calls[0]?.[0] as {
+        policyEnforcer?: {
+          enabled?: boolean
+          provisionHook?: boolean
+          guardEnabled?: boolean
+          allowlist?: string[]
+          subagentBridged?: boolean
+        }
         transportConfig?: {
           toolExposure?: {
             enabled: boolean
@@ -613,7 +623,18 @@ describe("AntigravityV2Plugin ACP-only setup", () => {
           }
           toolParts?: unknown
         }
-      })?.transportConfig
+      }
+      const opts = managerArgs?.transportConfig
+      expect(managerArgs?.policyEnforcer).toMatchObject({
+        enabled: true,
+        provisionHook: true,
+        guardEnabled: true,
+        allowlist: [],
+        subagentBridged: true,
+      })
+      const managerInstance = vi.mocked(ProfileRuntimeManager).mock.results.at(-1)?.value as {
+        setNativeSubagentBridged: ReturnType<typeof vi.fn>
+      }
 
       const exposure = opts?.toolExposure
       expect(exposure?.enabled).toBe(true)
@@ -643,6 +664,7 @@ describe("AntigravityV2Plugin ACP-only setup", () => {
       const overlayText = event.system.map((part) => part.text ?? "").join("\n")
       expect(overlayText).toContain('ServerName="opencode-tools"')
       expect(overlayText).toContain("Exposed opencode-tools: subagent, worktree_status.")
+      expect(managerInstance.setNativeSubagentBridged).toHaveBeenCalledWith(true)
 
       // Verify duplicate-card suppression is wired via bridgedTools on toolParts.
       const toolParts = opts?.toolParts as {
@@ -672,6 +694,33 @@ describe("AntigravityV2Plugin ACP-only setup", () => {
     }
   })
 
+  it("passes acp_native_subagent_guard and acp_native_subagent_allowlist through to ProfileRuntimeManager", async () => {
+    const prevGuard = acpConfigMock.acp_native_subagent_guard
+    const prevAllowlist = acpConfigMock.acp_native_subagent_allowlist
+    acpConfigMock.acp_native_subagent_guard = false
+    acpConfigMock.acp_native_subagent_allowlist = ["ses_allowed"]
+    try {
+      await host()
+      const managerArgs = vi.mocked(ProfileRuntimeManager).mock.calls[0]?.[0] as {
+        policyEnforcer?: {
+          enabled?: boolean
+          guardEnabled?: boolean
+          allowlist?: string[]
+          subagentBridged?: boolean
+        }
+      }
+      expect(managerArgs?.policyEnforcer).toMatchObject({
+        enabled: false,
+        guardEnabled: false,
+        allowlist: ["ses_allowed"],
+        subagentBridged: false,
+      })
+    } finally {
+      acpConfigMock.acp_native_subagent_guard = prevGuard
+      acpConfigMock.acp_native_subagent_allowlist = prevAllowlist
+    }
+  })
+
   it("starts no HTTP bridge server and falls back to Mode B overlay on stock OpenCode hosts without ctx.session.tool", async () => {
     const prevExpose = acpConfigMock.acp_tool_expose
     const prevAllowlist = acpConfigMock.acp_tool_expose_allowlist
@@ -679,7 +728,8 @@ describe("AntigravityV2Plugin ACP-only setup", () => {
     acpConfigMock.acp_tool_expose_allowlist = ["preset:v1"]
     try {
       await host()
-      const opts = (vi.mocked(ProfileRuntimeManager).mock.calls[0]?.[0] as {
+      const managerArgs = vi.mocked(ProfileRuntimeManager).mock.calls[0]?.[0] as {
+        policyEnforcer?: { enabled?: boolean }
         transportConfig?: {
           toolExposure?: {
             enabled: boolean
@@ -689,7 +739,9 @@ describe("AntigravityV2Plugin ACP-only setup", () => {
             isToolPermitted?: (toolName: string) => boolean
           }
         }
-      })?.transportConfig
+      }
+      expect(managerArgs?.policyEnforcer?.enabled).toBe(false)
+      const opts = managerArgs?.transportConfig
 
       expect(opts?.toolExposure?.bridgeUrl).toBeUndefined()
       expect(opts?.toolExposure?.bridgeToken).toBeUndefined()

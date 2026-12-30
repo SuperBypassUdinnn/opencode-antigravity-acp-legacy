@@ -1,19 +1,22 @@
-// Purpose: Per-profile ACP runtime management creating one lazy ProfileStack (transport + runtime) per profile with a profile-specific child env.
-// Data & Logic Flow: getStack and getStackForModel return the lazy per-profile stack and strip any inherited AGY_CLI_AUTO_COMPACT_OVERRIDE from the stack spawn env.
+// Purpose: Per-profile ACP runtime management creating one lazy ProfileStack (transport + runtime) per profile with a profile-specific child env and isolated gemini root.
+// Data & Logic Flow: getStack and getStackForModel return the lazy per-profile stack, strip any inherited AGY_CLI_AUTO_COMPACT_OVERRIDE, keep the real HOME with cache paths, and point named profiles at --gemini-dir <profile.home>/.gemini.
 // Key Components: ProfileRuntimeManager, ProfileStack, ProfileRuntimeManagerOptions, getStack, getStackForModel, createStack
 
 /**
  * Per-profile ACP runtime management.
  *
  * Each named profile owns one lazy `ProfileStack` (an `AcpTransport` plus its
- * `AcpRuntime`) backed by a profile-specific child environment (`HOME` set to
- * the profile home, credential variables stripped) and a namespaced session
- * store (`acp/session/<profile-id>/`). Host gateways and the global child
- * registry are shared across stacks so `acp_max_concurrent_children` remains a
- * single process-wide concurrency boundary. Stacks are created lazily on first
- * use and the agy child is only spawned on the first turn of a profile.
+ * `AcpRuntime`) backed by a profile-specific child environment that keeps the
+ * real user HOME/caches while stripping S1 credential variables, an isolated
+ * gemini root (`--gemini-dir <profile.home>/.gemini`, file-token storage
+ * pinned), and a namespaced session store (`acp/session/<profile-id>/`). Host
+ * gateways and the global child registry are shared across stacks so
+ * `acp_max_concurrent_children` remains a single process-wide concurrency
+ * boundary. Stacks are created lazily on first use and the agy child is only
+ * spawned on the first turn of a profile.
  */
 
+import { existsSync } from "node:fs"
 import { join } from "node:path"
 import type { AcpTransportConfig } from "../acp/transport"
 import { AcpTransport } from "../acp/transport"
@@ -34,9 +37,11 @@ import {
   resolveSubagentGeminiRoot,
   subagentReporterPaths,
 } from "../acp/host/subagent-reporter-provision"
+import { PolicyEnforcerController } from "../policy-enforcer/controller"
+import { provisionPolicyEnforcer } from "../policy-enforcer/provision"
 import { resolvePluginPaths } from "../paths"
 import { createSessionProfileStore, type SessionProfileStore } from "./store"
-import { buildProfileEnvironment } from "./dotfiles"
+import { buildProfileRuntimeEnvironment } from "./dotfiles"
 import type { ProfileInfo } from "./service"
 import type { ProfileHealthStore } from "./health"
 import type { AcpNotice } from "../acp/dialect"
@@ -62,13 +67,23 @@ export interface ProfileRuntimeManagerOptions {
   // Persistent health store used to bench a profile when its runtime surfaces
   // a TOS, verification, or license notice.
   healthStore?: ProfileHealthStore
-  buildProfileEnvironment: typeof buildProfileEnvironment
+  buildProfileRuntimeEnvironment: typeof buildProfileRuntimeEnvironment
   baseEnv?: NodeJS.ProcessEnv
   blockedVariables?: readonly string[]
   // When true, each profile stack provisions the agy subagent-reporter hook
   // bundle under its persistent gemini root (option 3b). Provisioning is
   // fail-open: a failure degrades the shadow bridge to ACP-only signals.
   provisionSubagentReporter?: boolean
+  // Shared policy-enforcer hook bundle and per-gemini-root state
+  // (P-20261230-01). Disabled unless enabled is true so tests and Mode B
+  // setups without tool exposure have no policy files or state writes.
+  policyEnforcer?: {
+    enabled?: boolean
+    provisionHook?: boolean
+    guardEnabled?: boolean
+    allowlist?: readonly string[]
+    subagentBridged?: boolean
+  }
 }
 
 /**
@@ -89,11 +104,13 @@ export class ProfileRuntimeManager {
   private readonly mcp: McpCatalog | undefined
   private readonly forms: FormGateway | undefined
   private readonly onDiagnostic: (level: "warn" | "debug", message: string, fields?: Record<string, unknown>) => void
-  private readonly buildProfileEnvironment: typeof buildProfileEnvironment
+  private readonly buildProfileRuntimeEnvironment: typeof buildProfileRuntimeEnvironment
   private readonly baseEnv: NodeJS.ProcessEnv
   private readonly blockedVariables: readonly string[]
   private readonly healthStore: ProfileHealthStore | undefined
   private readonly provisionSubagentReporter: boolean
+  private readonly policyController: PolicyEnforcerController | undefined
+  private readonly provisionPolicyEnforcerHook: boolean
   // Per-profile gemini roots backing the subagent-reporter bundle (option 3b).
   private readonly subagentRoots = new Map<string, string>()
   private disposed = false
@@ -109,11 +126,27 @@ export class ProfileRuntimeManager {
     this.mcp = opts.mcp
     this.forms = opts.forms
     this.onDiagnostic = opts.onDiagnostic ?? (() => {})
-    this.buildProfileEnvironment = opts.buildProfileEnvironment
+    this.buildProfileRuntimeEnvironment = opts.buildProfileRuntimeEnvironment
     this.baseEnv = opts.baseEnv ?? process.env
     this.blockedVariables = opts.blockedVariables ?? []
     this.healthStore = opts.healthStore
     this.provisionSubagentReporter = opts.provisionSubagentReporter ?? false
+    const policyEnforcer = opts.policyEnforcer
+    this.provisionPolicyEnforcerHook = policyEnforcer?.provisionHook !== false
+    this.policyController =
+      policyEnforcer?.enabled === true
+        ? new PolicyEnforcerController({
+            guardEnabled: policyEnforcer.guardEnabled !== false,
+            subagentBridged: policyEnforcer.subagentBridged === true,
+            allowlist: policyEnforcer.allowlist ?? [],
+            onDiagnostic: this.onDiagnostic,
+          })
+        : undefined
+  }
+
+  /** Update Mode A status across every registered policy-enforcer state file. */
+  setNativeSubagentBridged(subagentBridged: boolean): void {
+    this.policyController?.setSubagentBridged(subagentBridged)
   }
 
   getStack(profile: ProfileInfo): ProfileStack {
@@ -239,9 +272,8 @@ export class ProfileRuntimeManager {
   }
 
   private createStack(profile: ProfileInfo): ProfileStack {
-    const spawnEnv = this.buildProfileEnvironment({
+    const spawnEnv = this.buildProfileRuntimeEnvironment({
       baseEnv: this.baseEnv,
-      profileHome: profile.home,
       blockedVariables: this.blockedVariables,
       isDefaultHome: profile.builtin,
     })
@@ -253,20 +285,20 @@ export class ProfileRuntimeManager {
     // Verified per-model windows are stored under per-model keys so concurrent
     // sessions for different models never clobber each other (spec 7.1.1).
     const verifiedWindowStore = createVerifiedWindowStore(this.storage, profile.id)
-    // With agy 1.6.0, --gemini-dir redirects credential lookup too, so a named
-    // profile whose owner logs into its own HOME can never authenticate under
-    // the managed scope (the managed data-dir gemini has no credentials).
-    // Unless acp_gemini_dir is explicitly set (non-empty, explicit config beats
-    // the default derivation), force mcpScope to "inherit" for non-builtin
-    // profiles so the runtime's geminiDir switch yields undefined and agy
-    // resolves state AND credentials under the profile HOME. The builtin
-    // default keeps its configured scope (managed default).
+    // P-20261230-02 success path (spike-verified on agy 1.6.4): named profiles
+    // keep the real HOME for child shells and point --gemini-dir at the
+    // existing profile gemini root, which redirects both state and credential
+    // lookup when file-token storage is pinned. Explicit acp_gemini_dir config
+    // still wins for any profile; the builtin default keeps its configured
+    // scope (managed default).
     const explicitGeminiDir = this.transportConfig.geminiDir.length > 0
     let mcpScope = this.transportConfig.mcpScope
     let geminiDir = this.transportConfig.geminiDir
+    let ensureGeminiDir = this.transportConfig.ensureGeminiDir
     if (!explicitGeminiDir && !profile.builtin) {
-      mcpScope = "inherit"
-      geminiDir = ""
+      mcpScope = "custom"
+      geminiDir = join(profile.home, ".gemini")
+      ensureGeminiDir = true
     }
     // Subagent reporter (option 3b): resolve this profile's persistent gemini
     // root and provision the hook bundle fail-open. A failure (or an
@@ -290,7 +322,40 @@ export class ProfileRuntimeManager {
         }
       }
     }
-    const config: AcpTransportConfig = { ...this.transportConfig, spawnEnv, mcpScope, geminiDir }
+    // Policy-enforcer hook bundle and state (P-20261230-01): provision under
+    // the same persistent gemini root fail-open, and register the root with
+    // the controller only when the directory exists or the runtime will create
+    // it (derived named-profile root or managed scope). An explicit user
+    // acp_gemini_dir that does not exist is left for the transport's strict
+    // missing-directory error instead of being created as a side effect here.
+    if (this.policyController !== undefined && subagentRoot !== undefined) {
+      const rootAvailable =
+        mcpScope === "managed" || ensureGeminiDir === true || existsSync(subagentRoot)
+      if (rootAvailable) {
+        if (this.provisionPolicyEnforcerHook) {
+          try {
+            provisionPolicyEnforcer({ geminiRoot: subagentRoot })
+          } catch (error) {
+            this.onDiagnostic(
+              "debug",
+              "ACP: policy-enforcer hook provisioning failed; native subagent guard degrades to fail-open",
+              {
+                profileID: profile.id,
+                error: error instanceof Error ? error.message : String(error),
+              },
+            )
+          }
+        }
+        this.policyController.registerRoot(profile.id, subagentRoot)
+      }
+    }
+    const config: AcpTransportConfig = {
+      ...this.transportConfig,
+      spawnEnv,
+      mcpScope,
+      geminiDir,
+      ...(ensureGeminiDir !== undefined ? { ensureGeminiDir } : {}),
+    }
     // Deid activation is wired before the transport/runtime are constructed so a
     // provisioning failure fails stack creation with DeidActivationError
     // (spec 4.2 fail-closed). explicitGeminiDir / mcpScope are the same resolved
@@ -351,6 +416,17 @@ export class ProfileRuntimeManager {
       deid: activation?.transformOutbound,
       inboundTransform: activation?.transformInbound,
       postTurn: activation?.postTurn,
+      ...(this.policyController !== undefined
+        ? {
+            onConversationMapped: (conversationId: string, openCodeSessionID: string) => {
+              this.policyController?.recordConversationMapping(
+                profile.id,
+                conversationId,
+                openCodeSessionID,
+              )
+            },
+          }
+        : {}),
       toolExposure: config.toolExposure,
       // Bench this profile when the runtime surfaces a benching notice. The
       // health store persists it so the bench survives restarts and disposal.

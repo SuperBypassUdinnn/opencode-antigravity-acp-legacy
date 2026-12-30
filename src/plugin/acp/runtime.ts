@@ -215,6 +215,11 @@ export interface AcpRuntimeOptions {
   // (e.g. strict-mode deid shim heartbeat watch). Receives the agy session id
   // and a sink emitter for flushing buffered inbound tail updates.
   postTurn?: (sessionId: string, emitUpdate: (update: AcpUpdate) => void) => void
+  // Policy-enforcer state hook (P-20261230-01): invoked whenever an agy
+  // conversation id becomes mapped to an OpenCode session id, before any
+  // prompt dispatch, so the provisioned PreToolUse guard sees the mapping.
+  // Fail-open: a callback failure never fails the turn.
+  onConversationMapped?: (conversationId: string, openCodeSessionID: string) => void
   // Tool exposure resolved from acp_tool_expose / acp_tool_expose_allowlist.
   // When enabled with a non-empty allowlist, a single opencode-tools bridge
   // server is appended to every resolved MCP list. When bridgeUrl and
@@ -438,6 +443,8 @@ export class AcpRuntime {
   private readonly inboundTransform?: (update: AcpUpdate) => AcpUpdate
   // Optional post-turn callback invoked once per dispatched turn completion.
   private readonly postTurn?: (sessionId: string, emitUpdate: (update: AcpUpdate) => void) => void
+  // Optional policy-enforcer mapping callback; invoked before prompt dispatch.
+  private readonly onConversationMapped?: (conversationId: string, openCodeSessionID: string) => void
   // Tool exposure resolved from acp_tool_expose / acp_tool_expose_allowlist.
   private readonly toolExposure?: {
     enabled: boolean
@@ -477,6 +484,7 @@ export class AcpRuntime {
     this.deid = opts.deid
     this.inboundTransform = opts.inboundTransform
     this.postTurn = opts.postTurn
+    this.onConversationMapped = opts.onConversationMapped
     this.toolExposure = opts.toolExposure
   }
 
@@ -1256,7 +1264,7 @@ export class AcpRuntime {
       if (prefixBlocks.length > 0) {
         // Register session routing before replay starts so permission/tool
         // callbacks emitted by agy during replay resolve the OpenCode session.
-        this.agyToOpenCodeSession.set(info.sessionId, input.key.openCodeSessionID)
+        this.recordConversationMapping(info.sessionId, input.key.openCodeSessionID)
         if (!primary) {
           this.auxAgySessionIds.add(info.sessionId)
         }
@@ -1553,7 +1561,7 @@ export class AcpRuntime {
             if (deidTurn.contents.length > 0) {
               // Register session routing before replay starts so permission/tool
               // callbacks emitted by agy during replay resolve the OpenCode session.
-              this.agyToOpenCodeSession.set(sessionId, input.key.openCodeSessionID)
+              this.recordConversationMapping(sessionId, input.key.openCodeSessionID)
               if (!primary) {
                 this.auxAgySessionIds.add(sessionId)
               }
@@ -1664,8 +1672,9 @@ export class AcpRuntime {
       throw this.enrichTurnFailure(err)
     }
     // Record the agy session -> OpenCode session mapping so permission requests
-    // for this agy session are routed to the right OpenCode session.
-    this.agyToOpenCodeSession.set(sessionId, input.key.openCodeSessionID)
+    // for this agy session are routed to the right OpenCode session. Also
+    // publishes the mapping to the policy-enforcer state before prompt dispatch.
+    this.recordConversationMapping(sessionId, input.key.openCodeSessionID)
 
     if (isPrimaryKey(input.key)) {
       this.auxAgySessionIds.delete(sessionId)
@@ -1982,6 +1991,20 @@ export class AcpRuntime {
     }
   }
 
+  private recordConversationMapping(conversationId: string, openCodeSessionID: string): void {
+    this.agyToOpenCodeSession.set(conversationId, openCodeSessionID)
+    if (this.onConversationMapped === undefined) return
+    try {
+      this.onConversationMapped(conversationId, openCodeSessionID)
+    } catch (error) {
+      this.onDiagnostic("debug", "ACP: policy-enforcer conversation mapping update failed", {
+        agySessionID: conversationId,
+        openCodeSessionID,
+        error: error instanceof Error ? error.message : String(error),
+      })
+    }
+  }
+
   resolveSessionContext(agySessionId: string): { openCodeSessionID: string; isAux: boolean } | undefined {
     const openCodeSessionID = this.agyToOpenCodeSession.get(agySessionId)
     if (openCodeSessionID === undefined) return undefined
@@ -2253,7 +2276,7 @@ export class AcpRuntime {
       { type: "text" as const, text: IN_PLACE_NO_TOOLS_NOTE },
     ]
     const sessionId = mapped.agySessionId
-    this.agyToOpenCodeSession.set(sessionId, openCodeSessionID)
+    this.recordConversationMapping(sessionId, openCodeSessionID)
     this.auxAgySessionIds.delete(sessionId)
     this.activeCompactionAgySessionIds.add(sessionId)
     this.headlessByAgySession.set(sessionId, input.headless === true)
@@ -2384,7 +2407,7 @@ export class AcpRuntime {
       const restoredSessionId = info.sessionId
       this.markSessionLoaded(conn, restoredSessionId)
       this.recordAppliedMcpSignature(conn, restoredSessionId, liveMcpSig)
-      this.agyToOpenCodeSession.set(restoredSessionId, openCodeSessionID)
+      this.recordConversationMapping(restoredSessionId, openCodeSessionID)
       this.unmarkSessionLoaded(conn, pending.agySessionID)
       const mergedPrune = new Set(pending.prePendingPrune ?? [])
       if (UUID_RE.test(pending.agySessionID)) {
@@ -2894,9 +2917,13 @@ export class AcpRuntime {
           break
         case "custom":
           if (!this.fsExistsDir(this.config.geminiDir)) {
-            throw new Error(
-              `acp_gemini_dir does not exist or is not a directory: "${this.config.geminiDir}"`,
-            )
+            if (this.config.ensureGeminiDir === true) {
+              mkdirSync(this.config.geminiDir, { recursive: true, mode: 0o700 })
+            } else {
+              throw new Error(
+                `acp_gemini_dir does not exist or is not a directory: "${this.config.geminiDir}"`,
+              )
+            }
           }
           geminiDir = this.config.geminiDir
           this.onDiagnostic("debug", `ACP gemini dir: ${this.config.geminiDir}`)
@@ -2914,9 +2941,8 @@ export class AcpRuntime {
         autoApprove: this.config.autoApprove,
         geminiDir,
         disableTelemetry: this.config.disableTelemetry,
-        // The profile-specific spawn env (HOME set to the profile home,
-        // credential variables stripped) is used as-is; real HOME is never
-        // merged back in.
+        // The profile-specific spawn env (real HOME and caches retained, S1
+        // credential variables stripped) is used as-is.
         env: this.config.spawnEnv,
         onDiagnostic: this.onDiagnostic,
         spawnProcess: this.spawnProcess,
@@ -2978,9 +3004,8 @@ export class AcpRuntime {
         geminiDir: this.auxGeminiDir,
         cliDirName: this.auxCliDirName,
         disableTelemetry: this.config.disableTelemetry,
-        // The profile-specific spawn env (HOME set to the profile home,
-        // credential variables stripped) is used as-is; real HOME is never
-        // merged back in.
+        // The profile-specific spawn env (real HOME and caches retained, S1
+        // credential variables stripped) is used as-is.
         env: this.config.spawnEnv,
         onDiagnostic: this.onDiagnostic,
         spawnProcess: this.spawnProcess,
