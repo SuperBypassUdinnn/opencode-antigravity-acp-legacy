@@ -12,7 +12,17 @@ import { createFakeAgy } from "./testing/fake-agy"
 import type { AcpPermissionOption } from "./types"
 import type { AcpToolCallObservation, EditAttributionBridge, PermissionGateway, SubagentSessionBridge, ToolPartGateway } from "./ports"
 import type { SpawnAcpProcess } from "./connection"
-import { AcpTransport, type AcpTransportConfig, composeAcpModelId, resolveAcpMode, resolveAcpThinkingTier, resolveAcpThoughtLevel, synthesizerDisplayMode, validateSystemPromptAppend } from "./transport"
+import {
+  AcpTransport,
+  type AcpTransportConfig,
+  composeAcpModelId,
+  parseCompactionEpochHeader,
+  resolveAcpMode,
+  resolveAcpThinkingTier,
+  resolveAcpThoughtLevel,
+  synthesizerDisplayMode,
+  validateSystemPromptAppend,
+} from "./transport"
 import type { AcpSessionInfo } from "./types"
 import { countDescendants } from "./child-monitor"
 import type { AcpElicitationRequest, AcpElicitationResult } from "./ports"
@@ -2215,5 +2225,33 @@ describe("AcpTransport abort propagation (Option A)", () => {
     await res.body?.cancel()
     expect(cancelSpy).toHaveBeenCalledTimes(1)
     await transport.dispose()
+  })
+})
+
+describe("parseCompactionEpochHeader", () => {
+  it("treats an absent header as non-authoritative stock OpenCode fallback", () => {
+    expect(parseCompactionEpochHeader(null)).toEqual({ authoritative: false })
+  })
+
+  it("normalizes an empty trimmed value to authoritative pre-compaction history", () => {
+    expect(parseCompactionEpochHeader("")).toEqual({ authoritative: true, epoch: undefined })
+    expect(parseCompactionEpochHeader("   ")).toEqual({ authoritative: true, epoch: undefined })
+  })
+
+  it("normalizes none (any case) to authoritative pre-compaction history", () => {
+    expect(parseCompactionEpochHeader("none")).toEqual({ authoritative: true, epoch: undefined })
+    expect(parseCompactionEpochHeader("  none  ")).toEqual({ authoritative: true, epoch: undefined })
+    expect(parseCompactionEpochHeader("NONE")).toEqual({ authoritative: true, epoch: undefined })
+  })
+
+  it("treats a non-empty trimmed id as an authoritative compaction epoch", () => {
+    expect(parseCompactionEpochHeader("msg_cmp_1")).toEqual({
+      authoritative: true,
+      epoch: "msg_cmp_1",
+    })
+    expect(parseCompactionEpochHeader("  msg_cmp_2  ")).toEqual({
+      authoritative: true,
+      epoch: "msg_cmp_2",
+    })
   })
 })

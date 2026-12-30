@@ -30,6 +30,7 @@ import {
   utf8TrimToBytes,
 } from "./session-map"
 import type { AcpContentBlock } from "./types"
+import type { CompactionEpochSignal } from "./ports"
 
 const text = (t: string): GeminiPart => ({ text: t })
 const image = (mimeType: string, data: string): GeminiPart => ({ inlineData: { mimeType, data } })
@@ -695,5 +696,97 @@ describe("chunked prefix delivery (agy per-prompt byte ceiling)", () => {
     expect(tailText).toContain("MSG-9-")
     const allText = plan.chunks.flat().map((b) => (b.type === "text" ? b.text : "")).join("\n")
     expect(allText).toContain("omitted")
+  })
+})
+
+describe("compaction epoch signaling (R14)", () => {
+  const ckptText = "<conversation-checkpoint>\n<summary>old</summary>\n</conversation-checkpoint>"
+  const ckpt: GeminiContent = { role: "user", parts: [{ text: ckptText }] }
+
+  const authNone = { authoritative: true, epoch: undefined }
+  const authEpoch = (id: string): CompactionEpochSignal => ({ authoritative: true, epoch: id })
+
+  it("cold start + authoritative epoch -> freshCompaction even without a checkpoint tag", () => {
+    const map = new AcpSessionMap()
+    const plan = map.planTurn("s1", [u("hello"), u("world")], authEpoch("msg_cmp_1"))
+    const fresh = expectPlanKind(plan, "freshCompaction")
+    expect(fresh.promptBlocks).toEqual(blocks("hello", "world"))
+  })
+
+  it("cold start + authoritative none + leading checkpoint tag -> delta, no false reset", () => {
+    const map = new AcpSessionMap()
+    const plan = map.planTurn("s2", [ckpt, u2], authNone)
+    const delta = expectPlanKind(plan, "delta")
+    expect(delta.sentCount).toBe(0)
+    expect(delta.promptBlocks).toEqual([{ type: "text", text: ckptText }, blocks("u2")[0]])
+  })
+
+  it("pre-upgrade record + authoritative none -> delta, zero spurious resets", () => {
+    const map = new AcpSessionMap()
+    map.commitFresh("s3", "agy-3", "gemini-2.5", [u1, a1]) // compactionEpoch undefined
+    const plan = map.planTurn("s3", [u1, a1, u2], authNone)
+    const delta = expectPlanKind(plan, "delta")
+    expect(delta.sentCount).toBe(2)
+    expect(delta.promptBlocks).toEqual(blocks("u2"))
+  })
+
+  it("epoch change msg_cmp_1 -> msg_cmp_2 -> freshCompaction", () => {
+    const map = new AcpSessionMap()
+    map.commitFresh("s4", "agy-4", "gemini-2.5", [u1, a1], { compactionEpoch: "msg_cmp_1" })
+    expect(map.get("s4")?.compactionEpoch).toBe("msg_cmp_1")
+    const plan = map.planTurn("s4", [u1, a1, u2], authEpoch("msg_cmp_2"))
+    const fresh = expectPlanKind(plan, "freshCompaction")
+    expect(fresh.promptBlocks).toEqual(blocks("u1", "a1", "u2"))
+  })
+
+  it("revert msg_cmp_2 -> msg_cmp_1 -> freshCompaction", () => {
+    const map = new AcpSessionMap()
+    map.commitFresh("s5", "agy-5", "gemini-2.5", [u1, a1], { compactionEpoch: "msg_cmp_2" })
+    const plan = map.planTurn("s5", [u1, a1, u2], authEpoch("msg_cmp_1"))
+    const fresh = expectPlanKind(plan, "freshCompaction")
+    expect(fresh.promptBlocks).toEqual(blocks("u1", "a1", "u2"))
+  })
+
+  it("revert msg_cmp_1 -> none -> replayFresh and clears compactionEpoch even when a post-compaction checkpoint exists", () => {
+    const map = new AcpSessionMap()
+    const cpFingerprints = [contentFingerprint(u1), contentFingerprint(a1)]
+    map.commitFresh("s6", "agy-6", "gemini-2.5", [u1, a1], {
+      compactionEpoch: "msg_cmp_1",
+      checkpoints: [{ agySessionID: "agy-cp-post", fingerprints: cpFingerprints, fingerprintVersion: 2 }],
+    })
+    const plan = map.planTurn("s6", [u1, a1, u2], authNone)
+    const replay = expectPlanKind(plan, "replayFresh")
+    expect(replay.prefixBlocks).toEqual(blocks("u1", "a1"))
+    expect(replay.promptBlocks).toEqual(blocks("u2"))
+    // commitFresh for the replayFresh establishment clears compactionEpoch via explicit undefined.
+    map.commitFresh("s6", "agy-new", "gemini-2.5", [u1, a1, u2], { compactionEpoch: undefined })
+    expect(map.get("s6")?.compactionEpoch).toBeUndefined()
+  })
+
+  it("header absent (null) preserves legacy checkpoint fallback end-to-end", () => {
+    const map = new AcpSessionMap()
+    map.commitFresh("s7", "agy-7", "gemini-2.5", [u1, a1])
+    // Leading checkpoint tag whose fingerprint differs from stored -> freshCompaction (legacy path).
+    const fresh = expectPlanKind(map.planTurn("s7", [ckpt, u2]), "freshCompaction")
+    expect(fresh.promptBlocks).toEqual([{ type: "text", text: ckptText }, blocks("u2")[0]])
+    // No tag -> normal delta path continues.
+    const delta = expectPlanKind(map.planTurn("s7", [u1, a1, u2]), "delta")
+    expect(delta.sentCount).toBe(2)
+    expect(delta.promptBlocks).toEqual(blocks("u2"))
+  })
+
+  it("commitDelta updates/clears compactionEpoch via nextState and preserves when absent", () => {
+    const map = new AcpSessionMap()
+    map.commitFresh("s", "agy-1", "gemini-2.5", [u1], { compactionEpoch: "msg_cmp_1" })
+    expect(map.get("s")?.compactionEpoch).toBe("msg_cmp_1")
+    // Absent key preserves the existing epoch.
+    map.commitDelta("s", map.get("s")!, [a1])
+    expect(map.get("s")?.compactionEpoch).toBe("msg_cmp_1")
+    // Explicit undefined clears it.
+    map.commitDelta("s", map.get("s")!, [a1], { compactionEpoch: undefined })
+    expect(map.get("s")?.compactionEpoch).toBeUndefined()
+    // A new epoch overwrites it.
+    map.commitDelta("s", map.get("s")!, [a1], { compactionEpoch: "msg_cmp_2" })
+    expect(map.get("s")?.compactionEpoch).toBe("msg_cmp_2")
   })
 })

@@ -5272,3 +5272,142 @@ describe("AcpRuntime workspace AGENTS.md deduplication", () => {
   })
 })
 
+describe("AcpRuntime compaction epoch (R14)", () => {
+  const epochOne = { authoritative: true, epoch: "msg_cmp_1" }
+  const epochTwo = { authoritative: true, epoch: "msg_cmp_2" }
+  const authNone = { authoritative: true, epoch: undefined }
+  const u1: GeminiContent = { role: "user", parts: [{ text: "u1" }] }
+  const u2: GeminiContent = { role: "user", parts: [{ text: "u2" }] }
+
+  function recordingStore(): { store: SessionStore; stored: Map<string, AcpSessionRecord> } {
+    const stored = new Map<string, AcpSessionRecord>()
+    const store: SessionStore = {
+      load: vi.fn().mockImplementation(async (keyID: string) => stored.get(keyID)),
+      save: vi.fn().mockImplementation(async (record: AcpSessionRecord): Promise<void> => {
+        stored.set(record.keyID, record)
+      }),
+      remove: vi.fn().mockResolvedValue(undefined),
+    }
+    return { store, stored }
+  }
+
+  it("cold start authoritative epoch -> freshCompaction and persists compactionEpoch", async () => {
+    const { store, stored } = recordingStore()
+    const { fake, methodCount } = spawnSpy("pong")
+    const runtime = buildRuntime(fake, { store })
+    const sink = { onUpdate: (update: AcpUpdate): void => {} }
+    try {
+      const outcome = await (await runtime.startTurn({ key, modelId, contents: [u1], compactionEpoch: epochOne }, sink)).done
+      expect(typeof outcome.sessionId).toBe("string")
+      expect(methodCount("session/new")).toBe(1)
+      expect(stored.get("primary:ses_1")!.compactionEpoch).toBe("msg_cmp_1")
+    } finally {
+      await runtime.dispose()
+    }
+  })
+
+  it("epoch change msg_cmp_1 -> msg_cmp_2 -> freshCompaction and commits compactionEpoch on success", async () => {
+    const { store, stored } = recordingStore()
+    const { fake } = spawnSpy("pong", { sessionCount: 4, distinctSessionIds: true })
+    const runtime = buildRuntime(fake, { store })
+    const sink = { onUpdate: (update: AcpUpdate): void => {} }
+    try {
+      await (await runtime.startTurn({ key, modelId, contents: [u1], compactionEpoch: epochOne }, sink)).done
+      expect(stored.get("primary:ses_1")!.compactionEpoch).toBe("msg_cmp_1")
+
+      await (await runtime.startTurn({ key, modelId, contents: [u1, u2], compactionEpoch: epochTwo }, sink)).done
+      expect(stored.get("primary:ses_1")!.compactionEpoch).toBe("msg_cmp_2")
+    } finally {
+      await runtime.dispose()
+    }
+  })
+
+  it("revert msg_cmp_1 -> none -> replayFresh and clears compactionEpoch", async () => {
+    const { store, stored } = recordingStore()
+    const { fake } = spawnSpy("pong", { sessionCount: 4, distinctSessionIds: true })
+    const runtime = buildRuntime(fake, { store })
+    const sink = { onUpdate: (update: AcpUpdate): void => {} }
+    try {
+      await (await runtime.startTurn({ key, modelId, contents: [u1], compactionEpoch: epochOne }, sink)).done
+      expect(stored.get("primary:ses_1")!.compactionEpoch).toBe("msg_cmp_1")
+
+      await (await runtime.startTurn({ key, modelId, contents: [u1, u2], compactionEpoch: authNone }, sink)).done
+      expect(stored.get("primary:ses_1")!.compactionEpoch).toBeUndefined()
+    } finally {
+      await runtime.dispose()
+    }
+  })
+
+  it("header absent (null) preserves legacy checkpoint fallback", async () => {
+    const { store, stored } = recordingStore()
+    const { fake } = spawnSpy("pong")
+    const runtime = buildRuntime(fake, { store })
+    const sink = { onUpdate: (update: AcpUpdate): void => {} }
+    const cp: GeminiContent = { role: "user", parts: [{ text: "<conversation-checkpoint>\n<summary>old</summary>\n</conversation-checkpoint>" }] }
+    try {
+      await (await runtime.startTurn({ key, modelId, contents: [cp, u2] }, sink)).done
+      // Leading checkpoint tag with no mapping -> freshCompaction (legacy path); compactionEpoch stays undefined.
+      expect(stored.get("primary:ses_1")!.compactionEpoch).toBeUndefined()
+    } finally {
+      await runtime.dispose()
+    }
+  })
+
+  it("failed turn preserves previous compactionEpoch (commit only on success)", async () => {
+    const { store, stored } = recordingStore()
+    const newSessionSpy = vi.spyOn(AcpConnection.prototype, "newSession")
+    const promptSpy = vi.spyOn(AcpConnection.prototype, "prompt")
+    const { fake } = spawnSpy("pong", { sessionCount: 8, distinctSessionIds: true })
+    const runtime = buildRuntime(fake, { store })
+    const sink = { onUpdate: (update: AcpUpdate): void => {} }
+    try {
+      await (await runtime.startTurn({ key, modelId, contents: [u1], compactionEpoch: epochOne }, sink)).done
+      expect(stored.get("primary:ses_1")!.compactionEpoch).toBe("msg_cmp_1")
+
+      // Turn 2: epoch change to msg_cmp_2 plans freshCompaction but the prompt fails ->
+      // commitTurn is not reached, so compactionEpoch stays msg_cmp_1.
+      promptSpy.mockRejectedValueOnce(new Error("compaction prompt failed"))
+      const failed = await runtime.startTurn({ key, modelId, contents: [u1, u2], compactionEpoch: epochTwo }, sink)
+      await expect(failed.done).rejects.toThrow(/compaction prompt failed/)
+      expect(stored.get("primary:ses_1")!.compactionEpoch).toBe("msg_cmp_1")
+
+      // Turn 3: back to msg_cmp_1, matching the preserved mapping -> normal delta path
+      // (not freshCompaction), proving the previous epoch was preserved across the failure.
+      await (await runtime.startTurn({ key, modelId, contents: [u1, u2], compactionEpoch: epochOne }, sink)).done
+      expect(stored.get("primary:ses_1")!.compactionEpoch).toBe("msg_cmp_1")
+      // Two fresh sessions were established (turn 1 + turn 2 before it failed); turn 3 reused.
+      expect(newSessionSpy.mock.calls.length).toBe(2)
+    } finally {
+      await runtime.dispose()
+      newSessionSpy.mockRestore()
+      promptSpy.mockRestore()
+    }
+  })
+
+  it("auxiliary compaction turn leaves primary compactionEpoch intact and subsequent primary new epoch resets cleanly", async () => {
+    const { store, stored } = recordingStore()
+    const newSessionSpy = vi.spyOn(AcpConnection.prototype, "newSession")
+    const { fake } = spawnSpy("pong", { sessionCount: 8, distinctSessionIds: true })
+    const runtime = buildRuntime(fake, { store, config: { compactionStrategy: "aux" } })
+    const sink = { onUpdate: (update: AcpUpdate): void => {} }
+    const auxCompactionKey = { kind: "aux" as const, openCodeSessionID: "ses_1", requestKind: "compaction" as const }
+    try {
+      await (await runtime.startTurn({ key, modelId, contents: [u1], compactionEpoch: epochOne }, sink)).done
+      expect(stored.get("primary:ses_1")!.compactionEpoch).toBe("msg_cmp_1")
+
+      // Auxiliary compaction runs without epoch header and must not disturb primary compactionEpoch.
+      await (await runtime.startTurn({ key: auxCompactionKey, modelId, contents: [u1, u2] }, sink)).done
+      expect(stored.get("primary:ses_1")!.compactionEpoch).toBe("msg_cmp_1")
+
+      // Next primary turn arrives with msg_cmp_2 -> establishes a fresh primary session and persists msg_cmp_2.
+      const beforeNew = newSessionSpy.mock.calls.length
+      await (await runtime.startTurn({ key, modelId, contents: [u2], compactionEpoch: epochTwo }, sink)).done
+      expect(newSessionSpy.mock.calls.length).toBe(beforeNew + 1)
+      expect(stored.get("primary:ses_1")!.compactionEpoch).toBe("msg_cmp_2")
+    } finally {
+      await runtime.dispose()
+      newSessionSpy.mockRestore()
+    }
+  })
+})
+
