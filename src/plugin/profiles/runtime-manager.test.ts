@@ -13,7 +13,7 @@ import { createFakeAgy } from "../acp/testing/fake-agy"
 import { AcpConnection, type SpawnAcpProcess } from "../acp/connection"
 import { ChildRegistry } from "../acp/child-registry"
 import { createOpencodeSessionStore } from "../acp/host/opencode-session-store"
-import { buildProfileEnvironment, S1_BLOCKED_ENV_VARIABLES } from "./dotfiles"
+import { buildProfileEnvironment, buildProfileRuntimeEnvironment, S1_BLOCKED_ENV_VARIABLES } from "./dotfiles"
 import { createSessionProfileStore } from "./store"
 import type { ProfileInfo } from "./service"
 import { AUX_PERMISSIONS_DENY } from "../acp/aux-guard"
@@ -72,6 +72,13 @@ function makeManager(overrides: {
   baseEnv?: NodeJS.ProcessEnv
   blockedVariables?: readonly string[]
   transportConfig?: Partial<AcpTransportConfig>
+  policyEnforcer?: {
+    enabled?: boolean
+    provisionHook?: boolean
+    guardEnabled?: boolean
+    allowlist?: readonly string[]
+    subagentBridged?: boolean
+  }
   onDiagnostic?: (level: "warn" | "debug", message: string, fields?: Record<string, unknown>) => void
 } = {}): {
   manager: ProfileRuntimeManager
@@ -116,7 +123,8 @@ function makeManager(overrides: {
     registry,
     baseEnv: overrides.baseEnv,
     blockedVariables: overrides.blockedVariables,
-    buildProfileEnvironment,
+    buildProfileRuntimeEnvironment,
+    ...(overrides.policyEnforcer !== undefined ? { policyEnforcer: overrides.policyEnforcer } : {}),
     onDiagnostic: overrides.onDiagnostic,
   })
   return {
@@ -135,6 +143,12 @@ function stackInfo(id: string, home: string): ProfileInfo {
   return profile(id, home)
 }
 
+function tempProfileHome(): string {
+  const home = join(makeRoot(), "home")
+  mkdirSync(home, { recursive: true })
+  return home
+}
+
 describe("ProfileRuntimeManager", () => {
   it("creates one lazy stack per profile without spawning until ensureConnection", async () => {
     const { manager, getSpawnCount, spawnedFakes } = makeManager()
@@ -151,14 +165,33 @@ describe("ProfileRuntimeManager", () => {
     await manager.dispose()
   })
 
-  it("builds a profile-specific spawnEnv: HOME set, base retained, blocked removed", async () => {
-    const { manager } = makeManager({
-      baseEnv: { PATH: "/bin", FOO: "bar", HOME: "/real/home", GEMINI_API_KEY: "secret" },
+  it("builds a runtime spawnEnv with real HOME/caches, blocked removed, and profile --gemini-dir", async () => {
+    const home = tempProfileHome()
+    const { manager, getSpawnedArgs, getSpawnedEnvs } = makeManager({
+      baseEnv: {
+        PATH: "/bin",
+        FOO: "bar",
+        HOME: "/real/home",
+        XDG_CACHE_HOME: "/real/home/custom-cache",
+        GEMINI_API_KEY: "secret",
+      },
       blockedVariables: S1_BLOCKED_ENV_VARIABLES,
     })
-    const stack = manager.getStack(stackInfo("alpha", "/state/profiles/alpha/home"))
+    const stack = manager.getStack(stackInfo("alpha", home))
     await stack.transport.ensureConnection()
     expect(manager.hasLiveRuntime("alpha")).toBe(true)
+    const env = getSpawnedEnvs()[0]!
+    expect(env.HOME).toBe("/real/home")
+    expect(env.REAL_HOME).toBe("/real/home")
+    expect(env.FOO).toBe("bar")
+    expect(env.GEMINI_API_KEY).toBeUndefined()
+    expect(env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE).toBe("true")
+    expect(env.XDG_CACHE_HOME).toBe("/real/home/custom-cache")
+    expect(env.UV_CACHE_DIR).toBe("/real/home/custom-cache/uv")
+    expect(env.NPM_CONFIG_CACHE).toBe("/real/home/.npm")
+    const args = getSpawnedArgs()[0]!
+    expect(args).toContain("--gemini-dir")
+    expect(args[args.indexOf("--gemini-dir") + 1]).toBe(join(home, ".gemini"))
     await manager.dispose()
   })
 
@@ -173,7 +206,7 @@ describe("ProfileRuntimeManager", () => {
 
   it("disposal clears children and releases registry slots", async () => {
     const { manager, registry, getSpawnCount } = makeManager()
-    const stack = manager.getStack(stackInfo("alpha", "/state/profiles/alpha/home"))
+    const stack = manager.getStack(stackInfo("alpha", tempProfileHome()))
     await stack.transport.ensureConnection()
     expect(getSpawnCount()).toBe(1)
     expect(registry.active).toBe(1)
@@ -188,8 +221,8 @@ describe("ProfileRuntimeManager", () => {
   it("applies the global child registry limit across profiles", async () => {
     const registry = new ChildRegistry(1)
     const { manager, getSpawnCount } = makeManager({ registry })
-    const stackA = manager.getStack(stackInfo("a", "/state/profiles/a/home"))
-    const stackB = manager.getStack(stackInfo("b", "/state/profiles/b/home"))
+    const stackA = manager.getStack(stackInfo("a", tempProfileHome()))
+    const stackB = manager.getStack(stackInfo("b", tempProfileHome()))
 
     const pA = stackA.transport.ensureConnection()
     await pA
@@ -212,7 +245,7 @@ describe("ProfileRuntimeManager", () => {
 
   it("clears a session's in-memory and persisted mappings on clearSession", async () => {
     const { manager, storage, sessionBindings } = makeManager()
-    const stack = manager.getStack(stackInfo("alpha", "/state/profiles/alpha/home"))
+    const stack = manager.getStack(stackInfo("alpha", tempProfileHome()))
     await stack.transport.ensureConnection()
 
     await sessionBindings.set("ses_1", "alpha")
@@ -241,7 +274,8 @@ describe("ProfileRuntimeManager", () => {
 
   it("clears all of a profile's stacks and bindings on clearProfile", async () => {
     const { manager, sessionBindings } = makeManager()
-    const stack = manager.getStack(stackInfo("alpha", "/state/profiles/alpha/home"))
+    const home = tempProfileHome()
+    const stack = manager.getStack(stackInfo("alpha", home))
     await stack.transport.ensureConnection()
     await sessionBindings.set("ses_1", "alpha")
     await sessionBindings.set("ses_2", "alpha")
@@ -250,15 +284,15 @@ describe("ProfileRuntimeManager", () => {
     expect(manager.hasLiveRuntime("alpha")).toBe(false)
     expect(await sessionBindings.get("ses_1")).toBeUndefined()
     expect(await sessionBindings.get("ses_2")).toBeUndefined()
-    const fresh = manager.getStack(stackInfo("alpha", "/state/profiles/alpha/home"))
+    const fresh = manager.getStack(stackInfo("alpha", home))
     expect(fresh).not.toBe(stack)
     await manager.dispose()
   })
 
   it("disposes every stack on manager dispose", async () => {
     const { manager } = makeManager()
-    const stackA = manager.getStack(stackInfo("a", "/state/profiles/a/home"))
-    const stackB = manager.getStack(stackInfo("b", "/state/profiles/b/home"))
+    const stackA = manager.getStack(stackInfo("a", tempProfileHome()))
+    const stackB = manager.getStack(stackInfo("b", tempProfileHome()))
     await stackA.transport.ensureConnection()
     await stackB.transport.ensureConnection()
     expect(manager.hasLiveRuntime("a")).toBe(true)
@@ -271,42 +305,75 @@ describe("ProfileRuntimeManager", () => {
 })
 
 describe("ProfileRuntimeManager spawn environment", () => {
-  it("uses buildProfileEnvironment so blocked variables are stripped and HOME is the profile home", async () => {
-    const { manager } = makeManager({
+  it("strips blocked credential variables while keeping real HOME and REAL_HOME", async () => {
+    const { manager, getSpawnedEnvs } = makeManager({
       baseEnv: { HOME: "/real/home", PATH: "/bin", AGY_ADC_AUTH: "token" },
       blockedVariables: S1_BLOCKED_ENV_VARIABLES,
     })
+    const stack = manager.getStack(stackInfo("alpha", tempProfileHome()))
+    await stack.transport.ensureConnection()
+    const env = getSpawnedEnvs()[0]!
+    expect(env.HOME).toBe("/real/home")
+    expect(env.REAL_HOME).toBe("/real/home")
+    expect(env.AGY_ADC_AUTH).toBeUndefined()
+    expect(env.PATH).toBe("/bin")
+    await manager.dispose()
+  })
+
+  it("buildProfileEnvironment (login/auth) still pins HOME to the profile home", () => {
     const env = buildProfileEnvironment({
       baseEnv: { HOME: "/real/home", PATH: "/bin", AGY_ADC_AUTH: "token" },
       profileHome: "/state/profiles/alpha/home",
     })
     expect(env.HOME).toBe("/state/profiles/alpha/home")
+    expect(env.REAL_HOME).toBe("/real/home")
     expect(env.AGY_ADC_AUTH).toBeUndefined()
     expect(env.PATH).toBe("/bin")
-    await manager.dispose()
+  })
+
+  it("buildProfileRuntimeEnvironment keeps real caches and exposes REAL_HOME", () => {
+    const env = buildProfileRuntimeEnvironment({
+      baseEnv: { HOME: "/real/home", PATH: "/bin" },
+      isDefaultHome: false,
+    })
+    expect(env.HOME).toBe("/real/home")
+    expect(env.REAL_HOME).toBe("/real/home")
+    expect(env.XDG_CACHE_HOME).toBe("/real/home/.cache")
+    expect(env.UV_CACHE_DIR).toBe("/real/home/.cache/uv")
+    expect(env.NPM_CONFIG_CACHE).toBe("/real/home/.npm")
   })
 })
 
-describe("ProfileRuntimeManager mcp scope for named profiles (Decision 1)", () => {
-  // With agy 1.6.0, --gemini-dir redirects credential lookup too, so a named
-  // profile must run with mcpScope "inherit" (no --gemini-dir) so agy resolves
-  // state AND credentials under the profile HOME, unless acp_gemini_dir is
-  // explicitly set, in which case explicit config wins for both builtin and
-  // named profiles.
-  function makeScopeManager(transportConfig: Partial<AcpTransportConfig>) {
-    return makeManager({ transportConfig })
+describe("ProfileRuntimeManager mcp scope for named profiles (P-20261230-02)", () => {
+  // Spike-verified on agy 1.6.4: ACP --gemini-dir redirects state AND credential
+  // lookup when file-token storage is pinned, so named profiles keep the real
+  // HOME for shells and point --gemini-dir at <profile.home>/.gemini unless
+  // acp_gemini_dir is explicitly configured.
+  function makeScopeManager(
+    transportConfig: Partial<AcpTransportConfig>,
+    baseEnv?: NodeJS.ProcessEnv,
+  ) {
+    return makeManager({ transportConfig, baseEnv })
   }
 
-  it("forces mcpScope inherit and passes no --gemini-dir for a named profile when acp_gemini_dir is unset", async () => {
-    const { manager, getSpawnedArgs, getSpawnedEnvs } = makeScopeManager({
-      mcpScope: "managed",
-      geminiDir: "",
-    } as Partial<AcpTransportConfig>)
-    const stack = manager.getStack(stackInfo("alpha", "/state/profiles/alpha/home"))
+  it("points --gemini-dir at <profile.home>/.gemini with real HOME for a named profile", async () => {
+    const home = tempProfileHome()
+    const { manager, getSpawnedArgs, getSpawnedEnvs } = makeScopeManager(
+      {
+        mcpScope: "managed",
+        geminiDir: "",
+      } as Partial<AcpTransportConfig>,
+      { HOME: "/real/home", PATH: "/bin" },
+    )
+    const stack = manager.getStack(stackInfo("alpha", home))
     await stack.transport.ensureConnection()
-    expect(getSpawnedArgs()[0]!.some((a: string) => a === "--gemini-dir")).toBe(false)
-    expect(getSpawnedEnvs()[0]!.HOME).toBe("/state/profiles/alpha/home")
+    const args = getSpawnedArgs()[0]!
+    expect(args).toContain("--gemini-dir")
+    expect(args[args.indexOf("--gemini-dir") + 1]).toBe(join(home, ".gemini"))
+    expect(getSpawnedEnvs()[0]!.HOME).toBe("/real/home")
+    expect(getSpawnedEnvs()[0]!.REAL_HOME).toBe("/real/home")
     expect(getSpawnedEnvs()[0]!.AGY_CLI_FORCE_FILE_TOKEN_STORAGE).toBe("true")
+    expect(existsSync(join(home, ".gemini"))).toBe(true)
     await manager.dispose()
   })
 
@@ -317,10 +384,13 @@ describe("ProfileRuntimeManager mcp scope for named profiles (Decision 1)", () =
     process.env.XDG_DATA_HOME = root
     let manager: ProfileRuntimeManager | undefined
     try {
-      const { manager: mgr, getSpawnedArgs, getSpawnedEnvs } = makeScopeManager({
-        mcpScope: "managed",
-        geminiDir: "",
-      } as Partial<AcpTransportConfig>)
+      const { manager: mgr, getSpawnedArgs, getSpawnedEnvs } = makeScopeManager(
+        {
+          mcpScope: "managed",
+          geminiDir: "",
+        } as Partial<AcpTransportConfig>,
+        { HOME: "/real/home", PATH: "/bin" },
+      )
       manager = mgr
       const stack = manager.getStack(stackInfo("default", "/real/home"))
       await stack.transport.ensureConnection()
@@ -338,8 +408,10 @@ describe("ProfileRuntimeManager mcp scope for named profiles (Decision 1)", () =
   })
 
   it("pins file token storage for named profile spawns but not the builtin default", async () => {
-    const { manager, getSpawnedEnvs } = makeManager()
-    const named = manager.getStack(stackInfo("alpha", "/state/profiles/alpha/home"))
+    const { manager, getSpawnedEnvs } = makeManager({
+      baseEnv: { HOME: "/real/home", PATH: "/bin" },
+    })
+    const named = manager.getStack(stackInfo("alpha", tempProfileHome()))
     const builtin = manager.getStack(stackInfo("default", "/real/home"))
     await named.transport.ensureConnection()
     await builtin.transport.ensureConnection()
@@ -381,10 +453,10 @@ describe("ProfileRuntimeManager mcp scope for named profiles (Decision 1)", () =
 })
 
 describe("ProfileRuntimeManager getStackForModel", () => {
-  function alphaInfo(): ProfileInfo {
+  function alphaInfo(home: string): ProfileInfo {
     return {
       id: "alpha",
-      home: "/state/profiles/alpha/home",
+      home,
       builtin: false,
       ownership: "plugin",
       currentDefault: false,
@@ -395,8 +467,9 @@ describe("ProfileRuntimeManager getStackForModel", () => {
     const { manager, getSpawnCount, getSpawnedEnvs } = makeManager({
       baseEnv: { PATH: "/bin", AGY_CLI_AUTO_COMPACT_OVERRIDE: "50%" },
     })
-    const stack1 = await manager.getStackForModel(alphaInfo(), "gemini-4-neon-high")
-    const stack2 = await manager.getStackForModel(alphaInfo(), "gemini-4-neon-high")
+    const home = tempProfileHome()
+    const stack1 = await manager.getStackForModel(alphaInfo(home), "gemini-4-neon-high")
+    const stack2 = await manager.getStackForModel(alphaInfo(home), "gemini-4-neon-high")
     expect(stack1).toBe(stack2)
     await stack1.transport.ensureConnection()
     expect(getSpawnCount()).toBe(1)
@@ -407,17 +480,19 @@ describe("ProfileRuntimeManager getStackForModel", () => {
 
 describe("Deid activation wiring", () => {
   it("injects the activation into the stack when a vault is detected and integration is on", async () => {
+    const home = tempProfileHome()
     const { manager } = makeManager({
       transportConfig: { ...baseConfig, acpDeidIntegration: true, acpDeidMode: "partial", mcpScope: "managed", geminiDir: "" },
     })
-    const stack = manager.getStack(stackInfo("alpha", "/state/profiles/alpha/home"))
+    const stack = manager.getStack(stackInfo("alpha", home))
     expect(vi.mocked(createDeidActivation)).toHaveBeenCalledWith(
       expect.objectContaining({
         integrationEnabled: true,
         mode: "partial",
-        profileHome: "/state/profiles/alpha/home",
+        profileHome: home,
         isBuiltin: false,
-        mcpScope: "inherit",
+        mcpScope: "custom",
+        explicitGeminiDir: join(home, ".gemini"),
       }),
     )
     await stack.transport.ensureConnection()
@@ -429,7 +504,7 @@ describe("Deid activation wiring", () => {
     const { manager } = makeManager({
       transportConfig: { ...baseConfig, acpDeidIntegration: false },
     })
-    const stack = manager.getStack(stackInfo("alpha", "/state/profiles/alpha/home"))
+    const stack = manager.getStack(stackInfo("alpha", tempProfileHome()))
     expect(vi.mocked(createDeidActivation)).toHaveBeenCalledWith(
       expect.objectContaining({ integrationEnabled: false }),
     )
@@ -453,7 +528,7 @@ describe("Deid activation wiring", () => {
         geminiDir: "",
       },
     })
-    const stack = manager.getStack(stackInfo("alpha", "/state/profiles/alpha/home"))
+    const stack = manager.getStack(stackInfo("alpha", tempProfileHome()))
     expect(vi.mocked(createDeidActivation)).toHaveBeenCalledWith(
       expect.objectContaining({
         integrationEnabled: true,
@@ -476,8 +551,8 @@ describe("ProfileRuntimeManager resolveSessionContext", () => {
     const { manager, getSpawnCount } = makeManager()
     expect(manager.resolveSessionContext("agy_missing")).toBeUndefined()
 
-    const alpha = manager.getStack(stackInfo("alpha", "/state/profiles/alpha/home"))
-    const beta = manager.getStack(stackInfo("beta", "/state/profiles/beta/home"))
+    const alpha = manager.getStack(stackInfo("alpha", tempProfileHome()))
+    const beta = manager.getStack(stackInfo("beta", tempProfileHome()))
 
     const alphaSpy = vi.spyOn(alpha.runtime, "resolveSessionContext").mockImplementation((id) => {
       if (id === "agy_primary") return { openCodeSessionID: "ses_alpha", isAux: false }
@@ -518,7 +593,7 @@ describe("ProfileRuntimeManager resolveSessionContext", () => {
     })
     const newSessionSpy = vi.spyOn(AcpConnection.prototype, "newSession")
     try {
-      const stack = manager.getStack(stackInfo("alpha", "/state/profiles/alpha/home"))
+      const stack = manager.getStack(stackInfo("alpha", tempProfileHome()))
       const handle = await stack.runtime.startTurn(
         {
           key: { kind: "primary", openCodeSessionID: "ses_mgr_expose" },
@@ -543,6 +618,101 @@ describe("ProfileRuntimeManager resolveSessionContext", () => {
       newSessionSpy.mockRestore()
       await manager.dispose()
     }
+  })
+})
+
+describe("ProfileRuntimeManager policy-enforcer wiring (P-20261230-01)", () => {
+  function policyStatePath(profileHome: string): string {
+    return join(
+      profileHome,
+      ".gemini",
+      "antigravity-cli",
+      "plugin_data",
+      "policy-enforcer",
+      "state.json",
+    )
+  }
+
+  it("writes per-conversation policy state with allowlist mapping before prompts and updates on Mode A change", async () => {
+    const home = tempProfileHome()
+    const { manager } = makeManager({
+      policyEnforcer: {
+        enabled: true,
+        provisionHook: false,
+        guardEnabled: true,
+        allowlist: ["ses_allowed"],
+        subagentBridged: true,
+      },
+    })
+    const stack = manager.getStack(stackInfo("alpha", home))
+    const handle = await stack.runtime.startTurn(
+      {
+        key: { kind: "primary", openCodeSessionID: "ses_allowed" },
+        modelId: "gemini-4-neon-high",
+        contents: [{ role: "user", parts: [{ text: "hello" }] }],
+      },
+      { onUpdate: () => undefined },
+    )
+    await handle.done
+    const statePath = policyStatePath(home)
+    expect(existsSync(statePath)).toBe(true)
+    expect(statSync(statePath).mode & 0o777).toBe(0o600)
+    const state = JSON.parse(readFileSync(statePath, "utf8")) as {
+      subagentBridged: boolean
+      guardEnabled: boolean
+      conversations: Record<string, { openCodeSessionID: string; allowNativeInvokeSubagent: boolean }>
+    }
+    expect(state.subagentBridged).toBe(true)
+    expect(state.guardEnabled).toBe(true)
+    expect(Object.values(state.conversations)).toEqual([
+      { openCodeSessionID: "ses_allowed", allowNativeInvokeSubagent: true },
+    ])
+    manager.setNativeSubagentBridged(false)
+    const updated = JSON.parse(readFileSync(statePath, "utf8")) as { subagentBridged: boolean }
+    expect(updated.subagentBridged).toBe(false)
+    await manager.dispose()
+  })
+
+  it("records a non-allowlisted session mapping with allowNativeInvokeSubagent false", async () => {
+    const home = tempProfileHome()
+    const { manager } = makeManager({
+      policyEnforcer: {
+        enabled: true,
+        provisionHook: false,
+        guardEnabled: true,
+        allowlist: [],
+        subagentBridged: true,
+      },
+    })
+    const stack = manager.getStack(stackInfo("alpha", home))
+    const handle = await stack.runtime.startTurn(
+      {
+        key: { kind: "primary", openCodeSessionID: "ses_plain" },
+        modelId: "gemini-4-neon-high",
+        contents: [{ role: "user", parts: [{ text: "hello" }] }],
+      },
+      { onUpdate: () => undefined },
+    )
+    await handle.done
+    const state = JSON.parse(readFileSync(policyStatePath(home), "utf8")) as {
+      conversations: Record<string, { openCodeSessionID: string; allowNativeInvokeSubagent: boolean }>
+    }
+    expect(Object.values(state.conversations)).toEqual([
+      { openCodeSessionID: "ses_plain", allowNativeInvokeSubagent: false },
+    ])
+    await manager.dispose()
+  })
+
+  it("leaves an explicit acp_gemini_dir untouched when it is missing while policy is enabled", async () => {
+    const missing = join(makeRoot(), "missing-gemini")
+    const { manager } = makeManager({
+      transportConfig: { mcpScope: "custom", geminiDir: missing },
+      policyEnforcer: { enabled: true, provisionHook: false, guardEnabled: true, subagentBridged: true },
+    })
+    const stack = manager.getStack(stackInfo("alpha", tempProfileHome()))
+    await expect(stack.transport.ensureConnection()).rejects.toThrow(/acp_gemini_dir does not exist/)
+    expect(existsSync(join(missing, "antigravity-cli", "plugin_data", "policy-enforcer", "state.json"))).toBe(false)
+    await manager.dispose()
   })
 })
 

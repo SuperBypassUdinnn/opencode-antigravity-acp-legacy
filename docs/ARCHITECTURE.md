@@ -18,9 +18,12 @@ native model transforms, and no `ctx.aisdk.hook`.
 Every model request flows through `ProfileRequestRouter`, which reads
 `x-opencode-session-id`, binds an unmapped session to the current default
 profile, and dispatches to that profile's lazy ACP stack (`AcpTransport` +
-`AcpRuntime`). Each profile runs `agy acp` with its own `$HOME`, isolating
-credentials, runtime children, conversation mappings, health state, and
-auxiliary sessions.
+`AcpRuntime`). Each profile isolates credentials, runtime children, conversation
+mappings, health state, and auxiliary sessions under its own gemini root.
+Login/quota commands run with `HOME=<profile home>`; named-profile ACP runtime
+children keep the real user `HOME` for child shells and pass
+`--gemini-dir <profile.home>/.gemini` with file-token storage pinned
+(agy 1.6.4 redirects credential lookup as well as state when pinned).
 
 Every non-trivial source file opens with a `Purpose` / `Data & Logic Flow` /
 `Key Components` header comment.
@@ -29,10 +32,10 @@ Every non-trivial source file opens with a `Purpose` / `Data & Logic Flow` /
 
 | Document | Scope |
 | --- | --- |
-| [tool-display-and-bridge.md](architecture/tool-display-and-bridge.md) | Tool display (native/narration), FIFO barrier, `call_mcp_tool`, diff metadata, edit attribution, V1 allowlist, `LocalToolBridgeServer`, stdio thin proxy, single-gate ACP-hop auto-allow, `src/v2.ts` bridge wiring |
+| [tool-display-and-bridge.md](architecture/tool-display-and-bridge.md) | Tool display (native/narration), FIFO barrier, `call_mcp_tool`, diff metadata, edit attribution, V1 allowlist, `LocalToolBridgeServer`, stdio thin proxy, single-gate ACP-hop auto-allow, Mode A policy-enforcer native subagent guard, `src/v2.ts` bridge wiring |
 | [sessions-and-mcp-reload.md](architecture/sessions-and-mcp-reload.md) | Session-map commit/divergence, PDF `resource` blobs, compaction checkpoints, per-connection `WeakMap` residency, live MCP reload, auxiliary isolation, `ask_question` elicitation, shadow subagent sessions |
 | [deid-and-hooks-shim.md](architecture/deid-and-hooks-shim.md) | Deid partial/strict modes, outbound/inbound transforms, strict-mode scanner and heartbeat watch, `shim-core`/`shim`/`provision`, JSONL diagnostics sink |
-| [profiles-and-rpc.md](architecture/profiles-and-rpc.md) | Profile `$HOME` validation, dotfile linking, `buildProfileEnvironment`, `SettingsService`, `AntigravityDashboardRpc`, `/antigravity` TUI dashboard contract |
+| [profiles-and-rpc.md](architecture/profiles-and-rpc.md) | Profile home validation, dotfile linking, `buildProfileEnvironment` / `buildProfileRuntimeEnvironment`, derived named-profile `--gemini-dir`, `SettingsService`, `AntigravityDashboardRpc`, `/antigravity` TUI dashboard contract |
 | [SETTINGS.md](SETTINGS.md) | Generated settings reference (`src/plugin/config/registry.ts`) |
 | [ACP-AGENTS-OVERLAY.md](ACP-AGENTS-OVERLAY.md) | Dynamic hybrid subagent overlay (Mode A / Mode B) |
 | [COMPATIBILITY.md](COMPATIBILITY.md) | Host compatibility matrix and feature-detection fallbacks |
@@ -53,6 +56,7 @@ src/
     ├── deid/             # Vendored vault/engine, outbound/inbound transforms, scanner, strict watch, hooks shim
     ├── expose/           # V1 allowlist, shared guards, loopback host server, stdio proxy, bridge builder, capabilities/
     ├── migration/        # Legacy account backup and purge
+    ├── policy-enforcer/   # Shared agy hook contract, atomic state, controller, executable, provisioner
     ├── profiles/         # Isolated homes, dotfiles, health benching, auth, quota, router, runtime manager
     ├── dashboard-rpc.ts  # AntigravityDashboardRpc handlers
     ├── doctor.ts         # collectDoctorReport
@@ -65,7 +69,7 @@ src/
 ## Key Design Patterns
 
 1. **Single ACP inference path:** All inference flows through `agy acp`; zero direct requests hit Google endpoints. Availability depends on the `agy` presence probe; benches are enforced per profile at request time.
-2. **Profile-isolated runtimes:** `ProfileRuntimeManager` builds one lazy `ProfileStack` (transport + runtime) per profile with isolated `HOME`, `AGY_CLI_DISABLE_AUTO_UPDATE=true`, blocked variables removed, and a namespaced session store. The global child registry caps concurrent `agy acp` children at `acp_max_concurrent_children` (default 4). See [profiles-and-rpc.md](architecture/profiles-and-rpc.md).
+2. **Profile-isolated runtimes:** `ProfileRuntimeManager` builds one lazy `ProfileStack` (transport + runtime) per profile with `AGY_CLI_DISABLE_AUTO_UPDATE=true`, S1-blocked variables removed, and a namespaced session store. ACP runtime children use `buildProfileRuntimeEnvironment` (real user `HOME`, `REAL_HOME`, real cache defaults) while named profiles derive `mcpScope: "custom"` with `--gemini-dir <profile.home>/.gemini` and pinned file-token storage; explicit `acp_gemini_dir` wins, and login/auth/quota keep `buildProfileEnvironment` (`HOME=<profile home>`). The global child registry caps concurrent `agy acp` children at `acp_max_concurrent_children` (default 4). See [profiles-and-rpc.md](architecture/profiles-and-rpc.md).
 3. **Session binding and profile resolution:** `ProfileRequestRouter.fetch` binds unmapped `x-opencode-session-id` requests to the current default profile under `acp/session/<namespace>/<keyID>`; headerless requests use builtin `default` without persisting.
 4. **Persistent notice benching:** TOS, verification, and license notices bench a profile immediately under `profile/health` and clear only through explicit `retry after review` (`ProfileHealthService.retryAfterReview`). Auth, quota, and security notices do not bench.
 5. **Full context windows and OpenCode-managed compaction:** `acpModelLimits(modelId)` advertises full base windows from `ACP_BASE_WINDOWS` / `ACP_FALLBACK_WINDOW`. `AGY_CLI_AUTO_COMPACT_OVERRIDE` is never injected and inherited values are stripped from `spawnEnv`. Legacy `acp_auto_compact_override` is retired in `OBSOLETE_CONFIG_KEYS`.
@@ -81,10 +85,11 @@ src/
 15. **Shadow subagent sessions (option 3b):** When `acp_subagent_shadow_sessions` is enabled (default), `invoke_subagent` calls mirror into read-only shadow OpenCode child sessions correlated through the `subagent-reporter` hook bundle. See [sessions-and-mcp-reload.md](architecture/sessions-and-mcp-reload.md).
 16. **Doctor report pagination and diagnostics sink:** Doctor collects read-only state on demand (config, benches, tool-part mode, exposure support, deid posture, legacy artifacts) with explicit pagination and `ctrl+r` refresh. `configureFileSink` appends `warn`/`error` entries to `<stateDir>/logs/diagnostics.log` (`0700`/`0600`). See [profiles-and-rpc.md](architecture/profiles-and-rpc.md).
 17. **Single-stage login, pre-Turn-1 binding, and TUI integration (R9-R11):** Login uses one stage (`profileLoginStart` / `profileLoginComplete`) with `force: true` credential overwrite, a 30s in-memory auth status TTL cache, and ephemeral in-memory `accountEmail` (never logged or persisted). Subagents inherit their ancestor session's bound profile (`parentSessionID`, cycle-guarded, max depth 8). On Home, pending profile selection queues in `ctx.storage.memory`, binds deterministically on `experimental.providerUi.onSessionCreated` on fork hosts (with stock `session.created` fallback), and surfaces footer badges (`prompt.footer.status` / `home.footer.status`), `showQuickProfilePicker`, nested `ESC` navigation, in-place Quota/Status refresh, and Zod-typed Settings editors with `null` unset sentinel. See [profiles-and-rpc.md](architecture/profiles-and-rpc.md).
+18. **Mode A native subagent guard (P-20261230-01):** When the exposure bridge is active and `subagent` is exposed, the plugin provisions the shared `policy-enforcer` agy hook bundle and atomically writes per-gemini-root state (`subagentBridged`, `guardEnabled`, per-conversation overrides). `acp_native_subagent_guard` (default on) denies native `invoke_subagent` in every Mode A conversation, including child/shadow conversations, with `acp_native_subagent_allowlist` permitting only the conversation mapped to a listed OpenCode session; Mode B is pass-through. Fail-open on missing/corrupt state or hook error with bounded synchronous `policy.log` logging. See [tool-display-and-bridge.md](architecture/tool-display-and-bridge.md).
 
 ## Request Flow
 
-1. **Setup:** `AntigravityV2Plugin.setup` loads config, caps concurrent children, probes `agy` presence, runs `runStartup`, builds profile manager/router/services/dashboard RPC, registers a single `ctx.mcp.transform` observer, starts `LocalToolBridgeServer` when enabled on a compatible host, and wires `http.request` and `context` hooks.
+1. **Setup:** `AntigravityV2Plugin.setup` loads config, caps concurrent children, probes `agy` presence, runs `runStartup`, builds profile manager/router/services/dashboard RPC, registers a single `ctx.mcp.transform` observer, starts `LocalToolBridgeServer` when enabled on a compatible host (configuring the Mode A policy-enforcer guard on the manager), and wires `http.request` and `context` hooks.
 2. **Dispatch:** `ProfileRequestRouter.fetch` resolves the session profile and calls `AcpTransport.fetch`. `SseSynthesizer` streams frames incrementally (dropping updates after stream cancellation). Model selection composes family + variant tier via `session/set_model` (falling back to base id on rejection). Final usage derives `promptTokenCount` from attributed `usage_update` occupancy (clamped to base window), emits progressive occupancy-only deltas mid-turn, and scales `cachedContentTokenCount`. A 429/`RESOURCE_EXHAUSTED` with both `systemPrompt.append` and mirrored MCP servers before any update retries once without append.
 3. **Tools & auxiliary calls:** Built-in `agy` tools go through `ctx.permission.assert`; bridged `opencode-tools` calls run via `ctx.session.tool.execute` with a single OpenCode permission prompt. Auxiliary calls stay isolated and tool-free.
 
@@ -102,6 +107,8 @@ src/
 - `writeUserConfig(input)` — atomic user-config write with `0600` backup.
 - `ProfileRequestRouter.fetch(input, init?)` — per-profile request dispatch.
 - `ProfileRuntimeManager.getStack(profile)` — lazy per-profile ACP stack.
+- `buildProfileRuntimeEnvironment(input)` — ACP runtime child env (real HOME, cache defaults); `buildProfileEnvironment(input)` — login/auth/quota env (profile HOME).
+- `provisionPolicyEnforcer(input)` / `evaluatePreToolUse(input)` — shared hook bundle and Mode A guard contract.
 - `ProfileHealthService.retryAfterReview(profileID)` — explicit bench clearing.
 - `QuotaService.get(profileID, { force? })` — on-demand cached quota.
 - `SettingsService.save(input)` — validated settings write.

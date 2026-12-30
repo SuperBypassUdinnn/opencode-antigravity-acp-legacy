@@ -14,7 +14,7 @@ import { writeUserConfig } from "../config/writer"
 import { DEFAULT_CONFIG } from "../config/schema"
 import type { PluginPaths } from "../paths"
 import { createOpencodeSessionStore } from "../acp/host/opencode-session-store"
-import { buildProfileEnvironment, S1_BLOCKED_ENV_VARIABLES } from "./dotfiles"
+import { buildProfileRuntimeEnvironment, S1_BLOCKED_ENV_VARIABLES } from "./dotfiles"
 import { createSessionProfileStore } from "./store"
 import { ProfileService } from "./service"
 import { ProfileRuntimeManager } from "./runtime-manager"
@@ -99,7 +99,7 @@ function makeFixture(overrides: { replaySupported?: boolean } = {}) {
     registry,
     baseEnv: env,
     blockedVariables: S1_BLOCKED_ENV_VARIABLES,
-    buildProfileEnvironment,
+    buildProfileRuntimeEnvironment,
   })
   const healthStore: ProfileHealthStore = createProfileHealthStore(opencodeStorage)
   const healthService = new ProfileHealthService({
@@ -384,7 +384,7 @@ describe("ProfileRequestRouter bench guard", () => {
       registry: new ChildRegistry(4),
       baseEnv: env,
       blockedVariables: S1_BLOCKED_ENV_VARIABLES,
-      buildProfileEnvironment,
+      buildProfileRuntimeEnvironment,
     })
     const freshHealthStore = createProfileHealthStore(opencodeStorage)
     const freshHealthService = new ProfileHealthService({

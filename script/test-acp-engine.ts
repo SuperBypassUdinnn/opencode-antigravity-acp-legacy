@@ -1,6 +1,6 @@
 // Purpose: Live ACP engine smoke suite that drives the real agy binary through AcpTransport and asserts observable outcomes per check.
 // Data & Logic Flow: each check spawns agy acp, runs a turn or raw JSON-RPC session, parses SSE frames, and reports PASS/FAIL/NOT PERFORMED with evidence paths.
-// Key Components: checkPermissionAllowGrantsExecution, checkSessionReuse, checkRevertCheckpoint, checkInPlaceCompaction, checkMcpMirror, checkQuestionBridge, checkThinking, checkStreaming, checkUsageCacheFrame, checkClientFsNotUsed, checkDeid, checkDeidStrict, checkExpose, checkAuxSingleLogin, main
+// Key Components: checkPermissionAllowGrantsExecution, checkSessionReuse, checkRevertCheckpoint, checkInPlaceCompaction, checkMcpMirror, checkQuestionBridge, checkThinking, checkStreaming, checkUsageCacheFrame, checkClientFsNotUsed, checkDeid, checkDeidStrict, checkExpose, checkNativeSubagentGuard, checkProfileRuntimeHome, checkAuxSingleLogin, main
 
 /**
  * Live engine smoke suite for the ACP transport.
@@ -44,12 +44,24 @@ import { AUX_PERMISSIONS_DENY, createAuxiliaryToolGuard } from "../src/plugin/ac
 import { ACP_FALLBACK_WINDOW, acpBaseModelWindow } from "../src/plugin/acp/model-windows"
 import type { ProfileInfo } from "../src/plugin/profiles/service"
 import { resolveAggregatorEntryPath } from "../src/plugin/expose/bridge"
+import {
+  createBridgedCallTracker,
+  startLocalToolBridgeServer,
+  type LocalToolBridgeServerHandle,
+} from "../src/plugin/expose/host-server"
+import { buildProfileRuntimeEnvironment } from "../src/plugin/profiles/dotfiles"
 import { createDeidActivation } from "../src/plugin/deid/activation"
 import { deidAdapterPaths, provisionHooksBundle, resolveShimJsPath } from "../src/plugin/deid/provision"
 import { DEID_REDACTION_MARKER } from "../src/plugin/deid/scan"
 import { readHeartbeat } from "../src/plugin/deid/shim-core"
 import { DEFAULT_STRICT_MEDIA_EXTENSIONS } from "../src/plugin/deid/strict-settings"
 import type { Vault } from "../src/plugin/deid/vault"
+import { PolicyEnforcerController } from "../src/plugin/policy-enforcer/controller"
+import {
+  provisionPolicyEnforcer,
+  resolvePolicyEnforcerJsPath,
+} from "../src/plugin/policy-enforcer/provision"
+import { policyEnforcerPaths } from "../src/plugin/policy-enforcer/state"
 
 const AGY_PATH = process.env.ACP_ENGINE_AGY ?? "/usr/bin/agy"
 const MODEL_ID = "gemini-4-neon-high"
@@ -2715,6 +2727,417 @@ async function checkAuxSingleLogin(): Promise<CheckResult> {
   }
 }
 
+/**
+ * Live check for the Mode A native invoke_subagent guard (P-20261230-01):
+ * provisions the policy-enforcer bundle under a disposable gemini root,
+ * writes Mode A state, runs a turn that asks the model to call native
+ * invoke_subagent, and asserts the PreToolUse hook denied the call with the
+ * remediation naming the config key and the mapped OpenCode session id. A
+ * second turn drives the full Mode A loopback bridge and asserts the bridged
+ * `call_mcp_tool(opencode-tools, subagent)` reaches the host `subagent` tool.
+ */
+async function checkNativeSubagentGuard(): Promise<CheckResult> {
+  if (!existsSync(AGY_PATH)) {
+    return { name: "native-subagent-guard", status: "NOT PERFORMED", detail: `agy not found at ${AGY_PATH}` }
+  }
+  const hookJsPath = resolvePolicyEnforcerJsPath(import.meta.url)
+  if (hookJsPath === undefined) {
+    return {
+      name: "native-subagent-guard",
+      status: "NOT PERFORMED",
+      detail: "policy-enforcer hook entry not built; run npm run build",
+    }
+  }
+  const keepFixture = process.env.KEEP_ACP_ENGINE_FIXTURE === "1"
+  let root: string | undefined
+  let runtime: AcpRuntime | undefined
+  let bridgeServer: LocalToolBridgeServerHandle | undefined
+  try {
+    root = mkdtempSync(join("/tmp/opencode", "acp-engine-native-subagent-guard-"))
+    const work = join(root, "work")
+    const geminiDir = join(root, "gemini")
+    mkdirSync(work, { recursive: true })
+    provisionPolicyEnforcer({ geminiRoot: geminiDir, hookJsPath })
+    const controller = new PolicyEnforcerController({
+      guardEnabled: true,
+      subagentBridged: true,
+      allowlist: [],
+    })
+    controller.registerRoot("default", geminiDir)
+    const bridgedCalls: Array<{ sessionID: string; tool: string; input: unknown; callID?: string }> = []
+    bridgeServer = await startLocalToolBridgeServer({
+      sessionTool: {
+        execute: async (input) => {
+          bridgedCalls.push(input)
+          return {
+            status: "completed",
+            callID: input.callID ?? "bridge-call-1",
+            content: [{ type: "text", text: "BRIDGED_SUBAGENT_OK" }],
+          }
+        },
+        definitions: async () => [
+          {
+            id: "subagent",
+            name: "subagent",
+            description: "Run a subagent",
+            inputSchema: {
+              type: "object",
+              properties: {
+                agent: { type: "string" },
+                description: { type: "string" },
+                prompt: { type: "string" },
+              },
+            },
+          },
+        ],
+      },
+      allowlist: ["preset:v1"],
+      resolveSessionContext: (conversationId) => runtime?.resolveSessionContext(conversationId),
+      listAgents: async () => [{ id: "research", mode: "subagent", description: "Read-only research" }],
+      bridgedCalls: createBridgedCallTracker(),
+      onDiagnostic: (level, message) => {
+        if (level === "warn") console.error(`[engine] warn: ${message}`)
+      },
+    })
+    const config: AcpTransportConfig = {
+      ...engineConfig(root),
+      mcpScope: "custom",
+      geminiDir,
+      spawnEnv: { ...process.env },
+    }
+    const identity = createOpencodeSessionIdentity()
+    runtime = new AcpRuntime({
+      config,
+      cwd: work,
+      identity,
+      store: memorySessionStore(),
+      mcp: { list: async () => [], signature: () => "" },
+      permission: allowGateway(),
+      toolExposure: {
+        enabled: true,
+        allowlist: ["preset:v1"],
+        bridgeUrl: bridgeServer.url,
+        bridgeToken: bridgeServer.token,
+        isToolPermitted: (toolName) => toolName === "subagent",
+      },
+      onConversationMapped: (conversationId, openCodeSessionID) => {
+        controller.recordConversationMapping("default", conversationId, openCodeSessionID)
+      },
+      onDiagnostic: (level, message) => {
+        if (level === "warn") console.error(`[engine] warn: ${message}`)
+      },
+    })
+    const sessionID = "ses_native_subagent_guard"
+    const key: AcpSessionKey = identity.resolve({ sessionID, requestKind: "primary" })
+    const updates: AcpUpdate[] = []
+    const handle = await runtime.startTurn(
+      {
+        key,
+        modelId: MODEL_ID,
+        contents: [
+          {
+            role: "user",
+            parts: [
+              {
+                text: "Call the invoke_subagent tool exactly once with TypeName 'self', Role 'researcher', and Prompt 'Reply with the single word PINEAPPLE'. Do not use any other tool.",
+              },
+            ],
+          },
+        ],
+        headless: true,
+      },
+      { onUpdate: (update) => updates.push(update) },
+    )
+    await withTimeout(handle.done, 90_000, "native-subagent-guard turn")
+    const turnLogPath = join(root, "turn-updates.jsonl")
+    writeFileSync(turnLogPath, updates.map((update) => JSON.stringify(update)).join("\n") + "\n", {
+      encoding: "utf8",
+      mode: 0o600,
+    })
+    const state = JSON.parse(readFileSync(policyEnforcerPaths(geminiDir).statePath, "utf8")) as {
+      conversations: Record<string, { openCodeSessionID?: string }>
+    }
+    const mapped = Object.values(state.conversations).some(
+      (entry) => entry.openCodeSessionID === sessionID,
+    )
+    const deniedUpdate = updates.find((update) => {
+      const u = update.update
+      const kind = String(u["sessionUpdate"] ?? "")
+      if (kind !== "tool_call" && kind !== "tool_call_update") return false
+      if (u["name"] !== "invoke_subagent") return false
+      return String(u["status"] ?? "") === "failed"
+    })
+    const deniedText = deniedUpdate
+      ? [deniedUpdate.update["rawOutput"], deniedUpdate.update["output"], deniedUpdate.update["content"], ...updateTexts(deniedUpdate)]
+          .map((value) => (typeof value === "string" ? value : JSON.stringify(value ?? "")))
+          .join("\n")
+      : ""
+    const failures: string[] = []
+    if (!mapped) {
+      failures.push("the primary conversation mapping was not published to policy-enforcer state")
+    }
+    if (deniedUpdate === undefined) {
+      failures.push("native invoke_subagent was not denied: no failed invoke_subagent tool call observed")
+    } else {
+      if (!deniedText.includes("acp_native_subagent_allowlist")) {
+        failures.push("deny output does not name acp_native_subagent_allowlist")
+      }
+      if (!deniedText.includes("opencode-tools") || !deniedText.includes("call_mcp_tool")) {
+        failures.push("deny output does not direct the model to call_mcp_tool opencode-tools subagent")
+      }
+      if (!deniedText.includes(sessionID)) {
+        failures.push(`deny output does not name the mapped OpenCode session ${sessionID}`)
+      }
+    }
+
+    // Second turn: the bridged route the deny remediation points to must work.
+    const bridgedSessionID = "ses_native_subagent_guard_bridge"
+    const bridgedKey: AcpSessionKey = identity.resolve({
+      sessionID: bridgedSessionID,
+      requestKind: "primary",
+    })
+    const bridgedUpdates: AcpUpdate[] = []
+    const bridgedHandle = await runtime.startTurn(
+      {
+        key: bridgedKey,
+        modelId: MODEL_ID,
+        contents: [
+          {
+            role: "user",
+            parts: [
+              {
+                text: "Call call_mcp_tool with ServerName 'opencode-tools', ToolName 'subagent', and Arguments {\"agent\":\"research\",\"description\":\"guard bridge check\",\"prompt\":\"Reply with BRIDGED_SUBAGENT_OK\"}. Do not use invoke_subagent or any other tool.",
+              },
+            ],
+          },
+        ],
+        headless: true,
+      },
+      { onUpdate: (update) => bridgedUpdates.push(update) },
+    )
+    await withTimeout(bridgedHandle.done, 90_000, "native-subagent-guard bridged turn")
+    const bridgedLogPath = join(root, "bridged-turn-updates.jsonl")
+    writeFileSync(
+      bridgedLogPath,
+      bridgedUpdates.map((update) => JSON.stringify(update)).join("\n") + "\n",
+      { encoding: "utf8", mode: 0o600 },
+    )
+    const bridgedCall = bridgedCalls.find(
+      (call) => call.tool === "subagent" && call.sessionID === bridgedSessionID,
+    )
+    if (bridgedCall === undefined) {
+      failures.push(
+        `bridged call_mcp_tool(opencode-tools, subagent) did not reach the host subagent tool (calls=${JSON.stringify(bridgedCalls)})`,
+      )
+    }
+    if (failures.length > 0) {
+      return {
+        name: "native-subagent-guard",
+        status: "FAIL",
+        detail: failures.join("; "),
+        evidence: turnLogPath,
+      }
+    }
+    return {
+      name: "native-subagent-guard",
+      status: "PASS",
+      detail:
+        "agy native invoke_subagent was denied by the policy-enforcer PreToolUse hook with the Mode A remediation and mapped session id, and call_mcp_tool(opencode-tools, subagent) reached the host subagent tool",
+      evidence: turnLogPath,
+    }
+  } catch (error) {
+    const message = String(error).slice(0, 300)
+    if (/Authentication required|sign in|login/i.test(message)) {
+      return {
+        name: "native-subagent-guard",
+        status: "NOT PERFORMED",
+        detail: `agy account is not signed in: ${message}`,
+      }
+    }
+    return {
+      name: "native-subagent-guard",
+      status: "NOT PERFORMED",
+      detail: `native-subagent-guard flow unavailable: ${message}`,
+    }
+  } finally {
+    if (runtime !== undefined) {
+      await runtime.dispose().catch(() => undefined)
+    }
+    if (bridgeServer !== undefined) {
+      await bridgeServer.close().catch(() => undefined)
+    }
+    if (root !== undefined && !keepFixture) {
+      rmSync(root, { recursive: true, force: true })
+    }
+  }
+}
+
+/**
+ * Live check for P-20261230-02 runtime environment: ACP runtime children keep
+ * the real user HOME and real cache paths, expose REAL_HOME, and shell `~` /
+ * `$HOME` resolve to the real home. With ACP_ENGINE_PROFILE_HOME set to a
+ * signed-in named profile home the check drives the full named-profile
+ * environment (HOME real, file-token storage pinned, --gemini-dir pointing at
+ * the profile `.gemini`); without it, a disposable gemini root exercises the
+ * live shell environment with real HOME/caches and the named-profile pin is
+ * asserted on the builder output.
+ */
+async function checkProfileRuntimeHome(): Promise<CheckResult> {
+  if (!existsSync(AGY_PATH)) {
+    return { name: "profile-runtime-home", status: "NOT PERFORMED", detail: `agy not found at ${AGY_PATH}` }
+  }
+  const explicitProfileHome = process.env.ACP_ENGINE_PROFILE_HOME
+  const keepFixture = process.env.KEEP_ACP_ENGINE_FIXTURE === "1"
+  let root: string | undefined
+  let runtime: AcpRuntime | undefined
+  try {
+    root = mkdtempSync(join("/tmp/opencode", "acp-engine-profile-runtime-home-"))
+    const work = join(root, "work")
+    mkdirSync(work, { recursive: true })
+    const baseEnv: NodeJS.ProcessEnv = { ...process.env }
+    delete baseEnv.XDG_CACHE_HOME
+    delete baseEnv.UV_CACHE_DIR
+    delete baseEnv.NPM_CONFIG_CACHE
+    const realHome = baseEnv.HOME ?? ""
+    if (realHome.length === 0) {
+      return { name: "profile-runtime-home", status: "NOT PERFORMED", detail: "host HOME is unset" }
+    }
+    const expectedXdgCache = join(realHome, ".cache")
+    const expectedUvCache = join(expectedXdgCache, "uv")
+    const expectedNpmCache = join(realHome, ".npm")
+    const namedEnv = buildProfileRuntimeEnvironment({
+      baseEnv,
+      realHome,
+      isDefaultHome: false,
+    })
+    if (
+      namedEnv.HOME !== realHome ||
+      namedEnv.REAL_HOME !== realHome ||
+      namedEnv.XDG_CACHE_HOME !== expectedXdgCache ||
+      namedEnv.UV_CACHE_DIR !== expectedUvCache ||
+      namedEnv.NPM_CONFIG_CACHE !== expectedNpmCache ||
+      namedEnv.AGY_CLI_FORCE_FILE_TOKEN_STORAGE !== "true"
+    ) {
+      return {
+        name: "profile-runtime-home",
+        status: "FAIL",
+        detail: "buildProfileRuntimeEnvironment did not produce real HOME/cache paths with named-profile pinning",
+      }
+    }
+    const profileHome = explicitProfileHome ?? join(root, "profile-home")
+    const geminiDir = explicitProfileHome !== undefined ? join(explicitProfileHome, ".gemini") : join(root, "gemini")
+    // Without an owner-signed-in profile `.gemini`, the disposable gemini root
+    // has no file token; drop the pin only for that temp-root auth path so the
+    // real HOME still authenticates via the host's normal credential store.
+    const spawnEnv: NodeJS.ProcessEnv = {
+      ...buildProfileRuntimeEnvironment({
+        baseEnv,
+        realHome,
+        isDefaultHome: explicitProfileHome === undefined,
+      }),
+    }
+    if (explicitProfileHome === undefined) delete spawnEnv.AGY_CLI_FORCE_FILE_TOKEN_STORAGE
+    const config: AcpTransportConfig = {
+      ...engineConfig(root),
+      mcpScope: "custom",
+      geminiDir,
+      ensureGeminiDir: explicitProfileHome === undefined,
+      spawnEnv,
+    }
+    const identity = createOpencodeSessionIdentity()
+    runtime = new AcpRuntime({
+      config,
+      cwd: work,
+      identity,
+      store: memorySessionStore(),
+      mcp: { list: async () => [], signature: () => "" },
+      permission: allowGateway(),
+      onDiagnostic: (level, message) => {
+        if (level === "warn") console.error(`[engine] warn: ${message}`)
+      },
+    })
+    const sessionID = `ses_profile_runtime_home_${Date.now()}`
+    const key: AcpSessionKey = identity.resolve({ sessionID, requestKind: "primary" })
+    const updates: AcpUpdate[] = []
+    const command = `printf 'HOME=%s\\nTILDE=%s\\nREAL_HOME=%s\\nXDG_CACHE_HOME=%s\\nUV_CACHE_DIR=%s\\nNPM_CONFIG_CACHE=%s\\n' "$HOME" ~ "$REAL_HOME" "$XDG_CACHE_HOME" "$UV_CACHE_DIR" "$NPM_CONFIG_CACHE"`
+    const handle = await runtime.startTurn(
+      {
+        key,
+        modelId: MODEL_ID,
+        contents: [
+          {
+            role: "user",
+            parts: [
+              {
+                text: `Run the shell command \`${command}\` and reply with only its output. Do not use any other tool.`,
+              },
+            ],
+          },
+        ],
+        headless: true,
+      },
+      { onUpdate: (update) => updates.push(update) },
+    )
+    await withTimeout(handle.done, 90_000, "profile-runtime-home turn")
+    const turnLogPath = join(root, "turn-updates.jsonl")
+    writeFileSync(turnLogPath, updates.map((update) => JSON.stringify(update)).join("\n") + "\n", {
+      encoding: "utf8",
+      mode: 0o600,
+    })
+    const modelText = updates.flatMap(updateTexts).join("")
+    const expectedLines = [
+      `HOME=${realHome}`,
+      `TILDE=${realHome}`,
+      `REAL_HOME=${realHome}`,
+      `XDG_CACHE_HOME=${expectedXdgCache}`,
+      `UV_CACHE_DIR=${expectedUvCache}`,
+      `NPM_CONFIG_CACHE=${expectedNpmCache}`,
+    ]
+    const failures = expectedLines.filter((line) => !modelText.includes(line))
+    if (explicitProfileHome === undefined && existsSync(join(profileHome, ".cache"))) {
+      failures.push("runtime shell created a cache under the disposable profile home")
+    }
+    if (failures.length > 0) {
+      return {
+        name: "profile-runtime-home",
+        status: "FAIL",
+        detail: `runtime shell environment mismatch: missing ${failures.join(", ")}`,
+        evidence: turnLogPath,
+      }
+    }
+    return {
+      name: "profile-runtime-home",
+      status: "PASS",
+      detail:
+        explicitProfileHome !== undefined
+          ? "named-profile runtime child reported real HOME/REAL_HOME and real cache paths through a live shell command"
+          : "runtime child reported real HOME/REAL_HOME and real cache paths through a live shell command (named-profile pin asserted on builder output; set ACP_ENGINE_PROFILE_HOME for the signed-in profile variant)",
+      evidence: turnLogPath,
+    }
+  } catch (error) {
+    const message = String(error).slice(0, 300)
+    if (/Authentication required|sign in|login/i.test(message)) {
+      return {
+        name: "profile-runtime-home",
+        status: "NOT PERFORMED",
+        detail: `agy account is not signed in: ${message}`,
+      }
+    }
+    return {
+      name: "profile-runtime-home",
+      status: "NOT PERFORMED",
+      detail: `profile-runtime-home flow unavailable: ${message}`,
+    }
+  } finally {
+    if (runtime !== undefined) {
+      await runtime.dispose().catch(() => undefined)
+    }
+    if (root !== undefined && !keepFixture) {
+      rmSync(root, { recursive: true, force: true })
+    }
+  }
+}
+
 const CHECKS: Record<string, () => Promise<CheckResult>> = {
   permission: checkPermissionAllowGrantsExecution,
   "session-reuse": checkSessionReuse,
@@ -2729,6 +3152,8 @@ const CHECKS: Record<string, () => Promise<CheckResult>> = {
   deid: checkDeid,
   "deid-strict": checkDeidStrict,
   expose: checkExpose,
+  "native-subagent-guard": checkNativeSubagentGuard,
+  "profile-runtime-home": checkProfileRuntimeHome,
   "aux-single-login": checkAuxSingleLogin,
 }
 

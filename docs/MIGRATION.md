@@ -59,8 +59,10 @@ HOME=<profile home> agy logout --no-browser
 
 The plugin never copies, exports, imports, or pools credentials. Each profile is
 added only through agy's own login (`agy login`). Profile credentials stay owned by
-agy and scoped by `$HOME`; `--gemini-dir` / `acp_gemini_dir` is never credential
-isolation.
+agy and isolated under each profile's `.gemini` root; login/logout/status and
+quota commands run with `HOME=<profile home>`, while ACP runtime children keep the
+real `HOME` and pass `--gemini-dir <profile.home>/.gemini` with file-token storage
+pinned (on agy 1.6.4 this redirects credential lookup as well as state).
 
 ## Old native-provider sessions fail as a missing provider
 
@@ -95,10 +97,12 @@ credential backup content is logged by the plugin.
 ## Named profiles: single-stage login
 
 agy resolves its state and OAuth credentials under the directory given by
-`--gemini-dir` (which also redirects credential lookup; agy offers no separate
-credential-path setting). Named profiles therefore run with `mcp_scope`
-`inherit`: agy state and credentials live inside the profile HOME, so a named
-profile works out of the box with its own sign-in.
+`--gemini-dir` when file-token storage is pinned (agy offers no separate
+credential-path setting). Named profiles keep their credentials, conversations,
+and plugin state under `<profile.home>/.gemini`; ACP runtime children derive
+`--gemini-dir <profile.home>/.gemini` and keep the real user `HOME` for child
+shells, while login/logout/status and quota commands run with
+`HOME=<profile home>`. Existing `<profile.home>/.gemini` data needs no migration.
 
 Consequences when upgrading an existing named profile:
 

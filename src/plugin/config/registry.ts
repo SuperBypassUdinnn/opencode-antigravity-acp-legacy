@@ -80,6 +80,8 @@ const acpDeidStrictMediaExtensionsSchema = z.array(z.string()).default([...DEFAU
 const acpDeidStrictDenyToolsSchema = z.array(z.string()).default([]);
 const acpToolExposeSchema = z.boolean().default(false);
 const acpToolExposeAllowlistSchema = z.array(z.string()).default([]);
+const acpNativeSubagentGuardSchema = z.boolean().default(true);
+const acpNativeSubagentAllowlistSchema = z.array(z.string()).default([]);
 const debugSchema = z.boolean().default(false);
 
 // ---------------------------------------------------------------------------
@@ -112,6 +114,8 @@ export const AntigravityConfigSchema = z.object({
   acp_deid_strict_deny_tools: acpDeidStrictDenyToolsSchema,
   acp_tool_expose: acpToolExposeSchema,
   acp_tool_expose_allowlist: acpToolExposeAllowlistSchema,
+  acp_native_subagent_guard: acpNativeSubagentGuardSchema,
+  acp_native_subagent_allowlist: acpNativeSubagentAllowlistSchema,
   acp_subagent_shadow_sessions: acpSubagentShadowSessionsSchema,
   acp_revert_checkpoints: acpRevertCheckpointsSchema,
   acp_revert_max_forks_per_process: acpRevertMaxForksPerProcessSchema,
@@ -298,7 +302,7 @@ export const SETTINGS: readonly SettingDefinition[] = [
     status: "verified",
     since: "1.6.0",
     scope: "both",
-    description: "Gemini/agy settings directory used when acp_mcp_scope is custom, passed to agy acp --gemini-dir unchanged. Never credential isolation.",
+    description: "Gemini/agy settings directory used when acp_mcp_scope is custom, passed to agy acp --gemini-dir unchanged. On agy 1.6.4 with file-token storage pinned, --gemini-dir redirects credential lookup as well as state, isolating named profiles without rewriting HOME; login/quota commands still use the profile HOME.",
   },
   {
     key: "acp_mcp_include",
@@ -420,6 +424,28 @@ export const SETTINGS: readonly SettingDefinition[] = [
     since: "1.6.3",
     scope: "both",
     description: "Allowlist of OpenCode-owned tool and capability entries bridged as MCP tools for agy when acp_tool_expose is on. Supports exact tool ids/names, <namespace>:* wildcards, and presets (preset:coding, preset:gui, preset:v1). A non-overridable built-in denylist always blocks core built-in and loop tools (read, write, edit, patch, shell, grep, glob, question, todowrite, execute, file_diff, cancel). Empty allowlist exposes nothing; uninstalled entries are ignored silently. Calls are permission-gated through the existing gateway. Auxiliary sessions never see bridged tools.",
+  },
+  {
+    key: "acp_native_subagent_guard",
+    schema: acpNativeSubagentGuardSchema,
+    defaultValue: true,
+    channel: "acp-config",
+    applies: "turn",
+    status: "verified",
+    since: "1.6.4",
+    scope: "both",
+    description: "Deny agy native invoke_subagent through the policy-enforcer PreToolUse hook while Mode A is active (acp_tool_expose on and OpenCode subagent bridged). Default true; set false to disable the guard. Mode B is always pass-through.",
+  },
+  {
+    key: "acp_native_subagent_allowlist",
+    schema: acpNativeSubagentAllowlistSchema,
+    defaultValue: [],
+    channel: "acp-config",
+    applies: "turn",
+    status: "verified",
+    since: "1.6.4",
+    scope: "both",
+    description: "OpenCode session IDs permitted to call agy native invoke_subagent in Mode A despite acp_native_subagent_guard. The exemption applies only to the conversation mapped to the listed OpenCode session and is never inherited by bridged child or shadow conversations.",
   },
   {
     key: "acp_subagent_shadow_sessions",

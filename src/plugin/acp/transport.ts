@@ -235,6 +235,10 @@ export interface AcpTransportConfig {
   autoApprove: boolean
   mcpScope: "managed" | "isolated" | "inherit" | "custom"
   geminiDir: string
+  // When true, a missing custom geminiDir is created on spawn (used for the
+  // derived named-profile root <profile.home>/.gemini). Explicit user
+  // acp_gemini_dir configuration keeps the strict missing-directory error.
+  ensureGeminiDir?: boolean
   disableTelemetry: boolean
   maxConcurrentChildren: number
   toolNarration?: AcpToolNarrationMode
@@ -255,9 +259,10 @@ export interface AcpTransportConfig {
   // "in-place" reuses the warm loaded primary session with tool-free gating
   // and automatic aux fallback; "aux" always uses the isolated auxiliary child.
   compactionStrategy?: "in-place" | "aux"
-  // Per-profile spawn environment (HOME set to the profile home, credential
-  // variables stripped). Used as-is for the agy child; real HOME is never merged
-  // back in. AGY_CLI_DISABLE_AUTO_UPDATE is always added by the connection.
+  // Per-profile spawn environment (real HOME and cache paths retained for
+  // runtime children, S1 credential variables stripped, named profiles pinned
+  // to file-token storage). Used as-is for the agy child;
+  // AGY_CLI_DISABLE_AUTO_UPDATE is always added by the connection.
   spawnEnv?: NodeJS.ProcessEnv
   // The profile this transport's stack runs under, passed to auxiliary turns so
   // the guard can enforce the per-profile deny-all settings.
