@@ -465,6 +465,7 @@ export const AntigravityV2Plugin = Plugin.define({
       buildProfileRuntimeEnvironment,
       baseEnv: process.env,
       blockedVariables: S1_BLOCKED_ENV_VARIABLES,
+      sharedConversationsDir: paths.sharedConversationsDir,
       provisionSubagentReporter: subagentShadowEnabled && shadowSessionApi !== undefined,
       policyEnforcer: {
         enabled: bridgeServer !== undefined,

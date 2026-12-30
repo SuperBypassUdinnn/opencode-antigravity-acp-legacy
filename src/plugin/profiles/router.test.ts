@@ -54,7 +54,11 @@ function profile(id: string, home: string) {
   return { id, home, builtin: id === "default", ownership: id === "default" ? "builtin" : "plugin", currentDefault: id === "default" } as { id: string; home: string; builtin: boolean; ownership: "builtin" | "plugin" | "user"; currentDefault: boolean }
 }
 
-function makeFixture(overrides: { replaySupported?: boolean } = {}) {
+function makeFixture(overrides: {
+  replaySupported?: boolean
+  mcpScope?: "managed" | "isolated" | "inherit" | "custom"
+  geminiDir?: string
+} = {}) {
   const root = makeRoot()
   const realHome = join(root, "home")
   const configDir = join(root, "config")
@@ -94,12 +98,17 @@ function makeFixture(overrides: { replaySupported?: boolean } = {}) {
   const manager = new ProfileRuntimeManager({
     sessionBindings,
     storage: opencodeStorage,
-    transportConfig: baseConfig as never,
+    transportConfig: {
+      ...baseConfig,
+      ...(overrides.mcpScope !== undefined ? { mcpScope: overrides.mcpScope } : {}),
+      ...(overrides.geminiDir !== undefined ? { geminiDir: overrides.geminiDir } : {}),
+    } as never,
     cwd: root,
     spawnProcess,
     registry,
     baseEnv: env,
     blockedVariables: S1_BLOCKED_ENV_VARIABLES,
+    sharedConversationsDir: paths.sharedConversationsDir,
     buildProfileRuntimeEnvironment,
   })
   const healthStore: ProfileHealthStore = createProfileHealthStore(opencodeStorage)
@@ -273,7 +282,13 @@ describe("ProfileRequestRouter", () => {
     expect(await manager.hasStoredSession("default", "ses_1")).toBe(true)
 
     const result = await router.selectSessionProfile("ses_1", "alpha")
-    expect(result).toEqual({ ok: true, previous: "default", unchanged: false, hadStoredSession: true })
+    expect(result).toEqual({
+      ok: true,
+      previous: "default",
+      unchanged: false,
+      hadStoredSession: true,
+      continuedConversation: false,
+    })
     expect(await manager.hasStoredSession("default", "ses_1")).toBe(false)
     expect(await sessionBindings.get("ses_1")).toBe("alpha")
 
@@ -552,7 +567,13 @@ describe("ProfileRequestRouter bench guard", () => {
     expect(await manager.hasStoredSession("default", "ses_1")).toBe(true)
 
     const result = await router.selectSessionProfile("ses_1", "alpha")
-    expect(result).toEqual({ ok: true, previous: "default", unchanged: false, hadStoredSession: true })
+    expect(result).toEqual({
+      ok: true,
+      previous: "default",
+      unchanged: false,
+      hadStoredSession: true,
+      continuedConversation: false,
+    })
     expect(removeBindingSpy).not.toHaveBeenCalled()
     expect(await sessionBindings.get("ses_1")).toBe("alpha")
     for (const keyID of ["primary:ses_1", "aux:ses_1:title", "aux:ses_1:compaction", "aux:ses_1:generate"]) {
@@ -588,5 +609,134 @@ describe("ProfileRequestRouter bench guard", () => {
       },
     })
     await manager.dispose()
+  })
+
+  it("preserves shared primary session across profile switches even when replaySupported is false", async () => {
+    const xdgData = makeRoot()
+    const previous = process.env.XDG_DATA_HOME
+    process.env.XDG_DATA_HOME = xdgData
+    const { router, manager, sessionBindings, storage, profileService, diagnostics } = makeFixture({
+      replaySupported: false,
+      mcpScope: "managed",
+      geminiDir: "",
+    })
+    try {
+      await profileService.bindSession("ses_shared", "default")
+      const sharedRecord = {
+        v: 1 as const,
+        keyID: "primary:ses_shared",
+        openCodeSessionID: "ses_shared",
+        agySessionID: "agy-shared-1",
+        modelID: "gemini-4-neon-high",
+        fingerprints: ["fp-1"],
+        mcpServers: [],
+        mcpSignature: "",
+        updatedAt: new Date().toISOString(),
+      }
+      storage.set("acp/session/shared/primary:ses_shared", sharedRecord)
+      storage.set("acp/session/default/aux:ses_shared:title", {
+        ...sharedRecord,
+        keyID: "aux:ses_shared:title",
+        agySessionID: "agy-default-title",
+      })
+
+      const result = await router.selectSessionProfile("ses_shared", "alpha")
+      expect(result).toEqual({
+        ok: true,
+        previous: "default",
+        unchanged: false,
+        hadStoredSession: true,
+        continuedConversation: true,
+      })
+      expect(await sessionBindings.get("ses_shared")).toBe("alpha")
+      expect(storage.get("acp/session/shared/primary:ses_shared")).toEqual(sharedRecord)
+      expect(storage.has("acp/session/default/aux:ses_shared:title")).toBe(false)
+      expect(diagnostics).toContainEqual({
+        level: "debug",
+        message: "ACP: session profile switched",
+        fields: {
+          openCodeSessionID: "ses_shared",
+          previousProfileID: "default",
+          targetProfileID: "alpha",
+          hadStoredSession: true,
+          clearedKeysCount: 3,
+          continuedConversation: true,
+        },
+      })
+    } finally {
+      process.env.XDG_DATA_HOME = previous
+      await manager.dispose()
+    }
+  })
+
+  it("migrates legacy profile-scoped primary record into shared during selectSessionProfile", async () => {
+    const xdgData = makeRoot()
+    const previous = process.env.XDG_DATA_HOME
+    process.env.XDG_DATA_HOME = xdgData
+    const { router, manager, sessionBindings, storage, profileService } = makeFixture({
+      replaySupported: false,
+      mcpScope: "managed",
+      geminiDir: "",
+    })
+    try {
+      await profileService.bindSession("ses_mig", "default")
+      const legacyRecord = {
+        v: 1 as const,
+        keyID: "primary:ses_mig",
+        openCodeSessionID: "ses_mig",
+        agySessionID: "agy-mig-1",
+        modelID: "gemini-4-neon-high",
+        fingerprints: ["fp-mig"],
+        mcpServers: [],
+        mcpSignature: "",
+        updatedAt: new Date().toISOString(),
+      }
+      storage.set("acp/session/default/primary:ses_mig", legacyRecord)
+
+      const result = await router.selectSessionProfile("ses_mig", "alpha")
+      expect(result).toEqual({
+        ok: true,
+        previous: "default",
+        unchanged: false,
+        hadStoredSession: true,
+        continuedConversation: true,
+      })
+      expect(await sessionBindings.get("ses_mig")).toBe("alpha")
+      expect(storage.get("acp/session/shared/primary:ses_mig")).toEqual(legacyRecord)
+      expect(storage.has("acp/session/default/primary:ses_mig")).toBe(false)
+    } finally {
+      process.env.XDG_DATA_HOME = previous
+      await manager.dispose()
+    }
+  })
+
+  it("refuses explicit acp_gemini_dir switches with replay-required when replaySupported is false", async () => {
+    const explicitDir = makeRoot()
+    const { router, manager, sessionBindings, storage, profileService } = makeFixture({
+      replaySupported: false,
+      mcpScope: "custom",
+      geminiDir: explicitDir,
+    })
+    try {
+      await profileService.bindSession("ses_exp", "default")
+      storage.set("acp/session/default/primary:ses_exp", {
+        v: 1,
+        keyID: "primary:ses_exp",
+        openCodeSessionID: "ses_exp",
+        agySessionID: "agy-exp-1",
+        modelID: "gemini-4-neon-high",
+        fingerprints: [],
+        mcpServers: [],
+        mcpSignature: "",
+        updatedAt: new Date().toISOString(),
+      })
+
+      const result = await router.selectSessionProfile("ses_exp", "alpha")
+      expect(result).toEqual({ ok: false, code: "replay-required", message: expect.any(String) })
+      expect(await sessionBindings.get("ses_exp")).toBe("default")
+      expect(storage.has("acp/session/default/primary:ses_exp")).toBe(true)
+    } finally {
+      await manager.dispose()
+    }
   })
 })

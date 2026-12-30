@@ -2,12 +2,19 @@
 // Data & Logic Flow: vitest suites use an in-memory OpencodeStorage and assert benches are stored under profile/health, cleared on clearBench, survive store recreation, and serialize concurrent writes.
 // Key Components: createProfileHealthStore, ProfileHealthStore, BenchRecord, makeStorage, benchRecord
 
-import { afterEach, describe, expect, it } from "vitest"
+import { afterEach, describe, expect, it, vi } from "vitest"
 import { mkdtempSync, rmSync } from "node:fs"
 import { join } from "node:path"
 import { tmpdir } from "node:os"
 import type { OpencodeStorage } from "../acp/host/opencode-session-store"
-import { createProfileHealthStore, type BenchRecord, type ProfileHealthStore } from "./health"
+import { createSessionProfileStore } from "./store"
+import type { ProfileRuntimeManager } from "./runtime-manager"
+import {
+  ProfileHealthService,
+  createProfileHealthStore,
+  type BenchRecord,
+  type ProfileHealthStore,
+} from "./health"
 
 const roots: string[] = []
 afterEach(() => {
@@ -152,5 +159,108 @@ describe("createProfileHealthStore", () => {
     ])
     const got = await store.getBench("alpha")
     expect(got?.message).toMatch(/^(one|two)$/)
+  })
+})
+
+describe("ProfileHealthService.retryAfterReview", () => {
+  it("clears shared primary records for sessions still bound to the benched profile and preserves rebound sessions", async () => {
+    const { storage, raw } = makeStorage()
+    const store = createProfileHealthStore(storage)
+    const sessionBindings = createSessionProfileStore(storage)
+    await store.bench("alpha", benchRecord({ message: "alpha benched" }))
+    await sessionBindings.set("ses_still_alpha", "alpha")
+    await sessionBindings.set("ses_moved_to_beta", "beta")
+
+    const makeRecord = (keyID: string, sessionID: string) => ({
+      v: 1,
+      keyID,
+      openCodeSessionID: sessionID,
+      agySessionID: `agy-${keyID}`,
+      modelID: "gemini-4-neon-high",
+      fingerprints: [],
+      mcpServers: [],
+      mcpSignature: "",
+      updatedAt: new Date().toISOString(),
+    })
+    raw.set("acp/session/shared/primary:ses_still_alpha", makeRecord("primary:ses_still_alpha", "ses_still_alpha"))
+    raw.set("acp/session/alpha/aux:ses_still_alpha:title", makeRecord("aux:ses_still_alpha:title", "ses_still_alpha"))
+    raw.set("acp/session/shared/primary:ses_moved_to_beta", makeRecord("primary:ses_moved_to_beta", "ses_moved_to_beta"))
+    raw.set("acp/session/beta/aux:ses_moved_to_beta:title", makeRecord("aux:ses_moved_to_beta:title", "ses_moved_to_beta"))
+
+    const manager = {
+      clearProfile: vi.fn(async (profileID: string) => {
+        await sessionBindings.removeProfileBindings(profileID)
+      }),
+      usesSharedConversations: vi.fn(() => true),
+    } as unknown as ProfileRuntimeManager
+
+    const service = new ProfileHealthService({
+      store,
+      manager,
+      sessionBindings,
+      storage,
+    })
+
+    await service.retryAfterReview("alpha")
+
+    expect(await store.getBench("alpha")).toBeUndefined()
+    expect(raw.has("acp/session/shared/primary:ses_still_alpha")).toBe(false)
+    expect(raw.has("acp/session/alpha/aux:ses_still_alpha:title")).toBe(false)
+    expect(raw.has("acp/session/shared/primary:ses_moved_to_beta")).toBe(true)
+    expect(raw.has("acp/session/beta/aux:ses_moved_to_beta:title")).toBe(true)
+    expect(await sessionBindings.get("ses_still_alpha")).toBeUndefined()
+    expect(await sessionBindings.get("ses_moved_to_beta")).toBe("beta")
+  })
+
+  it("preserves shared primary record if a session is rebound concurrently before cleanup", async () => {
+    const { storage, raw } = makeStorage()
+    const store = createProfileHealthStore(storage)
+    const sessionBindings = createSessionProfileStore(storage)
+    await store.bench("alpha", benchRecord({ message: "alpha benched" }))
+    await sessionBindings.set("ses_race", "alpha")
+
+    raw.set("acp/session/shared/primary:ses_race", {
+      v: 1,
+      keyID: "primary:ses_race",
+      openCodeSessionID: "ses_race",
+      agySessionID: "agy-race",
+      modelID: "gemini-4-neon-high",
+      fingerprints: [],
+      mcpServers: [],
+      mcpSignature: "",
+      updatedAt: new Date().toISOString(),
+    })
+    raw.set("acp/session/alpha/aux:ses_race:title", {
+      v: 1,
+      keyID: "aux:ses_race:title",
+      openCodeSessionID: "ses_race",
+      agySessionID: "agy-race-title",
+      modelID: "gemini-4-neon-high",
+      fingerprints: [],
+      mcpServers: [],
+      mcpSignature: "",
+      updatedAt: new Date().toISOString(),
+    })
+
+    const manager = {
+      clearProfile: vi.fn(async () => {
+        // Simulate a concurrent switch moving ses_race to beta before retry deletes records.
+        await sessionBindings.set("ses_race", "beta")
+      }),
+      usesSharedConversations: vi.fn(() => true),
+    } as unknown as ProfileRuntimeManager
+
+    const service = new ProfileHealthService({
+      store,
+      manager,
+      sessionBindings,
+      storage,
+    })
+
+    await service.retryAfterReview("alpha")
+
+    expect(raw.has("acp/session/shared/primary:ses_race")).toBe(true)
+    expect(raw.has("acp/session/alpha/aux:ses_race:title")).toBe(false)
+    expect(await sessionBindings.get("ses_race")).toBe("beta")
   })
 })

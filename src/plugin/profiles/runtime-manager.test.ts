@@ -3,7 +3,7 @@
 // Key Components: ProfileRuntimeManager, ProfileStack, makeManager, stackInfo
 
 import { afterEach, describe, expect, it, vi } from "vitest"
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs"
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { tmpdir } from "node:os"
 import type { AcpTransportConfig } from "../acp/transport"
@@ -72,6 +72,7 @@ function makeManager(overrides: {
   baseEnv?: NodeJS.ProcessEnv
   blockedVariables?: readonly string[]
   transportConfig?: Partial<AcpTransportConfig>
+  sharedConversationsDir?: string
   policyEnforcer?: {
     enabled?: boolean
     provisionHook?: boolean
@@ -83,6 +84,8 @@ function makeManager(overrides: {
 } = {}): {
   manager: ProfileRuntimeManager
   storage: { get: (key: string) => Promise<unknown>; set: (key: string, value: unknown) => Promise<void>; remove: (key: string) => Promise<void> }
+  rawStorage: Map<string, unknown>
+  sharedConversationsDir: string
   sessionBindings: ReturnType<typeof createSessionProfileStore>
   registry: ChildRegistry
   getSpawnCount: () => number
@@ -91,6 +94,7 @@ function makeManager(overrides: {
   spawnedFakes: ReturnType<typeof createFakeAgy>[]
 } {
   const storage = new Map<string, unknown>()
+  const sharedConversationsDir = overrides.sharedConversationsDir ?? join(makeRoot(), "shared", "conversations")
   const opencodeStorage = {
     get: (key: string) => Promise.resolve(storage.get(key)),
     set: (key: string, value: unknown) => { storage.set(key, value); return Promise.resolve() },
@@ -123,6 +127,7 @@ function makeManager(overrides: {
     registry,
     baseEnv: overrides.baseEnv,
     blockedVariables: overrides.blockedVariables,
+    sharedConversationsDir,
     buildProfileRuntimeEnvironment,
     ...(overrides.policyEnforcer !== undefined ? { policyEnforcer: overrides.policyEnforcer } : {}),
     onDiagnostic: overrides.onDiagnostic,
@@ -130,6 +135,8 @@ function makeManager(overrides: {
   return {
     manager,
     storage: opencodeStorage,
+    rawStorage: storage,
+    sharedConversationsDir,
     sessionBindings,
     registry,
     getSpawnCount: () => spawnCount,
@@ -783,6 +790,214 @@ describe("ProfileRuntimeManager single-login auxiliary transport (R9)", () => {
       expect(args[args.indexOf("--cli_dir_name") + 1]).toBe("aux")
       expect(existsSync(join(defaultHome, ".gemini", "antigravity-cli", "aux", "settings.json"))).toBe(true)
       expect(existsSync(join(defaultHome, "aux-home"))).toBe(false)
+    } finally {
+      await manager.dispose()
+    }
+  })
+})
+
+describe("ProfileRuntimeManager shared conversations (Batch A Task 2)", () => {
+  it("links shared conversations for managed built-in and derived named profiles", async () => {
+    const xdgData = makeRoot()
+    const previous = process.env.XDG_DATA_HOME
+    process.env.XDG_DATA_HOME = xdgData
+    const alphaHome = tempProfileHome()
+    const { manager, sharedConversationsDir } = makeManager({
+      transportConfig: { mcpScope: "managed", geminiDir: "" },
+    })
+    try {
+      manager.getStack(profile("default", makeRoot()))
+      manager.getStack(profile("alpha", alphaHome))
+
+      const builtinTarget = join(xdgData, "opencode", "antigravity-acp", "gemini", "antigravity-cli", "conversations")
+      const alphaTarget = join(alphaHome, ".gemini", "antigravity-cli", "conversations")
+
+      expect(lstatSync(builtinTarget).isSymbolicLink()).toBe(true)
+      expect(realpathSync(builtinTarget)).toBe(realpathSync(sharedConversationsDir))
+      expect(lstatSync(alphaTarget).isSymbolicLink()).toBe(true)
+      expect(realpathSync(alphaTarget)).toBe(realpathSync(sharedConversationsDir))
+      expect(manager.usesSharedConversations("default", "alpha")).toBe(true)
+    } finally {
+      process.env.XDG_DATA_HOME = previous
+      await manager.dispose()
+    }
+  })
+
+  it("skips shared conversations linking for isolated, inherit, and explicit acp_gemini_dir", async () => {
+    const xdgData = makeRoot()
+    const previous = process.env.XDG_DATA_HOME
+    process.env.XDG_DATA_HOME = xdgData
+    const explicitDir = makeRoot()
+    const isolatedMgr = makeManager({ transportConfig: { mcpScope: "isolated", geminiDir: "" } })
+    const inheritMgr = makeManager({ transportConfig: { mcpScope: "inherit", geminiDir: "" } })
+    const explicitMgr = makeManager({ transportConfig: { mcpScope: "custom", geminiDir: explicitDir } })
+    try {
+      isolatedMgr.manager.getStack(profile("default", makeRoot()))
+      inheritMgr.manager.getStack(profile("default", makeRoot()))
+      explicitMgr.manager.getStack(profile("default", makeRoot()))
+      explicitMgr.manager.getStack(profile("alpha", tempProfileHome()))
+
+      const managedTarget = join(xdgData, "opencode", "antigravity-acp", "gemini", "antigravity-cli", "conversations")
+      const explicitTarget = join(explicitDir, "antigravity-cli", "conversations")
+      expect(existsSync(managedTarget)).toBe(false)
+      expect(existsSync(explicitTarget)).toBe(false)
+      expect(isolatedMgr.manager.usesSharedConversations("default")).toBe(false)
+      expect(inheritMgr.manager.usesSharedConversations("default")).toBe(false)
+      expect(explicitMgr.manager.usesSharedConversations("alpha")).toBe(false)
+      expect(explicitMgr.manager.usesSharedConversations("default", "alpha")).toBe(false)
+    } finally {
+      process.env.XDG_DATA_HOME = previous
+      await isolatedMgr.manager.dispose()
+      await inheritMgr.manager.dispose()
+      await explicitMgr.manager.dispose()
+    }
+  })
+
+  it("degrades fail-open to profile-scoped store when conversations is a foreign symlink", async () => {
+    const alphaHome = tempProfileHome()
+    const cliDir = join(alphaHome, ".gemini", "antigravity-cli")
+    const foreignDir = makeRoot()
+    mkdirSync(cliDir, { recursive: true })
+    const target = join(cliDir, "conversations")
+    symlinkSync(foreignDir, target, "dir")
+
+    const diagnostics: Array<{ level: string; message: string }> = []
+    const { manager, rawStorage } = makeManager({
+      transportConfig: { mcpScope: "managed", geminiDir: "" },
+      onDiagnostic: (level, message) => diagnostics.push({ level, message }),
+    })
+    try {
+      const stack = manager.getStack(profile("alpha", alphaHome))
+      expect(realpathSync(target)).toBe(realpathSync(foreignDir))
+      expect(manager.usesSharedConversations("alpha")).toBe(false)
+      expect(manager.usesSharedConversations("alpha", "beta")).toBe(false)
+      expect(diagnostics.some((d) => d.level === "warn")).toBe(true)
+
+      const handle = await stack.runtime.startTurn(
+        {
+          key: { kind: "primary", openCodeSessionID: "ses_foreign" },
+          modelId: "gemini-4-neon-high",
+          contents: [{ role: "user", parts: [{ text: "hello" }] }],
+        },
+        { onUpdate: () => undefined },
+      )
+      await handle.done
+      expect(rawStorage.has("acp/session/alpha/primary:ses_foreign")).toBe(true)
+      expect(rawStorage.has("acp/session/shared/primary:ses_foreign")).toBe(false)
+    } finally {
+      await manager.dispose()
+    }
+  })
+
+  it("prepareProfileSwitch migrates legacy primary record to shared, clears only aux keys, and drops in-memory primary state", async () => {
+    const alphaHome = tempProfileHome()
+    const betaHome = tempProfileHome()
+    const { manager, rawStorage, storage } = makeManager({
+      transportConfig: { mcpScope: "managed", geminiDir: "" },
+    })
+    try {
+      const alphaStack = manager.getStack(profile("alpha", alphaHome))
+      manager.getStack(profile("beta", betaHome))
+
+      const forgetSpy = vi.spyOn(alphaStack.runtime, "forgetSession")
+      const oldStore = createOpencodeSessionStore(storage, "alpha")
+      const primaryRecord = {
+        v: 1 as const,
+        keyID: "primary:ses_switch",
+        openCodeSessionID: "ses_switch",
+        agySessionID: "agy-shared-1",
+        modelID: "gemini-4-neon-high",
+        fingerprints: ["fp-1"],
+        mcpServers: [],
+        mcpSignature: "",
+        updatedAt: new Date().toISOString(),
+      }
+      await oldStore.save(primaryRecord)
+      for (const kind of ["title", "compaction", "generate"] as const) {
+        await oldStore.save({
+          ...primaryRecord,
+          keyID: `aux:ses_switch:${kind}`,
+          agySessionID: `agy-aux-${kind}`,
+        })
+      }
+
+      const result = await manager.prepareProfileSwitch("alpha", "beta", "ses_switch")
+      expect(result).toEqual({ clearedKeysCount: 3, preservedPrimary: true })
+      expect(rawStorage.get("acp/session/shared/primary:ses_switch")).toEqual(primaryRecord)
+      expect(rawStorage.has("acp/session/alpha/primary:ses_switch")).toBe(false)
+      expect(rawStorage.has("acp/session/alpha/aux:ses_switch:title")).toBe(false)
+      expect(rawStorage.has("acp/session/alpha/aux:ses_switch:compaction")).toBe(false)
+      expect(rawStorage.has("acp/session/alpha/aux:ses_switch:generate")).toBe(false)
+      expect(forgetSpy).toHaveBeenCalledWith("ses_switch", "primary", { skipStoreRemove: true })
+    } finally {
+      await manager.dispose()
+    }
+  })
+
+  it("prepareProfileSwitch clears all four keys when switching non-shared profiles", async () => {
+    const explicitDir = makeRoot()
+    const { manager, rawStorage, storage } = makeManager({
+      transportConfig: { mcpScope: "custom", geminiDir: explicitDir },
+    })
+    try {
+      const oldStore = createOpencodeSessionStore(storage, "alpha")
+      for (const keyID of ["primary:ses_ns", "aux:ses_ns:title", "aux:ses_ns:compaction", "aux:ses_ns:generate"]) {
+        await oldStore.save({
+          v: 1,
+          keyID,
+          openCodeSessionID: "ses_ns",
+          agySessionID: `agy-${keyID}`,
+          modelID: "gemini-4-neon-high",
+          fingerprints: [],
+          mcpServers: [],
+          mcpSignature: "",
+          updatedAt: new Date().toISOString(),
+        })
+      }
+
+      const result = await manager.prepareProfileSwitch("alpha", "beta", "ses_ns")
+      expect(result).toEqual({ clearedKeysCount: 4, preservedPrimary: false })
+      for (const keyID of ["primary:ses_ns", "aux:ses_ns:title", "aux:ses_ns:compaction", "aux:ses_ns:generate"]) {
+        expect(rawStorage.has(`acp/session/alpha/${keyID}`)).toBe(false)
+      }
+    } finally {
+      await manager.dispose()
+    }
+  })
+
+  it("clearSession removes both shared primary key and profile aux keys even on cold start", async () => {
+    const { manager, rawStorage, sessionBindings } = makeManager({
+      transportConfig: { mcpScope: "managed", geminiDir: "" },
+    })
+    try {
+      await sessionBindings.set("ses_del", "alpha")
+      rawStorage.set("acp/session/shared/primary:ses_del", {
+        v: 1,
+        keyID: "primary:ses_del",
+        openCodeSessionID: "ses_del",
+        agySessionID: "agy-del",
+        modelID: "gemini-4-neon-high",
+        fingerprints: [],
+        mcpServers: [],
+        mcpSignature: "",
+        updatedAt: new Date().toISOString(),
+      })
+      rawStorage.set("acp/session/alpha/aux:ses_del:title", {
+        v: 1,
+        keyID: "aux:ses_del:title",
+        openCodeSessionID: "ses_del",
+        agySessionID: "agy-del-title",
+        modelID: "gemini-4-neon-high",
+        fingerprints: [],
+        mcpServers: [],
+        mcpSignature: "",
+        updatedAt: new Date().toISOString(),
+      })
+
+      await manager.clearSession("ses_del")
+      expect(await sessionBindings.get("ses_del")).toBeUndefined()
+      expect(rawStorage.has("acp/session/shared/primary:ses_del")).toBe(false)
+      expect(rawStorage.has("acp/session/alpha/aux:ses_del:title")).toBe(false)
     } finally {
       await manager.dispose()
     }

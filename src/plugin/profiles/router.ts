@@ -51,7 +51,13 @@ export interface ProfileRequestRouterOptions {
 }
 
 export type ProfileSelectResult =
-  | { ok: true; previous?: string; unchanged?: boolean; hadStoredSession?: boolean }
+  | {
+      ok: true
+      previous?: string
+      unchanged?: boolean
+      hadStoredSession?: boolean
+      continuedConversation?: boolean
+    }
   | { ok: false; code: "replay-required" | "profile-not-found" | "profile-benched"; message: string }
 
 function formatBenchMessage(bench: { message: string; appealUrl?: string }): string {
@@ -132,6 +138,27 @@ export class ProfileRequestRouter {
     }
 
     const hasStored = previous !== undefined ? await this.manager.hasStoredSession(previous, sessionID) : false
+    const sharedContinuity = this.manager.usesSharedConversations(previous, profileID)
+
+    if (hasStored && sharedContinuity && previous !== undefined) {
+      const { clearedKeysCount } = await this.manager.prepareProfileSwitch(previous, profileID, sessionID)
+      await this.profileService.bindSession(sessionID, profileID)
+      this.onDiagnostic("debug", "ACP: session profile switched", {
+        openCodeSessionID: sessionID,
+        previousProfileID: previous,
+        targetProfileID: profileID,
+        hadStoredSession: true,
+        clearedKeysCount,
+        continuedConversation: true,
+      })
+      return {
+        ok: true,
+        previous,
+        unchanged: false,
+        hadStoredSession: true,
+        continuedConversation: true,
+      }
+    }
 
     if (hasStored && !this.replaySupported) {
       return {
@@ -158,7 +185,13 @@ export class ProfileRequestRouter {
         clearedKeysCount,
       },
     )
-    return { ok: true, previous: previous ?? undefined, unchanged: false, hadStoredSession: hasStored }
+    return {
+      ok: true,
+      previous: previous ?? undefined,
+      unchanged: false,
+      hadStoredSession: hasStored,
+      ...(hasStored ? { continuedConversation: false } : {}),
+    }
   }
 
   async dispose(): Promise<void> {

@@ -18,7 +18,7 @@
  */
 
 import type { OpencodeStorage } from "../acp/host/opencode-session-store"
-import { createOpencodeSessionStore } from "../acp/host/opencode-session-store"
+import { createOpencodeSessionStore, createSharedAwareSessionStore } from "../acp/host/opencode-session-store"
 import type { ProfileRuntimeManager } from "./runtime-manager"
 import type { SessionProfileStore } from "./store"
 import { sessionKeyId } from "../acp/ports"
@@ -156,8 +156,10 @@ export class ProfileHealthService implements ProfileHealthService {
   async retryAfterReview(profileID: string): Promise<void> {
     await this.deps.store.clearBench(profileID)
 
-    // Capture the sessions bound to this profile before their bindings are
-    // cleared, so their persisted ACP session records can be removed too.
+    // Capture whether this profile uses shared conversations and which sessions
+    // are bound to it before clearProfile disposes the stack and removes its
+    // bindings.
+    const sharedPrimary = this.deps.manager.usesSharedConversations(profileID)
     const bindings = await this.deps.sessionBindings.bindings()
     const sessionsForProfile = Object.entries(bindings)
       .filter(([, bound]) => bound === profileID)
@@ -166,17 +168,31 @@ export class ProfileHealthService implements ProfileHealthService {
     // Dispose only this profile's stack and clear its session bindings.
     await this.deps.manager.clearProfile(profileID)
 
-    const store = createOpencodeSessionStore(this.deps.storage, profileID)
+    const primaryStore = createSharedAwareSessionStore({
+      storage: this.deps.storage,
+      profileNamespace: profileID,
+      sharedPrimary,
+    })
+    const profileStore = createOpencodeSessionStore(this.deps.storage, profileID)
     const auxKinds: ("title" | "compaction" | "generate")[] = ["title", "compaction", "generate"]
     for (const sessionID of sessionsForProfile) {
-      const keyIDs = [
-        sessionKeyId({ kind: "primary", openCodeSessionID: sessionID }),
-        ...auxKinds.map((kind) =>
-          sessionKeyId({ kind: "aux", openCodeSessionID: sessionID, requestKind: kind }),
-        ),
-      ]
-      for (const keyID of keyIDs) {
-        await store.remove(keyID).catch(() => undefined)
+      for (const kind of auxKinds) {
+        const auxKey = sessionKeyId({ kind: "aux", openCodeSessionID: sessionID, requestKind: kind })
+        await profileStore.remove(auxKey).catch(() => undefined)
+      }
+      // Re-check the current binding before deleting a primary record so a
+      // session already rebound to a different healthy profile keeps its
+      // shared conversation intact.
+      let current: string | undefined
+      let bindingCheckOk = true
+      try {
+        current = await this.deps.sessionBindings.get(sessionID)
+      } catch {
+        bindingCheckOk = false
+      }
+      if (bindingCheckOk && (current === undefined || current === profileID)) {
+        const primaryKey = sessionKeyId({ kind: "primary", openCodeSessionID: sessionID })
+        await primaryStore.remove(primaryKey).catch(() => undefined)
       }
     }
   }
