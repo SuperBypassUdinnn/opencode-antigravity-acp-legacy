@@ -1,5 +1,5 @@
 // Purpose: Tests mapPermissionRequest and selectPermissionOption: agy tool calls to OpenCode permission targets, choosing single-use options.
-// Data & Logic Flow: names and kinds map to bash, read, write, mcp, or acp targets; selectPermissionOption picks allow_once or reject_once only, never the always variants.
+// Data & Logic Flow: names and kinds map to shell, read, edit, mcp, websearch, webfetch, or acp targets; selectPermissionOption picks allow_once or reject_once only, never the always variants.
 // Key Components: mapPermissionRequest, selectPermissionOption, AcpPermissionDecision, single-use option restriction.
 
 import { describe, expect, it } from "vitest"
@@ -8,7 +8,7 @@ import { mapPermissionRequest, selectPermissionOption } from "./permission-map"
 import type { AcpPermissionOption } from "./types"
 
 describe("mapPermissionRequest", () => {
-  it("maps a command tool to the bash action", () => {
+  it("maps a command tool to the OpenCode V2 shell action", () => {
     const target = mapPermissionRequest({
       agySessionID: "agy-1",
       openCodeSessionID: "ses-1",
@@ -17,8 +17,30 @@ describe("mapPermissionRequest", () => {
       args: { CommandLine: "ls -la" },
       options: [],
     })
-    expect(target.action).toBe("bash")
+    expect(target.action).toBe("shell")
     expect(target.resource).toContain("ls -la")
+  })
+
+  it("maps websearch and webfetch to distinct OpenCode V2 actions", () => {
+    const search = mapPermissionRequest({
+      agySessionID: "agy-1",
+      openCodeSessionID: "ses-1",
+      toolName: "search_web",
+      args: { query: "opencode" },
+      options: [],
+    })
+    expect(search.action).toBe("websearch")
+    expect(search.resource).toBe("opencode")
+
+    const fetch = mapPermissionRequest({
+      agySessionID: "agy-1",
+      openCodeSessionID: "ses-1",
+      toolName: "webfetch",
+      args: { url: "https://example.com" },
+      options: [],
+    })
+    expect(fetch.action).toBe("webfetch")
+    expect(fetch.resource).toBe("https://example.com")
   })
 
   it("maps a file read to the read action", () => {

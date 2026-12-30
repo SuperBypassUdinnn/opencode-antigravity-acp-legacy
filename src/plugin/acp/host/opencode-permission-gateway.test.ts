@@ -62,7 +62,7 @@ describe("createOpencodePermissionGateway", () => {
     expect(assert).toHaveBeenCalledTimes(1)
     const input = assert.mock.calls[0]![0]!
     expect(input.sessionID).toBe("ses-1")
-    expect(input.action).toBe("bash")
+    expect(input.action).toBe("shell")
     expect(input.resources).toContain("ls -la")
   })
 
