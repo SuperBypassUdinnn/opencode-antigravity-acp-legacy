@@ -37,6 +37,7 @@ describe("resolvePluginPaths", () => {
     expect(paths.stateDir).toBe(join(xdgState, "opencode-antigravity-acp"));
     expect(paths.backupsDir).toBe(join(paths.stateDir, "legacy-backups"));
     expect(paths.profilesDir).toBe(join(paths.stateDir, "profiles"));
+    expect(paths.sharedConversationsDir).toBe(join(paths.stateDir, "shared", "conversations"));
   });
 
   it("falls back to ~/.local/state/opencode-antigravity-acp", () => {
@@ -88,6 +89,7 @@ describe("resolvePluginPaths", () => {
     expect(typeof paths.stateDir).toBe("string");
     expect(typeof paths.backupsDir).toBe("string");
     expect(typeof paths.profilesDir).toBe("string");
+    expect(typeof paths.sharedConversationsDir).toBe("string");
     expect(typeof paths.userConfigPath).toBe("string");
   });
 });

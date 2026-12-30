@@ -37,6 +37,7 @@ function makePaths(stateDir: string): PluginPaths {
     stateDir,
     backupsDir: join(stateDir, "backups"),
     profilesDir: join(stateDir, "profiles"),
+    sharedConversationsDir: join(stateDir, "shared", "conversations"),
     userConfigPath: join(stateDir, "config", "antigravity.json"),
   };
 }

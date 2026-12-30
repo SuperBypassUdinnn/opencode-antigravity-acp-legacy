@@ -66,6 +66,7 @@ function makeFixture(overrides: { replaySupported?: boolean } = {}) {
     stateDir,
     backupsDir: join(stateDir, "legacy-backups"),
     profilesDir: join(stateDir, "profiles"),
+    sharedConversationsDir: join(stateDir, "shared", "conversations"),
     userConfigPath: join(configDir, "antigravity.json"),
   }
   const configPath = join(configDir, "antigravity.json")

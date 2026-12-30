@@ -56,6 +56,7 @@ function createFixture(): Fixture {
     stateDir,
     backupsDir: join(stateDir, "legacy-backups"),
     profilesDir: join(stateDir, "profiles"),
+    sharedConversationsDir: join(stateDir, "shared", "conversations"),
     userConfigPath: join(configDir, "antigravity.json"),
   };
 
