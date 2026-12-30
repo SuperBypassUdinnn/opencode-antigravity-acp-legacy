@@ -1,6 +1,6 @@
 // Purpose: Persistent session-to-profile binding store versioned under profile/session-bindings in the OpenCode session store.
 // Data & Logic Flow: createSessionProfileStore serializes read-modify-write cycles, versions the bindings payload, falls back to an empty map on malformed data, and supports per-profile binding removal.
-// Key Components: SessionProfileStore, createSessionProfileStore, BINDINGS_KEY, BINDINGS_VERSION, BindingsPayload
+// Key Components: SessionProfileStore, createSessionProfileStore, RESERVED_LEGACY_PROFILE_ID, BINDINGS_KEY, BINDINGS_VERSION, BindingsPayload
 
 /**
  * Persistent session -> profile bindings.
@@ -19,7 +19,14 @@ export interface SessionProfileStore {
   remove(sessionID: string): Promise<void>
   bindings(): Promise<Record<string, string>>
   removeProfileBindings(profileID: string): Promise<string[]>
+  renameProfileBindings(
+    fromID: string,
+    toID: string,
+    extraFromAliases?: readonly string[],
+  ): Promise<string[]>
 }
+
+export const RESERVED_LEGACY_PROFILE_ID = "default"
 
 const BINDINGS_KEY = "profile/session-bindings"
 const BINDINGS_VERSION = 1
@@ -109,6 +116,28 @@ export function createSessionProfileStore(storage: OpencodeStorage): SessionProf
         }
         await writeBindings(bindings)
         return cleared
+      })
+    },
+
+    async renameProfileBindings(
+      fromID: string,
+      toID: string,
+      extraFromAliases: readonly string[] = [],
+    ): Promise<string[]> {
+      return serialize(async () => {
+        const bindings = await readBindings()
+        const sources = new Set([fromID, ...extraFromAliases])
+        const updated: string[] = []
+        for (const [sessionID, boundProfile] of Object.entries(bindings)) {
+          if (sources.has(boundProfile) && boundProfile !== toID) {
+            bindings[sessionID] = toID
+            updated.push(sessionID)
+          }
+        }
+        if (updated.length > 0) {
+          await writeBindings(bindings)
+        }
+        return updated
       })
     },
   }

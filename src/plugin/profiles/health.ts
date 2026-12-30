@@ -18,9 +18,9 @@
  */
 
 import type { OpencodeStorage } from "../acp/host/opencode-session-store"
-import { createOpencodeSessionStore } from "../acp/host/opencode-session-store"
+import { createOpencodeSessionStore, createSharedAwareSessionStore } from "../acp/host/opencode-session-store"
 import type { ProfileRuntimeManager } from "./runtime-manager"
-import type { SessionProfileStore } from "./store"
+import { RESERVED_LEGACY_PROFILE_ID, type SessionProfileStore } from "./store"
 import { sessionKeyId } from "../acp/ports"
 
 type BenchKind = "tos_disabled" | "verification_required" | "license_required"
@@ -39,6 +39,11 @@ export interface ProfileHealthStore {
     record: Omit<BenchRecord, "recordedAt"> & { recordedAt?: string },
   ): Promise<BenchRecord>
   clearBench(profileID: string): Promise<void>
+  renameBench(
+    fromID: string,
+    toID: string,
+    extraFromAliases?: readonly string[],
+  ): Promise<boolean>
 }
 
 const HEALTH_KEY = "profile/health"
@@ -120,6 +125,59 @@ export function createProfileHealthStore(storage: OpencodeStorage): ProfileHealt
         await writeBenches(benches)
       })
     },
+
+    async renameBench(
+      fromID: string,
+      toID: string,
+      extraFromAliases: readonly string[] = [],
+    ): Promise<boolean> {
+      return serialize(async () => {
+        const benches = await readBenches()
+        const candidateKeys = [fromID, ...extraFromAliases]
+
+        // Prefer fromID when both it and an alias carry a bench record.
+        let sourceKey: string | undefined
+        for (const key of candidateKeys) {
+          if (Object.prototype.hasOwnProperty.call(benches, key)) {
+            sourceKey = key
+            break
+          }
+        }
+        if (sourceKey === undefined) {
+          return false
+        }
+
+        if (sourceKey === toID) {
+          let removedStale = false
+          for (const key of candidateKeys) {
+            if (key !== toID && Object.prototype.hasOwnProperty.call(benches, key)) {
+              delete benches[key]
+              removedStale = true
+            }
+          }
+          if (!removedStale) {
+            return false
+          }
+          await writeBenches(benches)
+          return true
+        }
+
+        const record = benches[sourceKey]
+        if (record === undefined) {
+          return false
+        }
+        for (const key of candidateKeys) {
+          if (key !== toID && Object.prototype.hasOwnProperty.call(benches, key)) {
+            delete benches[key]
+          }
+        }
+        // Migrating an active bench takes precedence over any orphaned entry at
+        // toID so renaming a benched profile never silently clears its bench.
+        benches[toID] = { ...record }
+        await writeBenches(benches)
+        return true
+      })
+    },
   }
 }
 
@@ -137,6 +195,10 @@ interface ProfileHealthServiceDeps {
   manager: ProfileRuntimeManager
   sessionBindings: SessionProfileStore
   storage: OpencodeStorage
+  // Current built-in profile id (config.builtin_profile_name, default "system"),
+  // or a dynamic resolver returning the latest value after live renames.
+  // The legacy id "default" is transparently aliased to it.
+  builtinName?: string | (() => string)
 }
 
 /**
@@ -149,34 +211,92 @@ interface ProfileHealthServiceDeps {
 export class ProfileHealthService implements ProfileHealthService {
   constructor(private readonly deps: ProfileHealthServiceDeps) {}
 
+  private resolveBuiltinName(): string {
+    return typeof this.deps.builtinName === "function"
+      ? this.deps.builtinName()
+      : (this.deps.builtinName ?? "system")
+  }
+
+  private resolveAliases(profileID: string): {
+    canonicalID: string
+    ids: string[]
+    isBuiltin: boolean
+  } {
+    const builtinName = this.resolveBuiltinName()
+    const isBuiltin = profileID === RESERVED_LEGACY_PROFILE_ID || profileID === builtinName
+    if (!isBuiltin) {
+      return { canonicalID: profileID, ids: [profileID], isBuiltin: false }
+    }
+    const ids = new Set<string>([builtinName, RESERVED_LEGACY_PROFILE_ID])
+    return { canonicalID: builtinName, ids: [...ids], isBuiltin: true }
+  }
+
   async get(profileID: string): Promise<BenchRecord | undefined> {
-    return this.deps.store.getBench(profileID)
+    const { ids } = this.resolveAliases(profileID)
+    for (const id of ids) {
+      const record = await this.deps.store.getBench(id)
+      if (record !== undefined) return record
+    }
+    return undefined
   }
 
   async retryAfterReview(profileID: string): Promise<void> {
-    await this.deps.store.clearBench(profileID)
+    const { canonicalID, ids } = this.resolveAliases(profileID)
+    // Clear the bench for the canonical id (and legacy "default" alias only
+    // when retrying the built-in profile).
+    for (const id of ids) {
+      await this.deps.store.clearBench(id)
+    }
 
-    // Capture the sessions bound to this profile before their bindings are
-    // cleared, so their persisted ACP session records can be removed too.
+    // Capture whether this profile uses shared conversations and which sessions
+    // are bound to it (including the legacy "default" alias for the built-in
+    // profile) before clearProfile disposes the stack and removes its bindings.
+    const sharedPrimary = this.deps.manager.usesSharedConversations(canonicalID)
     const bindings = await this.deps.sessionBindings.bindings()
+    const idSet = new Set(ids)
     const sessionsForProfile = Object.entries(bindings)
-      .filter(([, bound]) => bound === profileID)
+      .filter(([, bound]) => idSet.has(bound))
       .map(([sessionID]) => sessionID)
 
-    // Dispose only this profile's stack and clear its session bindings.
-    await this.deps.manager.clearProfile(profileID)
+    // Dispose stacks and remove bindings for the canonical id (and legacy
+    // "default" alias when retrying the built-in profile).
+    for (const id of ids) {
+      await this.deps.manager.clearProfile(id)
+    }
 
-    const store = createOpencodeSessionStore(this.deps.storage, profileID)
+    const primaryStore = createSharedAwareSessionStore({
+      storage: this.deps.storage,
+      profileNamespace: canonicalID,
+      sharedPrimary,
+    })
+    const auxStores = ids.map((id) => createOpencodeSessionStore(this.deps.storage, id))
     const auxKinds: ("title" | "compaction" | "generate")[] = ["title", "compaction", "generate"]
     for (const sessionID of sessionsForProfile) {
-      const keyIDs = [
-        sessionKeyId({ kind: "primary", openCodeSessionID: sessionID }),
-        ...auxKinds.map((kind) =>
-          sessionKeyId({ kind: "aux", openCodeSessionID: sessionID, requestKind: kind }),
-        ),
-      ]
-      for (const keyID of keyIDs) {
-        await store.remove(keyID).catch(() => undefined)
+      for (const auxStore of auxStores) {
+        for (const kind of auxKinds) {
+          const auxKey = sessionKeyId({ kind: "aux", openCodeSessionID: sessionID, requestKind: kind })
+          await auxStore.remove(auxKey).catch(() => undefined)
+        }
+      }
+      // Re-check the current binding before deleting a primary record so a
+      // session already rebound to a different healthy profile keeps its
+      // shared conversation intact.
+      let current: string | undefined
+      let bindingCheckOk = true
+      try {
+        current = await this.deps.sessionBindings.get(sessionID)
+      } catch {
+        bindingCheckOk = false
+      }
+      if (bindingCheckOk && (current === undefined || idSet.has(current))) {
+        const primaryKey = sessionKeyId({ kind: "primary", openCodeSessionID: sessionID })
+        if (sharedPrimary) {
+          await primaryStore.remove(primaryKey).catch(() => undefined)
+        } else {
+          for (const auxStore of auxStores) {
+            await auxStore.remove(primaryKey).catch(() => undefined)
+          }
+        }
       }
     }
   }

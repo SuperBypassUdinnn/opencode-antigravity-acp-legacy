@@ -15,6 +15,7 @@ import {
   geminiPartsToAcpBlocks,
   hasSerializablePart,
   isCompactionCheckpoint,
+  isForwardTurnWithIntactUserSpine,
   legacyContentFingerprint,
   MAX_PREFIX_CHUNKS,
   planChunkedPrefix,
@@ -227,6 +228,7 @@ describe("AcpSessionMap.planTurn", () => {
     const delta = expectPlanKind(plan, "delta")
     expect(delta.sentCount).toBe(2)
     expect(delta.promptBlocks).toEqual(blocks("u2"))
+    expect(delta.driftResync).toBeUndefined()
   })
 
   it("diverge-with-append (revert) -> replayFresh with only surviving prefix and new prompt", () => {
@@ -309,6 +311,7 @@ describe("AcpSessionMap.planTurn", () => {
     const delta = expectPlanKind(plan, "delta")
     expect(delta.sentCount).toBe(2)
     expect(delta.promptBlocks).toEqual(blocks("u2"))
+    expect(delta.driftResync).toBeUndefined()
   })
 
   it("regenerate within post-compaction history -> replayFresh", () => {
@@ -391,13 +394,60 @@ describe("AcpSessionMap lifecycle", () => {
     ])
 
     map.commitFresh("v2-1", "agy-v2", "gemini-4-neon", [u1, toolCallMsg, toolResultA])
-    const replayed = expectPlanKind(map.planTurn("v2-1", [u1, toolCallMsg, toolResultB, u2]), "replayFresh")
-    expect(replayed.prefixBlocks).toEqual([
-      { type: "text", text: "u1" },
-      { type: "text", text: `${TOOL_CALL_TAG}{"id":"c1","name":"bash","args":{"cmd":"ls"}}` },
-      { type: "text", text: `${TOOL_RESULT_TAG}{"id":"c1","name":"bash","response":{"content":"b.txt"}}` },
-    ])
-    expect(replayed.promptBlocks).toEqual([{ type: "text", text: "u2" }])
+    // Tool-part serialization drift on a user-role message with an intact user
+    // spine stays on delta with driftResync (only the new tail is delivered).
+    const resynced = expectPlanKind(map.planTurn("v2-1", [u1, toolCallMsg, toolResultB, u2]), "delta")
+    expect(resynced.sentCount).toBe(3)
+    expect(resynced.promptBlocks).toEqual([{ type: "text", text: "u2" }])
+    expect(resynced.driftResync).toBe(true)
+
+    // commitDelta with replaceFingerprints resyncs stored fingerprints so the
+    // next turn hits the exact LCP fast path without driftResync.
+    map.commitDelta("v2-1", map.get("v2-1")!, [u2], {
+      replaceFingerprints: [u1, toolCallMsg, toolResultB, u2],
+    })
+    const next = map.planTurn("v2-1", [u1, toolCallMsg, toolResultB, u2, u3])
+    const nextDelta = expectPlanKind(next, "delta")
+    expect(nextDelta.sentCount).toBe(4)
+    expect(nextDelta.promptBlocks).toEqual(blocks("u3"))
+    expect(nextDelta.driftResync).toBeUndefined()
+  })
+
+  it("tool-result user message with changed images breaks the spine -> replayFresh", () => {
+    const map = new AcpSessionMap()
+    const withImg = {
+      role: "user" as const,
+      parts: [
+        {
+          functionResponse: {
+            id: "c1",
+            name: "bash",
+            response: { content: "a.txt" },
+            parts: [{ inlineData: { mimeType: "image/png", data: "img-a" } }],
+          },
+        },
+      ],
+    }
+    const withImg2 = {
+      role: "user" as const,
+      parts: [
+        {
+          functionResponse: {
+            id: "c1",
+            name: "bash",
+            response: { content: "a.txt" },
+            parts: [{ inlineData: { mimeType: "image/png", data: "img-b" } }],
+          },
+        },
+      ],
+    }
+    const toolCallMsg: GeminiContent = {
+      role: "model",
+      parts: [{ functionCall: { id: "c1", name: "bash", args: { cmd: "ls" } } }],
+    }
+    map.commitFresh("v2-img", "agy-v2-img", "gemini-4-neon", [u1, toolCallMsg, withImg])
+    const plan = map.planTurn("v2-img", [u1, toolCallMsg, withImg2, u2])
+    expectPlanKind(plan, "replayFresh")
   })
 
   it("commitDelta stores the mapped session and advances fingerprints", () => {
@@ -788,5 +838,218 @@ describe("compaction epoch signaling (R14)", () => {
     // A new epoch overwrites it.
     map.commitDelta("s", map.get("s")!, [a1], { compactionEpoch: "msg_cmp_2" })
     expect(map.get("s")?.compactionEpoch).toBe("msg_cmp_2")
+  })
+})
+
+describe("isForwardTurnWithIntactUserSpine", () => {
+  it("returns false for an empty stored prefix", () => {
+    expect(isForwardTurnWithIntactUserSpine([], [u1, u2])).toBe(false)
+  })
+
+  it("returns false when contents did not grow beyond the stored prefix", () => {
+    expect(isForwardTurnWithIntactUserSpine([contentFingerprint(u1)], [u1])).toBe(false)
+  })
+
+  it("returns false when the stored prefix has no user turns", () => {
+    const stored = [m("a1"), m("a2")].map(contentFingerprint)
+    expect(isForwardTurnWithIntactUserSpine(stored, [...[m("a1"), m("a2")], u1])).toBe(false)
+  })
+
+  it("returns true when every stored user message matches at the same index despite earlier model drift", () => {
+    const stored = [u1, m("a1"), u2].map(contentFingerprint)
+    const contents = [u1, m("a1-edited"), u2, u3]
+    expect(isForwardTurnWithIntactUserSpine(stored, contents)).toBe(true)
+  })
+
+  it("returns false when a stored user message's text changed", () => {
+    const stored = [u1, m("a1"), u2].map(contentFingerprint)
+    const contents = [u1, m("a1"), u("u2-edited"), u3]
+    expect(isForwardTurnWithIntactUserSpine(stored, contents)).toBe(false)
+  })
+
+  it("returns false when a stored user message's images changed", () => {
+    const withImg = { role: "user" as const, parts: [image("image/png", "abc")] }
+    const withImg2 = { role: "user" as const, parts: [image("image/png", "abd")] }
+    const stored = [contentFingerprint(withImg), contentFingerprint(m("a1"))]
+    const contents = [withImg2, m("a1"), u1]
+    expect(isForwardTurnWithIntactUserSpine(stored, contents)).toBe(false)
+  })
+
+  it("returns false when a user message is inserted where a stored model turn was", () => {
+    const stored = [contentFingerprint(u1), contentFingerprint(m("a1")), contentFingerprint(u2)]
+    const contents = [u1, u("inserted-user"), u2, u3]
+    expect(isForwardTurnWithIntactUserSpine(stored, contents)).toBe(false)
+  })
+
+  it("returns false when a stored user message changed role to model", () => {
+    const stored = [contentFingerprint(u1), contentFingerprint(u2)]
+    const contents = [u1, m("now-model"), u3]
+    expect(isForwardTurnWithIntactUserSpine(stored, contents)).toBe(false)
+  })
+
+  it("returns false for a stored fingerprint that is not valid JSON", () => {
+    expect(isForwardTurnWithIntactUserSpine(["{not-json"], [u1, u2])).toBe(false)
+  })
+
+  it("returns false for a stored fingerprint lacking a role", () => {
+    expect(isForwardTurnWithIntactUserSpine(['{"textParts":["u1"]}'], [u1, u2])).toBe(false)
+  })
+
+  it("treats v1 and v2 fingerprints compatibly: a stored v1 user fingerprint matches identical incoming user content", () => {
+    const withImg = { role: "user" as const, parts: [image("image/png", "abc"), text("caption")] }
+    const stored = [legacyContentFingerprint(withImg), contentFingerprint(m("a1"))]
+    const contents = [withImg, m("a1"), u2]
+    expect(isForwardTurnWithIntactUserSpine(stored, contents)).toBe(true)
+  })
+})
+
+describe("planTurn forward-turn user-spine preservation (Batch A Task 3)", () => {
+  it("forward turn with earlier model-text drift stays on delta with driftResync and sends only the tail", () => {
+    const map = new AcpSessionMap()
+    map.commitFresh("s", "agy-1", "gemini-2.5", [u1, a1, u2])
+    const plan = map.planTurn("s", [u1, m("a1-edited"), u2, u3])
+
+    const delta = expectPlanKind(plan, "delta")
+    expect(delta.sentCount).toBe(3)
+    expect(delta.promptBlocks).toEqual(blocks("u3"))
+    expect(delta.driftResync).toBe(true)
+  })
+
+  it("commitDelta replaceFingerprints resyncs stored fingerprints; the next turn hits exact LCP delta without driftResync", () => {
+    const map = new AcpSessionMap()
+    map.commitFresh("s", "agy-1", "gemini-2.5", [u1, a1, u2])
+    const drift = map.planTurn("s", [u1, m("a1-edited"), u2, u3])
+    expect(drift.kind).toBe("delta")
+    expect((drift as { driftResync?: true }).driftResync).toBe(true)
+
+    const mapped = map.get("s")!
+    map.commitDelta("s", mapped, [u3], { replaceFingerprints: [u1, m("a1-edited"), u2, u3] })
+    expect(map.get("s")!.fingerprints).toEqual([u1, m("a1-edited"), u2, u3].map(contentFingerprint))
+
+    const next = map.planTurn("s", [u1, m("a1-edited"), u2, u3, u2b])
+    const delta = expectPlanKind(next, "delta")
+    expect(delta.sentCount).toBe(4)
+    expect(delta.promptBlocks).toEqual(blocks("u2-b"))
+    expect(delta.driftResync).toBeUndefined()
+  })
+
+  it("user edit within the stored prefix plus an append falls back to replayFresh, never delta", () => {
+    const map = new AcpSessionMap()
+    map.commitFresh("s", "agy-1", "gemini-2.5", [u1, a1, u2])
+    const plan = map.planTurn("s", [u1, a1, u("u2-edited"), u3])
+
+    const replay = expectPlanKind(plan, "replayFresh")
+    expect(replay.prefixBlocks).toEqual(blocks("u1", "a1", "u2-edited"))
+    expect(replay.promptBlocks).toEqual(blocks("u3"))
+  })
+
+  it("revert without a checkpoint replays the full untrimmed prefix (no 16 KB cap)", () => {
+    const map = new AcpSessionMap()
+    const stored = Array.from({ length: 11 }, (_, i) =>
+      i % 2 === 0
+        ? u((`u${i}` + "x".repeat(2_000)).slice(0, 2_000))
+        : m((`a${i}` + "x".repeat(2_000)).slice(0, 2_000)),
+    )
+    map.commitFresh("s", "agy-1", "gemini-2.5", stored)
+    const contents = stored.slice(0, -1)
+    const plan = map.planTurn("s", contents)
+
+    const replay = expectPlanKind(plan, "replayFresh")
+    // The surviving prefix excludes the last message (it becomes promptBlocks).
+    const expectedPrefix = contents.slice(0, -1).flatMap((c) => c.parts)
+    expect(replay.prefixBlocks).toEqual(geminiPartsToAcpBlocks(expectedPrefix))
+    expect(replay.prefixBlocks).toHaveLength(contents.length - 1)
+    const totalBytes = replay.prefixBlocks.reduce((sum, b) => sum + blockBytes(b), 0)
+    // 9 blocks x 2,000 bytes = 18,000 bytes exceeds the 16,000 bytes the old
+    // boundedPrefixBlocks cap (32,000 budget - 16,000 carve-out) would allow.
+    expect(totalBytes).toBeGreaterThan(BOUNDED_HANDOFF_BUDGET_BYTES - CHECKPOINT_CARVE_OUT_CHARS)
+    const last = contents[contents.length - 1]!
+    expect(replay.promptBlocks).toEqual([{ type: "text", text: last.parts[0]!.text }])
+  })
+
+  it("authoritative revert to none (past compaction) replays the untrimmed prefix", () => {
+    const map = new AcpSessionMap()
+    map.commitFresh("s", "agy-1", "gemini-2.5", [u1, a1], { compactionEpoch: "msg_cmp_1" })
+    const plan = map.planTurn("s", [u1, a1, u2], { authoritative: true, epoch: undefined })
+
+    const replay = expectPlanKind(plan, "replayFresh")
+    expect(replay.prefixBlocks).toEqual(blocks("u1", "a1"))
+    expect(replay.promptBlocks).toEqual(blocks("u2"))
+  })
+
+  it("v1 stored fingerprint: model-text drift with an intact user spine -> delta with driftResync", () => {
+    const map = new AcpSessionMap()
+    map.restore("s", "agy-1", "gemini-4-neon", [u1, a1, u2].map(legacyContentFingerprint))
+    expect(map.get("s")?.fingerprintVersion).toBe(1)
+
+    const plan = map.planTurn("s", [u1, m("a1-edited"), u2, u3])
+    const delta = expectPlanKind(plan, "delta")
+    expect(delta.sentCount).toBe(3)
+    expect(delta.promptBlocks).toEqual(blocks("u3"))
+    expect(delta.driftResync).toBe(true)
+  })
+
+  it("v1 stored fingerprint: stored user text changed -> replayFresh", () => {
+    const map = new AcpSessionMap()
+    map.restore("s", "agy-1", "gemini-4-neon", [u1, a1, u2].map(legacyContentFingerprint))
+    const plan = map.planTurn("s", [u("u1-edited"), a1, u2, u3])
+    expectPlanKind(plan, "replayFresh")
+  })
+
+  it("v1 stored fingerprint with nested functionResponse image stays on delta (driftResync) when model turn drifts", () => {
+    const map = new AcpSessionMap()
+    const userToolImg: GeminiContent = {
+      role: "user",
+      parts: [
+        {
+          functionResponse: {
+            name: "read",
+            response: { ok: true },
+            parts: [{ inlineData: { mimeType: "image/png", data: "abc" } }],
+          },
+        },
+      ],
+    }
+    // Restored without fingerprintVersion => v1 legacyContentFingerprint
+    map.restore("s", "agy-1", "gemini-4-neon", [u1, a1, userToolImg].map(legacyContentFingerprint))
+    const plan = map.planTurn("s", [u1, m("a1-drifted"), userToolImg, u3])
+    const delta = expectPlanKind(plan, "delta")
+    expect(delta.driftResync).toBe(true)
+    expect(delta.sentCount).toBe(3)
+    expect(delta.promptBlocks).toEqual([{ type: "text", text: "u3" }])
+  })
+
+  it("v2 stored fingerprint: stored user images changed -> replayFresh", () => {
+    const map = new AcpSessionMap()
+    const withImg = { role: "user" as const, parts: [image("image/png", "abc")] }
+    map.commitFresh("s", "agy-1", "gemini-2.5", [withImg, m("a1"), u2])
+    const plan = map.planTurn("s", [
+      { role: "user" as const, parts: [image("image/png", "abd")] },
+      m("a1"),
+      u2,
+      u3,
+    ])
+    expectPlanKind(plan, "replayFresh")
+  })
+
+  it("a user message shifted into a stored model position -> replayFresh (spine broken)", () => {
+    const map = new AcpSessionMap()
+    map.commitFresh("s", "agy-1", "gemini-2.5", [u1, a1, u2])
+    const plan = map.planTurn("s", [u1, u("inserted-user"), u2, u3])
+    expectPlanKind(plan, "replayFresh")
+  })
+
+  it("a stored fingerprint that is not valid JSON fails closed to replayFresh", () => {
+    const map = new AcpSessionMap()
+    map.restore("s", "agy-1", "gemini-4-neon", ["{not-json"])
+    const plan = map.planTurn("s", [u1, a1, u2, u3])
+    expectPlanKind(plan, "replayFresh")
+  })
+
+  it("a stored fingerprint lacking a role fails closed to replayFresh", () => {
+    const map = new AcpSessionMap()
+    map.restore("s", "agy-1", "gemini-4-neon", ['{"textParts":["u1"]}'])
+    const plan = map.planTurn("s", [u1, u2, u3])
+    expectPlanKind(plan, "replayFresh")
   })
 })

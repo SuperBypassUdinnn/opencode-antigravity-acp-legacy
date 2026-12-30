@@ -63,6 +63,7 @@ import {
   showLogin,
   showMigrate,
   showProfiles,
+  showQuickProfilePicker,
   showQuota,
   showSettings,
   showStatus,
@@ -119,6 +120,7 @@ function rpcClient(overrides: Partial<RpcClient<typeof AntigravityDashboardRpc>>
     profileSelect: vi.fn(),
     profileSetDefault: vi.fn(),
     profileDelete: vi.fn(),
+    profileRename: vi.fn(),
     profileRetryAfterReview: vi.fn(),
     profileLoginStart: vi.fn(),
     profileLoginComplete: vi.fn(),
@@ -841,6 +843,191 @@ describe("showProfiles", () => {
       )
     })
     expect(toast).toBeDefined()
+  })
+
+  it("shows shared-session continuity toast when continuedConversation is true", async () => {
+    const { ctx, ui, rpc } = makeContext({
+      rpc: {
+        profiles: vi.fn().mockResolvedValue({
+          profiles: [
+            profile("work"),
+            profile("system", { home: "/real/home", builtin: true, ownership: "builtin", currentDefault: true }),
+          ],
+        }),
+        profileSelect: vi.fn().mockResolvedValueOnce({
+          ok: true,
+          previous: "system",
+          unchanged: false,
+          hadStoredSession: true,
+          continuedConversation: true,
+        }),
+      },
+    })
+    ui.dialog.select.mockResolvedValueOnce("work").mockResolvedValueOnce("select").mockResolvedValueOnce(undefined)
+
+    await showProfiles(ctx)
+
+    const toast = findCall(ui.toast.show, (options) => {
+      const opts = options as { message?: string; variant?: string }
+      return (
+        opts.message === "Session now uses profile work. Conversation continues on the shared agy session (prompt cache starts fresh on the new account)." &&
+        opts.variant === "info"
+      )
+    })
+    expect(toast).toBeDefined()
+  })
+
+  it("renders built-in profile labels with (built-in) instead of (builtin) in showProfiles and quick picker", async () => {
+    const { ctx, ui } = makeContext({
+      rpc: {
+        status: vi.fn().mockResolvedValue({
+          activeProfile: profile("system", { home: "/real/home", builtin: true, ownership: "builtin", currentDefault: true }),
+          defaultProfile: profile("system", { home: "/real/home", builtin: true, ownership: "builtin", currentDefault: true }),
+          login: { signedIn: true, message: "ok" },
+        }),
+        profiles: vi.fn().mockResolvedValue({
+          profiles: [
+            profile("system", { home: "/real/home", builtin: true, ownership: "builtin", currentDefault: true }),
+            profile("work", { currentDefault: false }),
+          ],
+        }),
+      },
+    })
+    ui.dialog.select.mockResolvedValueOnce(undefined).mockResolvedValueOnce(undefined)
+
+    await showProfiles(ctx)
+    const listOpts = optionsOf<{ options: Array<{ title: string; value: string }> }>(ui.dialog.select, 0)
+    expect(listOpts.options.find((o) => o.value === "system")?.title).toBe("system (built-in) - default")
+    expect(listOpts.options.find((o) => o.value === "system")?.title).not.toContain("(builtin)")
+
+    await showQuickProfilePicker(ctx)
+    const pickerOpts = optionsOf<{ options: Array<{ title: string; value: string }> }>(ui.dialog.select, 1)
+    expect(pickerOpts.options.find((o) => o.value === "system")?.title).toBe("system (built-in) - current - default")
+
+    // Renamed built-in that is no longer default renders cleanly without "- default"
+    const renamed = makeContext({
+      rpc: {
+        profiles: vi.fn().mockResolvedValue({
+          profiles: [
+            profile("work-local", { home: "/real/home", builtin: true, ownership: "builtin", currentDefault: false }),
+            profile("pro", { currentDefault: true }),
+          ],
+        }),
+      },
+    })
+    renamed.ui.dialog.select.mockResolvedValueOnce(undefined)
+    await showProfiles(renamed.ctx)
+    const renamedOpts = optionsOf<{ options: Array<{ title: string; value: string }> }>(renamed.ui.dialog.select, 0)
+    expect(renamedOpts.options.find((o) => o.value === "work-local")?.title).toBe("work-local (built-in)")
+  })
+
+  it("exposes Rename for both built-in and named profiles and updates pendingProfile and state", async () => {
+    let pending: string | undefined = "work"
+    const onStateChanged = vi.fn()
+    const { ctx, ui, rpc } = makeContext({
+      rpc: {
+        profiles: vi.fn().mockResolvedValue({
+          profiles: [
+            profile("system", { home: "/real/home", builtin: true, ownership: "builtin", currentDefault: true }),
+            profile("work", { currentDefault: false }),
+          ],
+        }),
+        profileRename: vi.fn()
+          .mockResolvedValueOnce({
+            ok: true,
+            profile: profile("pro", { currentDefault: false }),
+            previousID: "work",
+            unchanged: false,
+            updatedSessions: ["sess-1"],
+          })
+          .mockResolvedValueOnce({
+            ok: true,
+            profile: profile("work-local", { home: "/real/home", builtin: true, ownership: "builtin", currentDefault: true }),
+            previousID: "system",
+            unchanged: false,
+            updatedSessions: [],
+          }),
+      },
+    })
+    ctx.pendingProfile = {
+      get: () => pending,
+      set: (id) => { pending = id },
+    }
+    ctx.onStateChanged = onStateChanged
+
+    // Rename named profile "work" -> "pro"
+    ui.dialog.select
+      .mockResolvedValueOnce("work")
+      .mockResolvedValueOnce("rename")
+      // Rename built-in profile "system" -> "work-local"
+      .mockResolvedValueOnce("system")
+      .mockResolvedValueOnce("rename")
+      .mockResolvedValueOnce(undefined)
+    ui.dialog.prompt.mockResolvedValueOnce("pro").mockResolvedValueOnce("work-local")
+
+    await showProfiles(ctx)
+
+    const workActions = optionsOf<{ options: Array<{ title: string; value: string }> }>(ui.dialog.select, 1)
+    expect(workActions.options.map((o) => o.value)).toContain("rename")
+    const builtinActions = optionsOf<{ options: Array<{ title: string; value: string }> }>(ui.dialog.select, 3)
+    expect(builtinActions.options.map((o) => o.value)).toContain("rename")
+
+    expect(rpc.profileRename).toHaveBeenNthCalledWith(1, { fromID: "work", toID: "pro" })
+    expect(rpc.profileRename).toHaveBeenNthCalledWith(2, { fromID: "system", toID: "work-local" })
+    expect(pending).toBe("pro")
+    expect(onStateChanged).toHaveBeenCalledTimes(2)
+    expect(ui.toast.show).toHaveBeenCalledWith(expect.objectContaining({ variant: "success", title: "Profile renamed" }))
+  })
+
+  it("handles unchanged no-op, cancel, and error states in Rename action", async () => {
+    let pending: string | undefined = "work"
+    const onStateChanged = vi.fn()
+    const { ctx, ui, rpc } = makeContext({
+      rpc: {
+        profiles: vi.fn().mockResolvedValue({ profiles: [profile("work")] }),
+        profileRename: vi.fn()
+          .mockResolvedValueOnce({
+            ok: true,
+            profile: profile("work"),
+            previousID: "work",
+            unchanged: true,
+            updatedSessions: [],
+          })
+          .mockRejectedValueOnce(new Error('profile "work" has an active turn')),
+      },
+    })
+    ctx.pendingProfile = {
+      get: () => pending,
+      set: (id) => { pending = id },
+    }
+    ctx.onStateChanged = onStateChanged
+
+    // Enter actions -> cancel rename (stays in actions) -> unchanged (back to list)
+    // -> enter actions -> error (stays in actions) -> back -> exit
+    ui.dialog.select
+      .mockResolvedValueOnce("work")
+      .mockResolvedValueOnce("rename")
+      .mockResolvedValueOnce("rename")
+      .mockResolvedValueOnce("work")
+      .mockResolvedValueOnce("rename")
+      .mockResolvedValueOnce("back")
+      .mockResolvedValueOnce(undefined)
+    ui.dialog.prompt
+      .mockResolvedValueOnce(undefined)
+      .mockResolvedValueOnce("work")
+      .mockResolvedValueOnce("pro")
+
+    await showProfiles(ctx)
+
+    expect(rpc.profileRename).toHaveBeenCalledTimes(2)
+    expect(pending).toBe("work")
+    expect(ui.toast.show).toHaveBeenCalledWith(expect.objectContaining({
+      variant: "info",
+      title: "Profile unchanged",
+    }))
+    const failed = findCall(ui.dialog.alert, (o) => (o as { title?: string }).title === "Rename failed")
+    expect(failed).toBeDefined()
+    expect((failed as { message: string }).message).toContain("has an active turn")
   })
 
   it("displays an alert when selecting a benched profile", async () => {

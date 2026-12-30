@@ -577,6 +577,14 @@ describe("AntigravityV2Plugin ACP-only setup", () => {
     expect(state.mcpTransformCalls).toBe(1)
   })
 
+  it("forwards paths.sharedConversationsDir to ProfileRuntimeManager", async () => {
+    await host()
+    const managerArgs = vi.mocked(ProfileRuntimeManager).mock.calls[0]?.[0] as {
+      sharedConversationsDir?: string
+    }
+    expect(managerArgs.sharedConversationsDir).toMatch(/shared\/conversations$/)
+  })
+
   it("starts LocalToolBridgeServer, passes credentials and hybrid overlay, and closes it on cleanup when ctx.session.tool is present", async () => {
     const prevExpose = acpConfigMock.acp_tool_expose
     const prevAllowlist = acpConfigMock.acp_tool_expose_allowlist

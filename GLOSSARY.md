@@ -23,6 +23,26 @@ runtime children keep the real user `HOME` for child shells and isolate via
 `--gemini-dir <profile home>/.gemini`; login/quota commands run with
 `HOME=<profile home>`. _Avoid_ "account" for the profile concept.
 
+**Built-in profile (`system`)**: The default built-in profile backed by the real
+user `HOME` and OS keyring login, named by `builtin_profile_name` (default
+`"system"`, renameable, undeletable, exempt from `max_profiles`). The legacy id
+`"default"` is reserved (`RESERVED_LEGACY_PROFILE_ID`) and transparently aliased
+to the current built-in profile at read time. _Avoid_ calling it
+`"default (builtin)"`.
+
+**Shared conversations**: The plugin-managed directory
+(`$XDG_STATE_HOME/opencode-antigravity-acp/shared/conversations`) symlinked into
+each eligible profile's `<geminiRoot>/antigravity-cli/conversations` so
+switching profiles continues the same `agy` session via `session/load` while
+credentials, `conversation_summaries.db`, `aux/`, and hook state remain isolated
+per profile. _Avoid_ storing credentials or summaries in this directory.
+
+**Drift resync**: Staying on `delta` for the same `agy` session when a forward
+turn has minor non-user/model/tool-part serialization drift earlier in the
+transcript while the user-turn spine (`isForwardTurnWithIntactUserSpine`) stays
+intact, resynchronizing stored fingerprints on commit instead of resetting with
+`replayFresh`.
+
 **Bench**: A persisted health state that blocks a profile from serving
 requests until an explicit `retry after review`. _Avoid_ "ban" or "disable".
 

@@ -167,3 +167,103 @@ describe("createSessionProfileStore", () => {
     expect(values).toContain(bindings["shared-session"]);
   });
 });
+
+describe("renameProfileBindings", () => {
+  it("rewrites every binding pointing to fromID and returns the updated session ids", async () => {
+    const store = createSessionProfileStore(inMemoryStorage());
+    await store.set("session-1", "pro-old");
+    await store.set("session-2", "pro-old");
+    await store.set("session-3", "pro-other");
+    await store.set("session-4", "pro-new");
+
+    const updated = await store.renameProfileBindings("pro-old", "pro-new");
+
+    expect(updated.sort()).toEqual(["session-1", "session-2"]);
+    expect(await store.get("session-1")).toBe("pro-new");
+    expect(await store.get("session-2")).toBe("pro-new");
+    expect(await store.get("session-3")).toBe("pro-other");
+    expect(await store.get("session-4")).toBe("pro-new");
+    expect(await store.bindings()).toEqual({
+      "session-1": "pro-new",
+      "session-2": "pro-new",
+      "session-3": "pro-other",
+      "session-4": "pro-new",
+    });
+  });
+
+  it("migrates legacy default bindings via extraFromAliases", async () => {
+    const store = createSessionProfileStore(inMemoryStorage());
+    await store.set("session-1", "system");
+    await store.set("session-2", "default");
+    await store.set("session-3", "default");
+    await store.set("session-4", "named");
+
+    const updated = await store.renameProfileBindings("system", "local-main", ["default"]);
+
+    expect(updated.sort()).toEqual(["session-1", "session-2", "session-3"]);
+    expect(await store.get("session-1")).toBe("local-main");
+    expect(await store.get("session-2")).toBe("local-main");
+    expect(await store.get("session-3")).toBe("local-main");
+    expect(await store.get("session-4")).toBe("named");
+  });
+
+  it("prefers fromID and still migrates matching aliases only", async () => {
+    const store = createSessionProfileStore(inMemoryStorage());
+    await store.set("session-1", "pro-old");
+    await store.set("session-2", "default");
+    await store.set("session-3", "pro-other");
+
+    const updated = await store.renameProfileBindings("pro-old", "pro-new", ["default"])
+
+    expect(updated.sort()).toEqual(["session-1", "session-2"])
+    expect(await store.get("session-1")).toBe("pro-new")
+    expect(await store.get("session-2")).toBe("pro-new")
+    expect(await store.get("session-3")).toBe("pro-other")
+  });
+
+  it("fromID equal to toID with no alias matches is a no-op", async () => {
+    const store = createSessionProfileStore(inMemoryStorage());
+    await store.set("session-1", "pro-old");
+    await store.set("session-2", "pro-other");
+
+    const updated = await store.renameProfileBindings("pro-old", "pro-old");
+
+    expect(updated).toEqual([]);
+    expect(await store.bindings()).toEqual({ "session-1": "pro-old", "session-2": "pro-other" });
+  });
+
+  it("fromID equal to toID still migrates matching aliases", async () => {
+    const store = createSessionProfileStore(inMemoryStorage());
+    await store.set("session-1", "system");
+    await store.set("session-2", "default");
+
+    const updated = await store.renameProfileBindings("system", "system", ["default"]);
+
+    expect(updated).toEqual(["session-2"]);
+    expect(await store.get("session-1")).toBe("system");
+    expect(await store.get("session-2")).toBe("system");
+  });
+
+  it("renames bindings in one serialized write and leaves an empty store clean", async () => {
+    const store = createSessionProfileStore(inMemoryStorage());
+
+    const updated = await store.renameProfileBindings("pro-old", "pro-new", ["default"]);
+
+    expect(updated).toEqual([]);
+    expect(await store.bindings()).toEqual({});
+  });
+
+  it("persists renamed bindings across store instances sharing storage", async () => {
+    const map = new Map<string, unknown>();
+    const storage = inMemoryStorage(map);
+    const storeA = createSessionProfileStore(storage);
+    await storeA.set("session-1", "pro-old");
+
+    const storeB = createSessionProfileStore(storage);
+    const updated = await storeB.renameProfileBindings("pro-old", "pro-new");
+
+    expect(updated).toEqual(["session-1"]);
+    const storeC = createSessionProfileStore(storage);
+    expect(await storeC.get("session-1")).toBe("pro-new");
+  });
+});

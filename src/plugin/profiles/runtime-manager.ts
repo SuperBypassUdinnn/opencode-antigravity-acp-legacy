@@ -25,9 +25,9 @@ import type { SpawnAcpProcess } from "../acp/connection"
 import type { ChildRegistry } from "../acp/child-registry"
 import { childRegistry } from "../acp/child-registry"
 import { createOpencodeSessionIdentity } from "../acp/host/opencode-session-identity"
-import { createOpencodeSessionStore, type OpencodeStorage } from "../acp/host/opencode-session-store"
+import { createSharedAwareSessionStore, type OpencodeStorage } from "../acp/host/opencode-session-store"
 import { createVerifiedWindowStore } from "../acp/verified-window"
-import type { AcpRequestKind, FormGateway, McpCatalog, PermissionGateway, SessionIdentity } from "../acp/ports"
+import type { AcpRequestKind, FormGateway, McpCatalog, PermissionGateway, SessionIdentity, SessionStore } from "../acp/ports"
 import { sessionKeyId } from "../acp/ports"
 import { createAuxiliaryToolGuard } from "../acp/aux-guard"
 import { createDeidActivation } from "../deid/activation"
@@ -39,9 +39,11 @@ import {
 } from "../acp/host/subagent-reporter-provision"
 import { PolicyEnforcerController } from "../policy-enforcer/controller"
 import { provisionPolicyEnforcer } from "../policy-enforcer/provision"
+import { managedGeminiDir } from "../config/schema"
 import { resolvePluginPaths } from "../paths"
-import { createSessionProfileStore, type SessionProfileStore } from "./store"
+import { createSessionProfileStore, RESERVED_LEGACY_PROFILE_ID, type SessionProfileStore } from "./store"
 import { buildProfileRuntimeEnvironment } from "./dotfiles"
+import { ensureSharedConversationsLink } from "./shared-conversations"
 import type { ProfileInfo } from "./service"
 import type { ProfileHealthStore } from "./health"
 import type { AcpNotice } from "../acp/dialect"
@@ -70,6 +72,14 @@ export interface ProfileRuntimeManagerOptions {
   buildProfileRuntimeEnvironment: typeof buildProfileRuntimeEnvironment
   baseEnv?: NodeJS.ProcessEnv
   blockedVariables?: readonly string[]
+  // Canonical OpenCode-scoped directory holding shared agy conversation DBs.
+  // Defaults to resolvePluginPaths(baseEnv).sharedConversationsDir.
+  sharedConversationsDir?: string
+  // Current built-in profile id (config.builtin_profile_name, default "system"),
+  // or a dynamic resolver returning the latest value after live renames.
+  // Used to recognize the built-in profile before its stack has been created,
+  // so renamed built-in profiles keep correct shared-conversations eligibility.
+  builtinProfileID?: string | (() => string)
   // When true, each profile stack provisions the agy subagent-reporter hook
   // bundle under its persistent gemini root (option 3b). Provisioning is
   // fail-open: a failure degrades the shadow bridge to ACP-only signals.
@@ -92,7 +102,9 @@ export interface ProfileRuntimeManagerOptions {
  */
 export class ProfileRuntimeManager {
   private readonly stacks = new Map<string, ProfileStack>()
-  private readonly stores = new Map<string, ReturnType<typeof createOpencodeSessionStore>>()
+  private readonly stores = new Map<string, SessionStore>()
+  private readonly profileBuiltins = new Map<string, boolean>()
+  private readonly sharedLinkStatus = new Map<string, boolean>()
   private readonly sessionBindings: SessionProfileStore
   private readonly storage: OpencodeStorage
   private readonly transportConfig: AcpTransportConfig
@@ -107,6 +119,8 @@ export class ProfileRuntimeManager {
   private readonly buildProfileRuntimeEnvironment: typeof buildProfileRuntimeEnvironment
   private readonly baseEnv: NodeJS.ProcessEnv
   private readonly blockedVariables: readonly string[]
+  private readonly sharedConversationsDir: string
+  private readonly builtinProfileID: string | (() => string)
   private readonly healthStore: ProfileHealthStore | undefined
   private readonly provisionSubagentReporter: boolean
   private readonly policyController: PolicyEnforcerController | undefined
@@ -129,6 +143,9 @@ export class ProfileRuntimeManager {
     this.buildProfileRuntimeEnvironment = opts.buildProfileRuntimeEnvironment
     this.baseEnv = opts.baseEnv ?? process.env
     this.blockedVariables = opts.blockedVariables ?? []
+    this.sharedConversationsDir =
+      opts.sharedConversationsDir ?? resolvePluginPaths(this.baseEnv).sharedConversationsDir
+    this.builtinProfileID = opts.builtinProfileID ?? "system"
     this.healthStore = opts.healthStore
     this.provisionSubagentReporter = opts.provisionSubagentReporter ?? false
     const policyEnforcer = opts.policyEnforcer
@@ -180,6 +197,21 @@ export class ProfileRuntimeManager {
     return stack !== undefined && stack.runtime.isActive()
   }
 
+  /**
+   * Dispose an idle runtime stack for `profileID` (and clean its stack map
+   * entry) without clearing session bindings or persisted session records.
+   */
+  async disposeProfileStack(profileID: string): Promise<void> {
+    const stack = this.stacks.get(profileID)
+    if (stack !== undefined) {
+      await stack.dispose()
+      this.stacks.delete(profileID)
+      this.stores.delete(profileID)
+    }
+    this.sharedLinkStatus.delete(profileID)
+    this.profileBuiltins.delete(profileID)
+  }
+
   resolveSessionContext(agySessionId: string): { openCodeSessionID: string; isAux: boolean } | undefined {
     for (const stack of this.stacks.values()) {
       const ctx = stack.runtime.resolveSessionContext(agySessionId)
@@ -201,8 +233,50 @@ export class ProfileRuntimeManager {
     return subagentReporterPaths(root).eventsPath
   }
 
-  private getStoreForRead(profileID: string): ReturnType<typeof createOpencodeSessionStore> {
-    return this.stores.get(profileID) ?? createOpencodeSessionStore(this.storage, profileID)
+  private resolveBuiltinProfileID(): string {
+    return typeof this.builtinProfileID === "function"
+      ? this.builtinProfileID()
+      : this.builtinProfileID
+  }
+
+  private isProfileBuiltin(profileID: string): boolean {
+    const known = this.profileBuiltins.get(profileID)
+    if (known !== undefined) return known
+    return profileID === this.resolveBuiltinProfileID() || profileID === RESERVED_LEGACY_PROFILE_ID
+  }
+
+  private isEligibleForSharedConversations(profileID: string): boolean {
+    if (this.transportConfig.geminiDir.length > 0) return false
+    if (this.isProfileBuiltin(profileID)) {
+      return this.transportConfig.mcpScope === "managed"
+    }
+    return true
+  }
+
+  private isUsingSharedConversations(profileID: string): boolean {
+    if (!this.isEligibleForSharedConversations(profileID)) return false
+    return this.sharedLinkStatus.get(profileID) !== false
+  }
+
+  /**
+   * Returns true when the given profile(s) participate in the shared
+   * OpenCode-scoped conversations directory and primary session store.
+   */
+  usesSharedConversations(profileA?: string, profileB?: string): boolean {
+    if (profileA === undefined && profileB === undefined) return false
+    if (profileA === undefined) return this.isUsingSharedConversations(profileB!)
+    if (profileB === undefined) return this.isUsingSharedConversations(profileA)
+    return this.isUsingSharedConversations(profileA) && this.isUsingSharedConversations(profileB)
+  }
+
+  private getStoreForRead(profileID: string): SessionStore {
+    const existing = this.stores.get(profileID)
+    if (existing !== undefined) return existing
+    return createSharedAwareSessionStore({
+      storage: this.storage,
+      profileNamespace: profileID,
+      sharedPrimary: this.isUsingSharedConversations(profileID),
+    })
   }
 
   async hasStoredSession(profileID: string, sessionID: string): Promise<boolean> {
@@ -212,6 +286,48 @@ export class ProfileRuntimeManager {
     } catch {
       return false
     }
+  }
+
+  /**
+   * Prepare a session for switching from `previousProfileID` to
+   * `targetProfileID`. Under shared conversations, any pre-upgrade
+   * profile-scoped primary record is migrated into the shared namespace,
+   * in-memory primary state on the previous stack is dropped without removing
+   * the shared record, and only auxiliary keys on the previous profile are
+   * cleared. Otherwise all four session keys on the previous profile are
+   * cleared.
+   */
+  async prepareProfileSwitch(
+    previousProfileID: string,
+    targetProfileID: string,
+    sessionID: string,
+  ): Promise<{ clearedKeysCount: number; preservedPrimary: boolean }> {
+    if (!this.usesSharedConversations(previousProfileID, targetProfileID)) {
+      const clearedKeysCount = await this.clearSessionRecords(previousProfileID, sessionID, "all")
+      return { clearedKeysCount, preservedPrimary: false }
+    }
+    const primaryKey = sessionKeyId({ kind: "primary", openCodeSessionID: sessionID })
+    const prevStore = this.getStoreForRead(previousProfileID)
+    await prevStore.load(primaryKey).catch((error: unknown) => {
+      this.onDiagnostic("debug", "ACP: read-through migration check failed during profile switch", {
+        previousProfileID,
+        targetProfileID,
+        openCodeSessionID: sessionID,
+        error: error instanceof Error ? error.message : String(error),
+      })
+      return undefined
+    })
+
+    const prevStack = this.stacks.get(previousProfileID)
+    if (prevStack !== undefined) {
+      prevStack.runtime.forgetSession(sessionID, "primary", { skipStoreRemove: true })
+    }
+    let clearedKeysCount = 0
+    const auxKinds: AcpRequestKind[] = ["title", "compaction", "generate"]
+    for (const kind of auxKinds) {
+      clearedKeysCount += await this.clearSessionRecords(previousProfileID, sessionID, kind)
+    }
+    return { clearedKeysCount, preservedPrimary: true }
   }
 
   async clearSessionRecords(
@@ -244,10 +360,7 @@ export class ProfileRuntimeManager {
   async clearSession(sessionID: string, scope: "all" | AcpRequestKind = "all"): Promise<void> {
     const previous = await this.sessionBindings.get(sessionID)
     if (previous !== undefined) {
-      const stack = this.stacks.get(previous)
-      if (stack !== undefined) {
-        stack.runtime.forgetSession(sessionID, scope)
-      }
+      await this.clearSessionRecords(previous, sessionID, scope)
     }
     await this.sessionBindings.remove(sessionID)
   }
@@ -259,6 +372,7 @@ export class ProfileRuntimeManager {
       this.stacks.delete(profileID)
       this.stores.delete(profileID)
     }
+    this.sharedLinkStatus.delete(profileID)
     await this.sessionBindings.removeProfileBindings(profileID)
   }
 
@@ -267,11 +381,14 @@ export class ProfileRuntimeManager {
     const stacks = [...this.stacks.values()]
     this.stacks.clear()
     this.stores.clear()
+    this.profileBuiltins.clear()
+    this.sharedLinkStatus.clear()
     this.subagentRoots.clear()
     await Promise.all(stacks.map((stack) => stack.dispose().catch(() => undefined)))
   }
 
   private createStack(profile: ProfileInfo): ProfileStack {
+    this.profileBuiltins.set(profile.id, profile.builtin)
     const spawnEnv = this.buildProfileRuntimeEnvironment({
       baseEnv: this.baseEnv,
       blockedVariables: this.blockedVariables,
@@ -280,8 +397,6 @@ export class ProfileRuntimeManager {
     // OpenCode's own compaction configuration governs solely; strip any
     // inherited AGY_CLI_AUTO_COMPACT_OVERRIDE and never inject one.
     delete spawnEnv.AGY_CLI_AUTO_COMPACT_OVERRIDE
-    const store = createOpencodeSessionStore(this.storage, profile.id)
-    this.stores.set(profile.id, store)
     // Verified per-model windows are stored under per-model keys so concurrent
     // sessions for different models never clobber each other (spec 7.1.1).
     const verifiedWindowStore = createVerifiedWindowStore(this.storage, profile.id)
@@ -300,6 +415,33 @@ export class ProfileRuntimeManager {
       geminiDir = join(profile.home, ".gemini")
       ensureGeminiDir = true
     }
+    // Shared conversations (Batch A Task 2): link only plugin-managed roots
+    // (managed built-in or derived named profiles with empty acp_gemini_dir).
+    // Fail-open degradation keeps the profile on a profile-scoped store when
+    // linking fails or finds a foreign symlink.
+    let sharedPrimary = false
+    const sharedRoot = explicitGeminiDir
+      ? undefined
+      : profile.builtin
+        ? mcpScope === "managed"
+          ? managedGeminiDir()
+          : undefined
+        : geminiDir
+    if (sharedRoot !== undefined) {
+      const linkResult = ensureSharedConversationsLink({
+        geminiRoot: sharedRoot,
+        sharedConversationsDir: this.sharedConversationsDir,
+        onDiagnostic: this.onDiagnostic,
+      })
+      sharedPrimary = linkResult.linked
+      this.sharedLinkStatus.set(profile.id, linkResult.linked)
+    }
+    const store = createSharedAwareSessionStore({
+      storage: this.storage,
+      profileNamespace: profile.id,
+      sharedPrimary,
+    })
+    this.stores.set(profile.id, store)
     // Subagent reporter (option 3b): resolve this profile's persistent gemini
     // root and provision the hook bundle fail-open. A failure (or an
     // unresolvable root) degrades shadow sessions to ACP-only signals.

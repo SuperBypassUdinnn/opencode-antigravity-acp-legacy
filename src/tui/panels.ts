@@ -494,6 +494,12 @@ async function selectProfileForTarget(ctx: DashboardContext, profile: ProfileEnt
         message: `Session already uses profile ${profile.id}.`,
         variant: "info",
       })
+    } else if (result.continuedConversation === true) {
+      await ui.toast.show({
+        title: "Profile selected",
+        message: `Session now uses profile ${profile.id}. Conversation continues on the shared agy session (prompt cache starts fresh on the new account).`,
+        variant: "info",
+      })
     } else if (result.hadStoredSession === true) {
       await ui.toast.show({
         title: "Profile selected",
@@ -513,6 +519,48 @@ async function selectProfileForTarget(ctx: DashboardContext, profile: ProfileEnt
     title: "Profile selection refused",
     message: `${result.code}: ${result.message}`,
   })
+}
+
+/** Renames a built-in or named profile, updates pendingProfile when it
+ * matches the renamed profile, and shows feedback toast/alert. Returns true
+ * when the RPC returned successfully (so the caller returns to the list). */
+async function renameProfileAction(ctx: DashboardContext, profile: ProfileEntry): Promise<boolean> {
+  const { rpc, ui } = ctx
+  const toID = await ui.dialog.prompt({
+    title: `Rename profile ${profile.id}`,
+    description: `New profile id (lowercase, digits, dashes, underscores only; "default" is reserved).`,
+    value: profile.id,
+    placeholder: "new-profile-id",
+  })
+  if (toID === undefined || toID === "") return false
+  try {
+    const result = await rpc.profileRename({ fromID: profile.id, toID })
+    if (result.unchanged) {
+      await ui.toast.show({
+        title: "Profile unchanged",
+        message: `Profile ${result.profile.id} already uses that id.`,
+        variant: "info",
+      })
+      return true
+    }
+    const currentPending = ctx.pendingProfile?.get()
+    if (currentPending === profile.id || currentPending === result.previousID) {
+      ctx.pendingProfile?.set(result.profile.id)
+    }
+    ctx.onStateChanged?.()
+    const sessionsNote = result.updatedSessions.length > 0
+      ? ` (${result.updatedSessions.length} session(s) updated)`
+      : ""
+    await ui.toast.show({
+      title: "Profile renamed",
+      message: `Profile ${result.previousID} renamed to ${result.profile.id}${sessionsNote}.`,
+      variant: "success",
+    })
+    return true
+  } catch (error) {
+    await alertFailure(ui, "Rename failed", error)
+    return false
+  }
 }
 
 /** Deletes a profile: confirmation, optional home deletion, then the RPC call.
@@ -572,7 +620,7 @@ export async function showProfiles(ctx: DashboardContext): Promise<void> {
 
     const pendingID = currentSessionID === undefined ? ctx.pendingProfile?.get() : undefined
     const options: Array<{ title: string; value: string; description?: string }> = profiles.map((profile) => ({
-      title: `${profile.id}${profile.builtin ? " (builtin)" : ""}${profile.currentDefault ? " - default" : ""}${pendingID === profile.id ? " - next" : ""}${profile.bench !== undefined ? " [benched]" : ""}`,
+      title: `${profile.id}${profile.builtin ? " (built-in)" : ""}${profile.currentDefault ? " - default" : ""}${pendingID === profile.id ? " - next" : ""}${profile.bench !== undefined ? " [benched]" : ""}`,
       value: profile.id,
       description: formatProfileDescription(profile),
     }))
@@ -641,6 +689,7 @@ export async function showProfiles(ctx: DashboardContext): Promise<void> {
           { title: "Set as global default", value: "set-default" },
           { title: "Login", value: "login" },
           { title: "Retry after review", value: "retry" },
+          { title: "Rename", value: "rename" },
           { title: "Delete", value: "delete" },
           { title: "Back", value: "back" },
         ],
@@ -682,6 +731,11 @@ export async function showProfiles(ctx: DashboardContext): Promise<void> {
           }
           break
         }
+        case "rename": {
+          const renamed = await renameProfileAction(ctx, profile)
+          if (!renamed) continue
+          break
+        }
         case "delete": {
           const deleted = await deleteProfileAction(ctx, profile)
           if (!deleted) continue
@@ -718,7 +772,7 @@ export async function showQuickProfilePicker(ctx: DashboardContext): Promise<voi
   const pendingID = currentSessionID === undefined ? ctx.pendingProfile?.get() : undefined
   const options: Array<{ title: string; value: string; description?: string }> = profiles.map((profile) => {
     const tags: string[] = []
-    if (profile.builtin) tags.push("(builtin)")
+    if (profile.builtin) tags.push("(built-in)")
     if (currentSessionID !== undefined && profile.id === activeProfileID) tags.push("- current")
     if (profile.currentDefault) tags.push("- default")
     if (currentSessionID === undefined && profile.id === pendingID) tags.push("- next")

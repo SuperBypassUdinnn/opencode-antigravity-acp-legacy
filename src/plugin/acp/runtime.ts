@@ -35,7 +35,7 @@
  *     beginActivity()/endActivity() (idle accounting), AcpSessionMap planner
  *     (delta, replayFresh, freshCompaction).
  */
-import { existsSync, mkdirSync, mkdtempSync, rmSync, statSync, unlinkSync } from "node:fs"
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, rmSync, statSync, unlinkSync } from "node:fs"
 import { join } from "node:path"
 import { homedir, tmpdir } from "node:os"
 import type {
@@ -111,6 +111,12 @@ export const PERMISSION_WAIT_MS = 30_000
  * before being cancelled and rejected so a stalled replay cannot hang turns.
  */
 export const REPLAY_TIMEOUT_MS = 60_000
+
+/**
+ * Default delay (ms) before retrying a transient cold-start `session/load`
+ * failure once. Injectable via `AcpRuntimeOptions.loadRetryDelayMs` for tests.
+ */
+export const LOAD_RETRY_DELAY_MS = 500
 
 /**
  * Suffix appended to warm in-place compaction prompts to instruct agy not to
@@ -221,6 +227,9 @@ export interface AcpRuntimeOptions {
   // prompt dispatch, so the provisioned PreToolUse guard sees the mapping.
   // Fail-open: a callback failure never fails the turn.
   onConversationMapped?: (conversationId: string, openCodeSessionID: string) => void
+  // Delay (ms) before retrying a transient cold-start session/load failure
+  // once. Defaults to LOAD_RETRY_DELAY_MS (500 ms); tests inject 0.
+  loadRetryDelayMs?: number
   // Tool exposure resolved from acp_tool_expose / acp_tool_expose_allowlist.
   // When enabled with a non-empty allowlist, a single opencode-tools bridge
   // server is appended to every resolved MCP list. When bridgeUrl and
@@ -314,6 +323,7 @@ interface TurnDispatch {
 interface PendingInPlaceCompaction {
   agySessionID: string
   modelID: string
+  compactionModelID?: string
   preSnapshotID: string
   preFingerprints: string[]
   preFingerprintVersion?: FingerprintVersion
@@ -371,6 +381,7 @@ export class AcpRuntime {
   private readonly permission: PermissionGateway
   private readonly forms: FormGateway | undefined
   private readonly permissionWaitMs: number
+  private readonly loadRetryDelayMs: number
   private readonly registry: ChildRegistry
   private connection: AcpConnection | null = null
   private auxiliaryConnection: AcpConnection | null = null
@@ -479,6 +490,10 @@ export class AcpRuntime {
     this.permission = opts.permission
     this.forms = opts.forms
     this.permissionWaitMs = opts.config.permissionWaitMs ?? PERMISSION_WAIT_MS
+    this.loadRetryDelayMs =
+      opts.loadRetryDelayMs !== undefined && opts.loadRetryDelayMs >= 0
+        ? opts.loadRetryDelayMs
+        : LOAD_RETRY_DELAY_MS
     this.registry = opts.registry ?? childRegistry
     this.onDiagnostic = opts.onDiagnostic ?? (() => {})
     this.onNotice = opts.onNotice
@@ -1103,7 +1118,7 @@ export class AcpRuntime {
     sink: AcpTurnSink,
     attempt: TurnAttempt,
   ): Promise<TurnDispatch> {
-    const conn = isPrimaryKey(input.key)
+    let conn = isPrimaryKey(input.key)
       ? await this.ensureConnection()
       : await this.ensureAuxiliaryConnection()
 
@@ -1506,47 +1521,112 @@ export class AcpRuntime {
               },
             )
           }
+          const persistentGeminiRoot = primary ? this.resolvePruneGeminiRoot() : undefined
+          const onLoadUpdate = (update: AcpUpdate): void => {
+            // Replayed in-band notices (e.g. TOS text) must be classified,
+            // not skipped — a non-none/non-security_warning notice throws
+            // into the same enrichTurnFailure path (spec 6.3, section 8).
+            const candidate = noticeCandidateFromUpdate(update)
+            if (candidate === undefined) return
+            const notice = candidate.notice
+            if (notice.kind === "none" || notice.kind === "security_warning") return
+            throw new Error(
+              notice.kind === "tos_disabled" && notice.appealUrl
+                ? `${notice.message} ${notice.appealUrl}`
+                : notice.message,
+            )
+          }
+          let loadedInfo: AcpSessionInfo | undefined
+          let permanentMissingError: unknown
           try {
-            const info = await conn.loadSession(
+            loadedInfo = await conn.loadSession(
               mapped.agySessionId,
               sessionCwd,
-              // Replayed in-band notices (e.g. TOS text) must be classified,
-              // not skipped — a non-none/non-security_warning notice throws
-              // into the same enrichTurnFailure path (spec 6.3, section 8).
-              (update) => {
-                const candidate = noticeCandidateFromUpdate(update)
-                if (candidate === undefined) return
-                const notice = candidate.notice
-                if (notice.kind === "none" || notice.kind === "security_warning") return
-                throw new Error(
-                  notice.kind === "tos_disabled" && notice.appealUrl
-                    ? `${notice.message} ${notice.appealUrl}`
-                    : notice.message,
-                )
-              },
+              onLoadUpdate,
               mcpServers,
             )
-            sessionId = info.sessionId
-            this.markSessionLoaded(conn, sessionId)
-            this.recordAppliedMcpSignature(conn, sessionId, liveMcpSig)
-            await conn.setModel(sessionId, input.modelId, info.models.availableModels)
-            await this.applyTurnConfig(conn, sessionId, input)
-            newDeltaModelId = input.modelId || info.models.currentModelId
           } catch (err) {
-            // An identity-level notice (tos, verification, auth) carried by
-            // session/load is surfaced to the caller via enrichTurnFailure;
-            // anything else is a transient load failure: remove the persisted
-            // record, establish a fresh session, and replay the visible
-            // transcript through the existing replay path (spec 7.4).
             if (classifyNoticeText(String(err)).kind !== "none") {
               throw this.enrichTurnFailure(err)
             }
+            if (isPermanentSessionMissing(err, mapped.agySessionId, persistentGeminiRoot)) {
+              permanentMissingError = err
+            } else {
+              // Transient load error (timeout, SQLite lock/busy, disconnect,
+              // or unknown error while the DB still exists): retry once after
+              // loadRetryDelayMs, re-ensuring the connection if it died.
+              this.onDiagnostic("debug", "ACP: transient loadSession error; retrying once", {
+                agySessionID: mapped.agySessionId,
+                openCodeSessionID: input.key.openCodeSessionID,
+                delayMs: this.loadRetryDelayMs,
+                error: err instanceof Error ? err.message : String(err),
+              })
+              await waitWithAbort(this.loadRetryDelayMs, input.signal)
+              if (!conn.isAlive()) {
+                this.unmarkSessionLoaded(conn, mapped.agySessionId)
+                conn = primary
+                  ? await this.ensureConnection()
+                  : await this.ensureAuxiliaryConnection()
+              }
+              try {
+                loadedInfo = await conn.loadSession(
+                  mapped.agySessionId,
+                  sessionCwd,
+                  onLoadUpdate,
+                  mcpServers,
+                )
+              } catch (retryErr) {
+                if (classifyNoticeText(String(retryErr)).kind !== "none") {
+                  throw this.enrichTurnFailure(retryErr)
+                }
+                if (isPermanentSessionMissing(retryErr, mapped.agySessionId, persistentGeminiRoot)) {
+                  permanentMissingError = retryErr
+                } else {
+                  this.unmarkSessionLoaded(conn, mapped.agySessionId)
+                  const reason = retryErr instanceof Error ? retryErr.message : String(retryErr)
+                  this.onDiagnostic(
+                    "warn",
+                    "ACP: loadSession failed after retry; preserving session mapping to prevent context loss",
+                    {
+                      agySessionID: mapped.agySessionId,
+                      openCodeSessionID: input.key.openCodeSessionID,
+                      error: reason,
+                    },
+                  )
+                  throw new Error(
+                    `ACP: failed to load existing agy session ${mapped.agySessionId} after retry (${reason}); session mapping preserved so context is not lost. Retry the turn.`,
+                  )
+                }
+              }
+            }
+          }
+          if (loadedInfo !== undefined) {
+            sessionId = loadedInfo.sessionId
+            this.markSessionLoaded(conn, sessionId)
+            this.recordAppliedMcpSignature(conn, sessionId, liveMcpSig)
+            await conn.setModel(sessionId, input.modelId, loadedInfo.models.availableModels)
+            await this.applyTurnConfig(conn, sessionId, input)
+            newDeltaModelId = input.modelId || loadedInfo.models.currentModelId
+          } else {
+            // Permanent missing session (-32002 / session or conversation not
+            // found / absent .db under a known persistent gemini root): drop
+            // the stale mapping, establish a fresh session, and recover with
+            // chunked replay (planChunkedPrefix, preserving > 16 KB).
             this.unmarkSessionLoaded(conn, mapped.agySessionId)
             queuePendingPrune([
               mapped.agySessionId,
               ...(mapped.checkpoints ?? []).map((cp) => cp.agySessionID),
             ])
             nextCheckpoints = []
+            this.onDiagnostic("warn", "ACP: persisted agy session missing; recovering with chunked replay", {
+              keyID: key,
+              agySessionID: mapped.agySessionId,
+              openCodeSessionID: input.key.openCodeSessionID,
+              error:
+                permanentMissingError instanceof Error
+                  ? permanentMissingError.message
+                  : String(permanentMissingError),
+            })
             await this.store.remove(key).catch((removeError) => {
               this.onDiagnostic(
                 "warn",
@@ -1948,10 +2028,10 @@ export class AcpRuntime {
     if (plan.kind === "delta" && !committed) {
       const mapped = this.sessionMap.get(key)
       if (mapped) {
-        const sentCount = (plan as { sentCount: number }).sentCount
-        this.sessionMap.commitDelta(key, mapped, contents.slice(sentCount), {
+        this.sessionMap.commitDelta(key, mapped, contents.slice(plan.sentCount), {
           ...(nextAgySessionId !== undefined ? { agySessionId: nextAgySessionId } : {}),
           ...(input.modelId ? { modelId: input.modelId } : {}),
+          ...(plan.driftResync === true ? { replaceFingerprints: contents } : {}),
           ...nextState,
         })
       } else {
@@ -2199,13 +2279,6 @@ export class AcpRuntime {
     if (!this.loadedSet(conn).has(mapped.agySessionId)) {
       return logIneligible("not_loaded", { agySessionID: mapped.agySessionId })
     }
-    if (input.modelId !== mapped.modelId) {
-      return logIneligible("model_mismatch", {
-        agySessionID: mapped.agySessionId,
-        requestedModelID: input.modelId,
-        mappedModelID: mapped.modelId,
-      })
-    }
 
     const filteredContents = filterReasoningParts(input.contents)
     const deidTurn: { systemPrompt: string | undefined; contents: GeminiContent[] } = this.deid
@@ -2221,7 +2294,7 @@ export class AcpRuntime {
     const isNudge =
       pending !== undefined &&
       pending.agySessionID === mapped.agySessionId &&
-      pending.modelID === input.modelId
+      (pending.compactionModelID ?? pending.modelID) === input.modelId
     if (!isNudge) {
       if (pending !== undefined) {
         return logIneligible("pending_mismatch", {
@@ -2263,6 +2336,7 @@ export class AcpRuntime {
         activePending = {
           agySessionID: mapped.agySessionId,
           modelID: mapped.modelId,
+          compactionModelID: input.modelId,
           preSnapshotID: snapshot.sessionId,
           preFingerprints: [...mapped.fingerprints],
           ...(mapped.fingerprintVersion !== undefined
@@ -2283,6 +2357,24 @@ export class AcpRuntime {
           error: String(forkErr),
         })
         return null
+      }
+      if (input.modelId !== mapped.modelId) {
+        try {
+          await conn.setModel(mapped.agySessionId, input.modelId)
+        } catch (setModelErr) {
+          this.onDiagnostic("warn", "ACP: setModel failed for cross-model in-place compaction; rolling back", {
+            openCodeSessionID,
+            agySessionID: mapped.agySessionId,
+            requestedModelID: input.modelId,
+            mappedModelID: mapped.modelId,
+            error: String(setModelErr),
+          })
+          await this.rollbackInPlaceCompaction(openCodeSessionID, activePending, {
+            cwd: sessionCwd,
+            mcpServers,
+          })
+          return null
+        }
       }
     }
 
@@ -3379,9 +3471,47 @@ function nonEmptyToolCallId(value: unknown): string | undefined {
   return typeof value === "string" && value.length > 0 ? value : undefined
 }
 
+function waitWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) return Promise.reject(createAbortError())
+  if (ms <= 0) return Promise.resolve()
+  return new Promise<void>((resolve, reject) => {
+    const onAbort = (): void => {
+      clearTimeout(timer)
+      reject(createAbortError())
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort)
+      resolve()
+    }, ms)
+    signal?.addEventListener("abort", onAbort, { once: true })
+  })
+}
+
 function isSessionNotFoundError(err: unknown): boolean {
+  if (err !== null && typeof err === "object" && (err as { code?: unknown }).code === -32002) {
+    return true
+  }
   const message = err instanceof Error ? err.message : String(err)
-  return message.includes("-32002") || /session not found/i.test(message)
+  return message.includes("-32002") || /session not found|conversation not found/i.test(message)
+}
+
+function isPermanentSessionMissing(
+  err: unknown,
+  agySessionId: string,
+  persistentGeminiRoot: string | undefined,
+): boolean {
+  if (isSessionNotFoundError(err)) return true
+  if (persistentGeminiRoot === undefined || persistentGeminiRoot.length === 0) return false
+  if (!existsSync(persistentGeminiRoot)) return false
+  const convDir = join(persistentGeminiRoot, "antigravity-cli", "conversations")
+  try {
+    // A dangling conversations symlink (e.g. shared dir unmounted/moved) must
+    // not be mistaken for a deleted session database.
+    if (lstatSync(convDir).isSymbolicLink() && !existsSync(convDir)) return false
+  } catch {
+    // Directory genuinely absent under an existing persistent root -> db missing.
+  }
+  return !existsSync(join(convDir, `${agySessionId}.db`))
 }
 
 function toolCallIdFromUpdate(update: Record<string, unknown>): string | undefined {

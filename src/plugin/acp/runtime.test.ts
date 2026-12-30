@@ -182,6 +182,7 @@ function buildRuntime(
     auxCliDirName?: string
     deid?: (systemPrompt: string | undefined, contents: GeminiContent[]) => { systemPrompt: string | undefined; contents: GeminiContent[] }
     postTurn?: (sessionId: string, emitUpdate: (update: AcpUpdate) => void) => void
+    loadRetryDelayMs?: number
     toolExposure?: {
       enabled: boolean
       allowlist: string[]
@@ -217,6 +218,7 @@ function buildRuntime(
     auxCliDirName: overrides.auxCliDirName,
     deid: overrides.deid,
     postTurn: overrides.postTurn,
+    loadRetryDelayMs: overrides.loadRetryDelayMs,
     toolExposure: overrides.toolExposure,
   })
 }
@@ -702,7 +704,7 @@ describe("AcpRuntime", () => {
       remove: vi.fn().mockResolvedValue(undefined),
     }
     const newSessionSpy = vi.spyOn(AcpConnection.prototype, "newSession")
-    const loadSpy = vi.spyOn(AcpConnection.prototype, "loadSession").mockRejectedValueOnce(new Error("session/load failed"))
+    const loadSpy = vi.spyOn(AcpConnection.prototype, "loadSession").mockRejectedValueOnce(new Error("-32002: Session not found"))
     const promptSpy = vi.spyOn(AcpConnection.prototype, "prompt")
     const { fake } = spawnSpy("pong", { sessionCount: 2 })
     const runtime = buildRuntime(fake, { store, spawnProcess: () => createFakeAgy("pong", { sessionCount: 2 }) })
@@ -3421,7 +3423,7 @@ describe("Per-connection session residency and -32002 recovery", () => {
       save: vi.fn().mockImplementation(async (record: AcpSessionRecord) => { stored.set(record.keyID, record) }),
       remove: removeSpy,
     }
-    const loadSpy = vi.spyOn(AcpConnection.prototype, "loadSession").mockRejectedValueOnce(new Error("session/load failed"))
+    const loadSpy = vi.spyOn(AcpConnection.prototype, "loadSession").mockRejectedValueOnce(new Error("-32002: Session not found"))
     const { fake } = spawnSpy("pong", { sessionCount: 2 })
     const runtime = buildRuntime(fake, { store, spawnProcess: () => createFakeAgy("pong", { sessionCount: 2 }) })
     const sink = { onUpdate: (_update: AcpUpdate): void => {} }
@@ -3619,7 +3621,7 @@ describe("Dynamic per-turn MCP reload (R8)", () => {
       list: vi.fn().mockImplementation(async () => currentServers),
       signature: mcpSignature,
     }
-    const loadSpy = vi.spyOn(AcpConnection.prototype, "loadSession").mockRejectedValueOnce(new Error("reload failed"))
+    const loadSpy = vi.spyOn(AcpConnection.prototype, "loadSession").mockRejectedValueOnce(new Error("-32002: Session not found"))
     const newSessionSpy = vi.spyOn(AcpConnection.prototype, "newSession")
     const { fake } = spawnSpy("pong", { sessionCount: 2, distinctSessionIds: true })
     const runtime = buildRuntime(fake, { mcp, store })
@@ -4907,7 +4909,6 @@ describe("AcpRuntime warm in-place compaction", () => {
       compactionStrategy?: "in-place" | "aux"
     }> = [
       { name: "cold/unloaded primary", seedPrimary: false, compactionModel: modelId, compactionContents: [u1, a1, compactPrompt] },
-      { name: "mismatched modelId", seedPrimary: true, compactionModel: "gemini-other", compactionContents: [u1, a1, compactPrompt] },
       { name: "single-message transcript", seedPrimary: true, compactionModel: modelId, compactionContents: [compactPrompt] },
       { name: "mismatched leading message", seedPrimary: true, compactionModel: modelId, compactionContents: [{ role: "user", parts: [{ text: "different" }] }, compactPrompt] },
       { name: "compactionStrategy aux", seedPrimary: true, compactionModel: modelId, compactionContents: [u1, a1, compactPrompt], compactionStrategy: "aux" },
@@ -5142,14 +5143,13 @@ describe("AcpRuntime warm in-place compaction", () => {
     try {
       await (await runtime.startTurn({ key: primaryKey, modelId, contents: [u1] }, sink)).done
       await (
-        await runtime.startTurn({ key: compactionKey, modelId: "gemini-other", contents: [u1, a1, compactPrompt] }, sink)
+        await runtime.startTurn({ key: compactionKey, modelId, contents: [compactPrompt] }, sink)
       ).done
       const fallback = diagnostics.find((d) => d.message === "ACP: in-place compaction ineligible; falling back to aux")
       expect(fallback).toBeDefined()
       expect(fallback?.level).toBe("debug")
-      expect(fallback?.fields?.reason).toBe("model_mismatch")
-      expect(fallback?.fields?.requestedModelID).toBe("gemini-other")
-      expect(fallback?.fields?.mappedModelID).toBe(modelId)
+      expect(fallback?.fields?.reason).toBe("transcript_too_short")
+      expect(fallback?.fields?.contentsCount).toBe(1)
       expect(JSON.stringify(fallback?.fields)).not.toContain("hello project")
     } finally {
       await runtime.dispose()
@@ -5407,6 +5407,577 @@ describe("AcpRuntime compaction epoch (R14)", () => {
     } finally {
       await runtime.dispose()
       newSessionSpy.mockRestore()
+    }
+  })
+})
+
+describe("Batch A Task 4: cold-start loadSession retry, driftResync commit, and cross-model in-place compaction", () => {
+  it("retries cold-start loadSession once on transient error and reuses the same agySessionId on success", async () => {
+    const stored = new Map<string, AcpSessionRecord>()
+    const removeSpy = vi.fn().mockImplementation(async (keyID: string) => {
+      stored.delete(keyID)
+    })
+    const store: SessionStore = {
+      load: vi.fn().mockImplementation(async (keyID: string) => stored.get(keyID)),
+      save: vi.fn().mockImplementation(async (record: AcpSessionRecord) => {
+        stored.set(record.keyID, record)
+      }),
+      remove: removeSpy,
+    }
+    const newSessionSpy = vi.spyOn(AcpConnection.prototype, "newSession")
+    const loadSpy = vi.spyOn(AcpConnection.prototype, "loadSession")
+    const { fake } = spawnSpy("pong", { sessionCount: 2, distinctSessionIds: true })
+    const runtime = buildRuntime(fake, {
+      store,
+      loadRetryDelayMs: 0,
+      spawnProcess: () => createFakeAgy("pong", { sessionCount: 2, distinctSessionIds: true }),
+    })
+    const sink = { onUpdate: (_update: AcpUpdate): void => {} }
+    try {
+      const first = await (
+        await runtime.startTurn(
+          { key, modelId, contents: [{ role: "user", parts: [{ text: "u1" }] }] },
+          sink,
+        )
+      ).done
+      expect(newSessionSpy).toHaveBeenCalledTimes(1)
+
+      const conn = await runtime.ensureConnection()
+      conn.process.kill()
+      await conn.process.exited()
+
+      loadSpy.mockRejectedValueOnce(new Error("SQLITE_BUSY: database is locked"))
+      const second = await (
+        await runtime.startTurn(
+          {
+            key,
+            modelId,
+            contents: [
+              { role: "user", parts: [{ text: "u1" }] },
+              { role: "user", parts: [{ text: "u2" }] },
+            ],
+          },
+          sink,
+        )
+      ).done
+
+      expect(loadSpy).toHaveBeenCalledTimes(2)
+      expect(second.sessionId).toBe(first.sessionId)
+      expect(removeSpy).not.toHaveBeenCalled()
+      expect(newSessionSpy).toHaveBeenCalledTimes(1)
+    } finally {
+      await runtime.dispose()
+      newSessionSpy.mockRestore()
+      loadSpy.mockRestore()
+    }
+  })
+
+  it("preserves the session mapping and rejects explicitly when cold-start loadSession fails twice with transient errors", async () => {
+    const stored = new Map<string, AcpSessionRecord>()
+    const removeSpy = vi.fn().mockImplementation(async (keyID: string) => {
+      stored.delete(keyID)
+    })
+    const store: SessionStore = {
+      load: vi.fn().mockImplementation(async (keyID: string) => stored.get(keyID)),
+      save: vi.fn().mockImplementation(async (record: AcpSessionRecord) => {
+        stored.set(record.keyID, record)
+      }),
+      remove: removeSpy,
+    }
+    const diagnostics: Array<{ level: string; message: string }> = []
+    const newSessionSpy = vi.spyOn(AcpConnection.prototype, "newSession")
+    const loadSpy = vi.spyOn(AcpConnection.prototype, "loadSession")
+    const { fake } = spawnSpy("pong", { sessionCount: 2, distinctSessionIds: true })
+    const runtime = buildRuntime(fake, {
+      store,
+      loadRetryDelayMs: 0,
+      onDiagnostic: (level, message) => {
+        diagnostics.push({ level, message })
+      },
+      spawnProcess: () => createFakeAgy("pong", { sessionCount: 2, distinctSessionIds: true }),
+    })
+    const sink = { onUpdate: (_update: AcpUpdate): void => {} }
+    try {
+      const first = await (
+        await runtime.startTurn(
+          { key, modelId, contents: [{ role: "user", parts: [{ text: "u1" }] }] },
+          sink,
+        )
+      ).done
+
+      const conn = await runtime.ensureConnection()
+      conn.process.kill()
+      await conn.process.exited()
+
+      loadSpy
+        .mockRejectedValueOnce(new Error("request timed out"))
+        .mockRejectedValueOnce(new Error("SQLITE_BUSY: database is locked"))
+
+      await expect(
+        runtime.startTurn(
+          {
+            key,
+            modelId,
+            contents: [
+              { role: "user", parts: [{ text: "u1" }] },
+              { role: "user", parts: [{ text: "u2" }] },
+            ],
+          },
+          sink,
+        ),
+      ).rejects.toThrow(
+        `ACP: failed to load existing agy session ${first.sessionId} after retry (SQLITE_BUSY: database is locked); session mapping preserved so context is not lost. Retry the turn.`,
+      )
+
+      expect(loadSpy).toHaveBeenCalledTimes(2)
+      expect(removeSpy).not.toHaveBeenCalled()
+      expect(stored.get("primary:ses_1")?.agySessionID).toBe(first.sessionId)
+      expect(newSessionSpy).toHaveBeenCalledTimes(1)
+      expect(
+        diagnostics.some(
+          (d) =>
+            d.level === "warn" &&
+            d.message === "ACP: loadSession failed after retry; preserving session mapping to prevent context loss",
+        ),
+      ).toBe(true)
+
+      // Next turn still attempts loadSession on the preserved agySessionId and succeeds.
+      loadSpy.mockClear()
+      const third = await (
+        await runtime.startTurn(
+          {
+            key,
+            modelId,
+            contents: [
+              { role: "user", parts: [{ text: "u1" }] },
+              { role: "user", parts: [{ text: "u2" }] },
+            ],
+          },
+          sink,
+        )
+      ).done
+      expect(loadSpy).toHaveBeenCalledTimes(1)
+      expect(loadSpy.mock.calls[0]?.[0]).toBe(first.sessionId)
+      expect(third.sessionId).toBe(first.sessionId)
+      expect(removeSpy).not.toHaveBeenCalled()
+    } finally {
+      await runtime.dispose()
+      newSessionSpy.mockRestore()
+      loadSpy.mockRestore()
+    }
+  })
+
+  it("recovers with chunked replay (>16 KB preserved) and warns when cold-start loadSession reports permanent missing (-32002)", async () => {
+    const stored = new Map<string, AcpSessionRecord>()
+    const removeSpy = vi.fn().mockImplementation(async (keyID: string) => {
+      stored.delete(keyID)
+    })
+    const store: SessionStore = {
+      load: vi.fn().mockImplementation(async (keyID: string) => stored.get(keyID)),
+      save: vi.fn().mockImplementation(async (record: AcpSessionRecord) => {
+        stored.set(record.keyID, record)
+      }),
+      remove: removeSpy,
+    }
+    const diagnostics: Array<{ level: string; message: string }> = []
+    let nextSession = 0
+    const newSessionSpy = vi.spyOn(AcpConnection.prototype, "newSession").mockImplementation(async () => ({
+      sessionId: `session-perm-${++nextSession}`,
+      models: { currentModelId: modelId, availableModels: [] },
+    }))
+    const loadSpy = vi
+      .spyOn(AcpConnection.prototype, "loadSession")
+      .mockRejectedValueOnce(new Error("-32002: Session not found"))
+    const promptSpy = vi.spyOn(AcpConnection.prototype, "prompt")
+    const { fake } = spawnSpy("pong", { sessionCount: 2, distinctSessionIds: true })
+    const runtime = buildRuntime(fake, {
+      store,
+      loadRetryDelayMs: 0,
+      onDiagnostic: (level, message) => {
+        diagnostics.push({ level, message })
+      },
+      spawnProcess: () => createFakeAgy("pong", { sessionCount: 2, distinctSessionIds: true }),
+    })
+    const sink = { onUpdate: (_update: AcpUpdate): void => {} }
+    const largeHistory = `HEAD_MARKER_${"A".repeat(24_000)}_TAIL_MARKER`
+    try {
+      const first = await (
+        await runtime.startTurn(
+          { key, modelId, contents: [{ role: "user", parts: [{ text: largeHistory }] }] },
+          sink,
+        )
+      ).done
+
+      const conn = await runtime.ensureConnection()
+      conn.process.kill()
+      await conn.process.exited()
+
+      promptSpy.mockClear()
+      const second = await (
+        await runtime.startTurn(
+          {
+            key,
+            modelId,
+            contents: [
+              { role: "user", parts: [{ text: largeHistory }] },
+              { role: "user", parts: [{ text: "u2" }] },
+            ],
+          },
+          sink,
+        )
+      ).done
+
+      expect(loadSpy).toHaveBeenCalledTimes(1)
+      expect(removeSpy).toHaveBeenCalledWith("primary:ses_1")
+      expect(newSessionSpy).toHaveBeenCalledTimes(2)
+      expect(second.sessionId).not.toBe(first.sessionId)
+      expect(
+        diagnostics.some(
+          (d) =>
+            d.level === "warn" &&
+            d.message === "ACP: persisted agy session missing; recovering with chunked replay",
+        ),
+      ).toBe(true)
+
+      const replayText = JSON.stringify(promptSpy.mock.calls[0]?.[1])
+      expect(replayText).toContain("HEAD_MARKER_")
+      expect(replayText).toContain("_TAIL_MARKER")
+      expect(replayText.length).toBeGreaterThan(20_000)
+      expect(JSON.stringify(promptSpy.mock.calls.at(-1)?.[1])).toContain("u2")
+    } finally {
+      await runtime.dispose()
+      newSessionSpy.mockRestore()
+      loadSpy.mockRestore()
+      promptSpy.mockRestore()
+    }
+  })
+
+  it("treats a generic cold-start loadSession error as permanent missing when the persistent geminiRoot db file is absent", async () => {
+    const geminiDir = mkdtempSync(join(tmpdir(), "agy-perm-missing-"))
+    const convDir = join(geminiDir, "antigravity-cli", "conversations")
+    mkdirSync(convDir, { recursive: true })
+    const stored = new Map<string, AcpSessionRecord>()
+    const removeSpy = vi.fn().mockImplementation(async (keyID: string) => {
+      stored.delete(keyID)
+    })
+    const store: SessionStore = {
+      load: vi.fn().mockImplementation(async (keyID: string) => stored.get(keyID)),
+      save: vi.fn().mockImplementation(async (record: AcpSessionRecord) => {
+        stored.set(record.keyID, record)
+      }),
+      remove: removeSpy,
+    }
+    const diagnostics: Array<{ level: string; message: string }> = []
+    let nextSession = 0
+    const newSessionSpy = vi.spyOn(AcpConnection.prototype, "newSession").mockImplementation(async () => ({
+      sessionId: `session-missing-${++nextSession}`,
+      models: { currentModelId: modelId, availableModels: [] },
+    }))
+    const loadSpy = vi
+      .spyOn(AcpConnection.prototype, "loadSession")
+      .mockRejectedValueOnce(new Error("internal error loading conversation"))
+    const promptSpy = vi.spyOn(AcpConnection.prototype, "prompt")
+    const { fake } = spawnSpy("pong", { sessionCount: 2, distinctSessionIds: true })
+    const runtime = buildRuntime(fake, {
+      store,
+      loadRetryDelayMs: 0,
+      config: { mcpScope: "custom", geminiDir },
+      onDiagnostic: (level, message) => {
+        diagnostics.push({ level, message })
+      },
+      spawnProcess: () => createFakeAgy("pong", { sessionCount: 2, distinctSessionIds: true }),
+    })
+    const sink = { onUpdate: (_update: AcpUpdate): void => {} }
+    try {
+      const first = await (
+        await runtime.startTurn(
+          { key, modelId, contents: [{ role: "user", parts: [{ text: "u1" }] }] },
+          sink,
+        )
+      ).done
+
+      const conn = await runtime.ensureConnection()
+      conn.process.kill()
+      await conn.process.exited()
+
+      promptSpy.mockClear()
+      // No <geminiDir>/antigravity-cli/conversations/<first.sessionId>.db exists on disk.
+      const second = await (
+        await runtime.startTurn(
+          {
+            key,
+            modelId,
+            contents: [
+              { role: "user", parts: [{ text: "u1" }] },
+              { role: "user", parts: [{ text: "u2" }] },
+            ],
+          },
+          sink,
+        )
+      ).done
+
+      expect(loadSpy).toHaveBeenCalledTimes(1)
+      expect(removeSpy).toHaveBeenCalledWith("primary:ses_1")
+      expect(newSessionSpy).toHaveBeenCalledTimes(2)
+      expect(second.sessionId).not.toBe(first.sessionId)
+      expect(
+        diagnostics.some(
+          (d) =>
+            d.level === "warn" &&
+            d.message === "ACP: persisted agy session missing; recovering with chunked replay",
+        ),
+      ).toBe(true)
+      expect(JSON.stringify(promptSpy.mock.calls[0]?.[1])).toContain("u1")
+      expect(JSON.stringify(promptSpy.mock.calls.at(-1)?.[1])).toContain("u2")
+    } finally {
+      await runtime.dispose()
+      newSessionSpy.mockRestore()
+      loadSpy.mockRestore()
+      promptSpy.mockRestore()
+      rmSync(geminiDir, { recursive: true, force: true })
+    }
+  })
+
+  it("commits resynced fingerprints on driftResync forward turns so the next turn hits exact LCP", async () => {
+    const stored = new Map<string, AcpSessionRecord>()
+    const store: SessionStore = {
+      load: vi.fn().mockImplementation(async (keyID: string) => stored.get(keyID)),
+      save: vi.fn().mockImplementation(async (record: AcpSessionRecord) => {
+        stored.set(record.keyID, record)
+      }),
+      remove: vi.fn().mockResolvedValue(undefined),
+    }
+    const newSessionSpy = vi.spyOn(AcpConnection.prototype, "newSession")
+    const promptSpy = vi.spyOn(AcpConnection.prototype, "prompt")
+    const { fake } = spawnSpy("pong", { sessionCount: 2, distinctSessionIds: true })
+    const runtime = buildRuntime(fake, { store })
+    const sink = { onUpdate: (_update: AcpUpdate): void => {} }
+    const u1: GeminiContent = { role: "user", parts: [{ text: "u1" }] }
+    const m1Orig: GeminiContent = { role: "model", parts: [{ text: "assistant original" }] }
+    const m1Drifted: GeminiContent = { role: "model", parts: [{ text: "assistant drifted" }] }
+    const u2: GeminiContent = { role: "user", parts: [{ text: "u2" }] }
+    const m2: GeminiContent = { role: "model", parts: [{ text: "assistant two" }] }
+    const u3: GeminiContent = { role: "user", parts: [{ text: "u3" }] }
+    try {
+      const first = await (
+        await runtime.startTurn({ key, modelId, contents: [u1, m1Orig] }, sink)
+      ).done
+      expect(stored.get("primary:ses_1")?.fingerprints).toEqual([
+        contentFingerprint(u1),
+        contentFingerprint(m1Orig),
+      ])
+
+      promptSpy.mockClear()
+      // Forward turn with non-user drift in m1 -> stays on delta with driftResync.
+      const second = await (
+        await runtime.startTurn({ key, modelId, contents: [u1, m1Drifted, u2] }, sink)
+      ).done
+      expect(second.sessionId).toBe(first.sessionId)
+      expect(newSessionSpy).toHaveBeenCalledTimes(1)
+      expect(promptSpy).toHaveBeenCalledTimes(1)
+      expect(promptSpy.mock.calls[0]?.[1]).toEqual([{ type: "text", text: "u2" }])
+      expect(stored.get("primary:ses_1")?.fingerprints).toEqual([
+        contentFingerprint(u1),
+        contentFingerprint(m1Drifted),
+        contentFingerprint(u2),
+      ])
+
+      promptSpy.mockClear()
+      // Subsequent turn sends the drifted m1 and hits exact LCP without driftResync or newSession.
+      const third = await (
+        await runtime.startTurn({ key, modelId, contents: [u1, m1Drifted, u2, m2, u3] }, sink)
+      ).done
+      expect(third.sessionId).toBe(first.sessionId)
+      expect(newSessionSpy).toHaveBeenCalledTimes(1)
+      expect(promptSpy).toHaveBeenCalledTimes(1)
+      expect(promptSpy.mock.calls[0]?.[1]).toEqual([
+        { type: "text", text: "assistant two" },
+        { type: "text", text: "u3" },
+      ])
+    } finally {
+      await runtime.dispose()
+      newSessionSpy.mockRestore()
+      promptSpy.mockRestore()
+    }
+  })
+
+  it("allows cross-model in-place compaction by calling setModel after preSnapshotID and rolls back cleanly on failure", async () => {
+    const uuidPrimary = "91000000-0000-4000-8000-000000000001"
+    const uuidSnap = "91000000-0000-4000-8000-000000000002"
+    const uuidAux = "91000000-0000-4000-8000-000000000003"
+    const primaryModel = "gemini-4-neon-high"
+    const compactionModel = "gemini-helium-high"
+    const primaryKey: AcpSessionKey = { kind: "primary", openCodeSessionID: "ses_cross" }
+    const compactionKey: AcpSessionKey = {
+      kind: "aux",
+      openCodeSessionID: "ses_cross",
+      requestKind: "compaction",
+    }
+    const primaryKeyID = sessionKeyId(primaryKey)
+    const u1: GeminiContent = { role: "user", parts: [{ text: "hello project" }] }
+    const a1: GeminiContent = { role: "model", parts: [{ text: "hi" }] }
+    const compactPrompt: GeminiContent = { role: "user", parts: [{ text: "Summarize the conversation." }] }
+
+    let newCount = 0
+    const newSpy = vi.spyOn(AcpConnection.prototype, "newSession").mockImplementation(async () => ({
+      sessionId: newCount++ === 0 ? uuidPrimary : uuidAux,
+      models: { currentModelId: primaryModel, availableModels: [] },
+    }))
+    const order: string[] = []
+    const forkSpy = vi.spyOn(AcpConnection.prototype, "forkSession").mockImplementation(async () => {
+      order.push("fork")
+      return { sessionId: uuidSnap, models: { currentModelId: primaryModel, availableModels: [] } }
+    })
+    const setModelSpy = vi.spyOn(AcpConnection.prototype, "setModel").mockImplementation(async (sid, mid) => {
+      order.push(`setModel:${sid}:${mid}`)
+    })
+    const loadSpy = vi.spyOn(AcpConnection.prototype, "loadSession").mockResolvedValue({
+      sessionId: uuidSnap,
+      models: { currentModelId: primaryModel, availableModels: [] },
+    })
+    const promptSpy = vi.spyOn(AcpConnection.prototype, "prompt").mockResolvedValue({ stopReason: "end_turn" })
+
+    const stored = new Map<string, AcpSessionRecord>()
+    const store: SessionStore = {
+      load: vi.fn().mockImplementation(async (keyID: string) => stored.get(keyID)),
+      save: vi.fn().mockImplementation(async (record: AcpSessionRecord) => {
+        stored.set(record.keyID, record)
+      }),
+      remove: vi.fn().mockImplementation(async (keyID: string) => {
+        stored.delete(keyID)
+      }),
+    }
+    const { spawned, spawnProcess } = spawnRecorder()
+    const runtime = buildRuntime(createFakeAgy("pong"), {
+      store,
+      spawnProcess,
+      config: { compactionStrategy: "in-place" },
+    })
+    const sink = { onUpdate: (_update: AcpUpdate): void => {} }
+    try {
+      await (await runtime.startTurn({ key: primaryKey, modelId: primaryModel, contents: [u1] }, sink)).done
+      order.length = 0
+      const compactOutcome = await (
+        await runtime.startTurn(
+          { key: compactionKey, modelId: compactionModel, contents: [u1, a1, compactPrompt] },
+          sink,
+        )
+      ).done
+
+      expect(spawned).toHaveLength(1)
+      expect(compactOutcome.sessionId).toBe(uuidPrimary)
+      expect(order).toEqual(["fork", `setModel:${uuidPrimary}:${compactionModel}`])
+      expect(forkSpy).toHaveBeenCalledTimes(1)
+
+      // Reset pending state by rolling back the first uncommitted compaction via a normal turn.
+      await (await runtime.startTurn({ key: primaryKey, modelId: primaryModel, contents: [u1, a1, { role: "user", parts: [{ text: "u2" }] }] }, sink)).done
+      loadSpy.mockClear()
+      setModelSpy.mockClear()
+      // Now simulate failure on a cross-model compaction prompt -> rolls back to preSnapshotID & primaryModel.
+      const uuidSnap2 = "91000000-0000-4000-8000-000000000004"
+      forkSpy.mockResolvedValueOnce({
+        sessionId: uuidSnap2,
+        models: { currentModelId: primaryModel, availableModels: [] },
+      })
+      loadSpy.mockResolvedValueOnce({
+        sessionId: uuidSnap2,
+        models: { currentModelId: primaryModel, availableModels: [] },
+      })
+      promptSpy.mockRejectedValueOnce(new Error("compaction prompt boom"))
+
+      const failedCompact = await (
+        await runtime.startTurn(
+          { key: compactionKey, modelId: compactionModel, contents: [u1, a1, compactPrompt] },
+          sink,
+        )
+      ).done
+      expect(loadSpy).toHaveBeenCalledWith(uuidSnap2, expect.any(String), expect.any(Function), expect.any(Array))
+      expect(setModelSpy).toHaveBeenCalledWith(uuidSnap, compactionModel)
+      expect(failedCompact.sessionId).toBe(uuidAux)
+      expect(stored.get(primaryKeyID)?.agySessionID).toBe(uuidSnap2)
+      expect(stored.get(primaryKeyID)?.modelID).toBe(primaryModel)
+    } finally {
+      await runtime.dispose()
+      newSpy.mockRestore()
+      forkSpy.mockRestore()
+      setModelSpy.mockRestore()
+      loadSpy.mockRestore()
+      promptSpy.mockRestore()
+    }
+  })
+
+  it("rolls back cleanly to preSnapshotID and mapped modelId when setModel fails during cross-model in-place compaction", async () => {
+    const uuidPrimary = "92000000-0000-4000-8000-000000000001"
+    const uuidSnap = "92000000-0000-4000-8000-000000000002"
+    const uuidAux = "92000000-0000-4000-8000-000000000003"
+    const primaryModel = "gemini-4-neon-high"
+    const compactionModel = "gemini-helium-high"
+    const primaryKey: AcpSessionKey = { kind: "primary", openCodeSessionID: "ses_cross_setmodel" }
+    const compactionKey: AcpSessionKey = {
+      kind: "aux",
+      openCodeSessionID: "ses_cross_setmodel",
+      requestKind: "compaction",
+    }
+    const primaryKeyID = sessionKeyId(primaryKey)
+    const u1: GeminiContent = { role: "user", parts: [{ text: "hello project" }] }
+    const a1: GeminiContent = { role: "model", parts: [{ text: "hi" }] }
+    const compactPrompt: GeminiContent = { role: "user", parts: [{ text: "Summarize the conversation." }] }
+
+    let newCount = 0
+    const newSpy = vi.spyOn(AcpConnection.prototype, "newSession").mockImplementation(async () => ({
+      sessionId: newCount++ === 0 ? uuidPrimary : uuidAux,
+      models: { currentModelId: primaryModel, availableModels: [] },
+    }))
+    const forkSpy = vi.spyOn(AcpConnection.prototype, "forkSession").mockResolvedValue({
+      sessionId: uuidSnap,
+      models: { currentModelId: primaryModel, availableModels: [] },
+    })
+    const setModelSpy = vi.spyOn(AcpConnection.prototype, "setModel").mockResolvedValue()
+    const loadSpy = vi.spyOn(AcpConnection.prototype, "loadSession").mockResolvedValue({
+      sessionId: uuidSnap,
+      models: { currentModelId: primaryModel, availableModels: [] },
+    })
+    const promptSpy = vi.spyOn(AcpConnection.prototype, "prompt").mockResolvedValue({ stopReason: "end_turn" })
+
+    const stored = new Map<string, AcpSessionRecord>()
+    const store: SessionStore = {
+      load: vi.fn().mockImplementation(async (keyID: string) => stored.get(keyID)),
+      save: vi.fn().mockImplementation(async (record: AcpSessionRecord) => {
+        stored.set(record.keyID, record)
+      }),
+      remove: vi.fn().mockImplementation(async (keyID: string) => {
+        stored.delete(keyID)
+      }),
+    }
+    const { spawnProcess } = spawnRecorder()
+    const runtime = buildRuntime(createFakeAgy("pong"), {
+      store,
+      spawnProcess,
+      config: { compactionStrategy: "in-place" },
+    })
+    const sink = { onUpdate: (_update: AcpUpdate): void => {} }
+    try {
+      await (await runtime.startTurn({ key: primaryKey, modelId: primaryModel, contents: [u1] }, sink)).done
+      setModelSpy.mockRejectedValueOnce(new Error("setModel failed"))
+      const outcome = await (
+        await runtime.startTurn(
+          { key: compactionKey, modelId: compactionModel, contents: [u1, a1, compactPrompt] },
+          sink,
+        )
+      ).done
+
+      expect(forkSpy).toHaveBeenCalledTimes(1)
+      expect(loadSpy).toHaveBeenCalledWith(uuidSnap, expect.any(String), expect.any(Function), expect.any(Array))
+      expect(outcome.sessionId).toBe(uuidAux)
+      expect(stored.get(primaryKeyID)?.agySessionID).toBe(uuidSnap)
+      expect(stored.get(primaryKeyID)?.modelID).toBe(primaryModel)
+    } finally {
+      await runtime.dispose()
+      newSpy.mockRestore()
+      forkSpy.mockRestore()
+      setModelSpy.mockRestore()
+      loadSpy.mockRestore()
+      promptSpy.mockRestore()
     }
   })
 })

@@ -176,9 +176,10 @@ async function activeProfile(
   loaded: LoadedConfig,
   realHome: string,
 ): Promise<DoctorReport["activeProfile"]> {
-  const { default_profile } = loaded.config
-  if (default_profile === "default") {
-    return { id: "default", home: realHome, ownership: "builtin" }
+  const { default_profile, builtin_profile_name } = loaded.config
+  const builtinProfile = builtin_profile_name
+  if (default_profile === builtinProfile || default_profile === "default") {
+    return { id: builtinProfile, home: realHome, ownership: "builtin" }
   }
   const profiles = loaded.config.profiles as Record<string, { home: string }>
   const home = profiles[default_profile]?.home
@@ -197,7 +198,8 @@ async function collectBenches(
   sessionBindings: SessionProfileStore,
   healthStore: ProfileHealthStore,
 ): Promise<DoctorReport["benches"]> {
-  const profileIDs = new Set<string>(["default", loaded.config.default_profile])
+  const builtinProfile = loaded.config.builtin_profile_name
+  const profileIDs = new Set<string>(["default", builtinProfile, loaded.config.default_profile])
   for (const profileID of Object.keys(loaded.config.profiles as Record<string, unknown>)) {
     profileIDs.add(profileID)
   }
@@ -220,11 +222,13 @@ async function collectStaleMappings(
   loaded: LoadedConfig,
   sessionBindings: SessionProfileStore,
 ): Promise<DoctorReport["staleSessionMappings"]> {
+  const builtinProfile = loaded.config.builtin_profile_name
   const bindings = await sessionBindings.bindings()
   const profiles = loaded.config.profiles as Record<string, unknown>
+  const known = new Set<string>(["default", builtinProfile])
   const stale: DoctorReport["staleSessionMappings"] = []
   for (const [sessionID, profileID] of Object.entries(bindings)) {
-    if (profileID !== "default" && !Object.prototype.hasOwnProperty.call(profiles, profileID)) {
+    if (!known.has(profileID) && !Object.prototype.hasOwnProperty.call(profiles, profileID)) {
       stale.push({ sessionID, profileID })
     }
   }
@@ -272,14 +276,15 @@ async function collectDeid(loaded: LoadedConfig): Promise<DoctorReport["deid"]> 
   }
 
   const hooks: DoctorReport["deid"]["hooks"] = []
+  const builtinProfile = loaded.config.builtin_profile_name
   const profiles = loaded.config.profiles as Record<string, { home?: string }>
-  const profileIDs = ["default", ...Object.keys(profiles)]
+  const profileIDs = [builtinProfile, ...Object.keys(profiles)]
   for (const profileID of profileIDs) {
     let geminiRoot: string | undefined
     let provisioned = false
     let heartbeat: ShimHeartbeat | null = null
     try {
-      const isBuiltin = profileID === "default"
+      const isBuiltin = profileID === builtinProfile || profileID === "default"
       const explicitGeminiDir = loaded.config.acp_gemini_dir
       const mcpScope =
         explicitGeminiDir === "" && !isBuiltin ? "inherit" : loaded.config.acp_mcp_scope

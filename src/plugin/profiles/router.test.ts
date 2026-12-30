@@ -51,10 +51,14 @@ const baseConfig = {
 }
 
 function profile(id: string, home: string) {
-  return { id, home, builtin: id === "default", ownership: id === "default" ? "builtin" : "plugin", currentDefault: id === "default" } as { id: string; home: string; builtin: boolean; ownership: "builtin" | "plugin" | "user"; currentDefault: boolean }
+  return { id, home, builtin: id === "system", ownership: id === "system" ? "builtin" : "plugin", currentDefault: id === "system" } as { id: string; home: string; builtin: boolean; ownership: "builtin" | "plugin" | "user"; currentDefault: boolean }
 }
 
-function makeFixture(overrides: { replaySupported?: boolean } = {}) {
+function makeFixture(overrides: {
+  replaySupported?: boolean
+  mcpScope?: "managed" | "isolated" | "inherit" | "custom"
+  geminiDir?: string
+} = {}) {
   const root = makeRoot()
   const realHome = join(root, "home")
   const configDir = join(root, "config")
@@ -66,6 +70,7 @@ function makeFixture(overrides: { replaySupported?: boolean } = {}) {
     stateDir,
     backupsDir: join(stateDir, "legacy-backups"),
     profilesDir: join(stateDir, "profiles"),
+    sharedConversationsDir: join(stateDir, "shared", "conversations"),
     userConfigPath: join(configDir, "antigravity.json"),
   }
   const configPath = join(configDir, "antigravity.json")
@@ -93,12 +98,18 @@ function makeFixture(overrides: { replaySupported?: boolean } = {}) {
   const manager = new ProfileRuntimeManager({
     sessionBindings,
     storage: opencodeStorage,
-    transportConfig: baseConfig as never,
+    transportConfig: {
+      ...baseConfig,
+      ...(overrides.mcpScope !== undefined ? { mcpScope: overrides.mcpScope } : {}),
+      ...(overrides.geminiDir !== undefined ? { geminiDir: overrides.geminiDir } : {}),
+    } as never,
     cwd: root,
     spawnProcess,
     registry,
     baseEnv: env,
     blockedVariables: S1_BLOCKED_ENV_VARIABLES,
+    sharedConversationsDir: paths.sharedConversationsDir,
+    builtinProfileID: "system",
     buildProfileRuntimeEnvironment,
   })
   const healthStore: ProfileHealthStore = createProfileHealthStore(opencodeStorage)
@@ -107,6 +118,7 @@ function makeFixture(overrides: { replaySupported?: boolean } = {}) {
     manager,
     sessionBindings,
     storage: opencodeStorage,
+    builtinName: "system",
   })
   const profileService = new ProfileService({
     paths,
@@ -130,12 +142,12 @@ function makeFixture(overrides: { replaySupported?: boolean } = {}) {
       diagnostics.push({ level, message, ...(fields !== undefined ? { fields } : {}) })
     },
   })
-  const defaultInfo = profile("default", realHome)
+  const defaultInfo = profile("system", realHome)
   const alphaHome = join(stateDir, "profiles", "alpha", "home")
   mkdirSync(alphaHome, { recursive: true })
   writeFileSync(join(alphaHome, ".opencode-antigravity-acp-owner.json"), JSON.stringify({ version: 1, profileId: "alpha" }), "utf8")
   const alphaInfo = profile("alpha", alphaHome)
-  writeConfig({ ...DEFAULT_CONFIG, profiles: { alpha: { home: alphaHome } } })
+  writeConfig({ ...DEFAULT_CONFIG, default_profile: "default", profiles: { alpha: { home: alphaHome } } })
   return {
     root,
     env,
@@ -180,7 +192,7 @@ describe("ProfileRequestRouter", () => {
     expect(defaultStack.transport.fetch).toHaveBeenCalledTimes(1)
     expect(alphaStack.transport.fetch).not.toHaveBeenCalled()
     expect(resolveSpy).toHaveBeenCalledWith("ses_1")
-    expect(await sessionBindings.get("ses_1")).toBe("default")
+    expect(await sessionBindings.get("ses_1")).toBe("system")
     await manager.dispose()
   })
 
@@ -217,9 +229,9 @@ describe("ProfileRequestRouter", () => {
     await sessionBindings.set("ses_1", "alpha")
 
     expect(await router.resolveProfileForRequest(postInput("ses_1").input, postInput("ses_1").init)).toMatchObject({ id: "alpha" })
-    expect(await router.resolveProfileForRequest(postInput(undefined).input, postInput(undefined).init)).toMatchObject({ id: "default" })
-    expect(await router.resolveProfileForRequest(postInput("ses_2").input, postInput("ses_2").init)).toMatchObject({ id: "default" })
-    expect(await sessionBindings.get("ses_2")).toBe("default")
+    expect(await router.resolveProfileForRequest(postInput(undefined).input, postInput(undefined).init)).toMatchObject({ id: "system" })
+    expect(await router.resolveProfileForRequest(postInput("ses_2").input, postInput("ses_2").init)).toMatchObject({ id: "system" })
+    expect(await sessionBindings.get("ses_2")).toBe("system")
     await manager.dispose()
   })
 
@@ -257,8 +269,8 @@ describe("ProfileRequestRouter", () => {
     vi.spyOn(defaultStack.transport, "fetch").mockResolvedValue(new Response("ok", { headers: { "content-type": "text/plain" } }))
     vi.spyOn(alphaStack.transport, "fetch").mockResolvedValue(new Response("ok", { headers: { "content-type": "text/plain" } }))
 
-    await profileService.bindSession("ses_1", "default")
-    await createOpencodeSessionStore(opencodeStorage, "default").save({
+    await profileService.bindSession("ses_1", "system")
+    await createOpencodeSessionStore(opencodeStorage, "system").save({
       v: 1,
       keyID: "primary:ses_1",
       openCodeSessionID: "ses_1",
@@ -269,11 +281,17 @@ describe("ProfileRequestRouter", () => {
       mcpSignature: "",
       updatedAt: new Date().toISOString(),
     })
-    expect(await manager.hasStoredSession("default", "ses_1")).toBe(true)
+    expect(await manager.hasStoredSession("system", "ses_1")).toBe(true)
 
     const result = await router.selectSessionProfile("ses_1", "alpha")
-    expect(result).toEqual({ ok: true, previous: "default", unchanged: false, hadStoredSession: true })
-    expect(await manager.hasStoredSession("default", "ses_1")).toBe(false)
+    expect(result).toEqual({
+      ok: true,
+      previous: "system",
+      unchanged: false,
+      hadStoredSession: true,
+      continuedConversation: false,
+    })
+    expect(await manager.hasStoredSession("system", "ses_1")).toBe(false)
     expect(await sessionBindings.get("ses_1")).toBe("alpha")
 
     await router.fetch(postInput("ses_1").input, postInput("ses_1").init)
@@ -289,8 +307,8 @@ describe("ProfileRequestRouter", () => {
     vi.spyOn(defaultStack.transport, "fetch").mockResolvedValue(new Response("ok", { headers: { "content-type": "text/plain" } }))
     vi.spyOn(alphaStack.transport, "fetch").mockResolvedValue(new Response("ok", { headers: { "content-type": "text/plain" } }))
 
-    await profileService.bindSession("ses_1", "default")
-    await createOpencodeSessionStore(opencodeStorage, "default").save({
+    await profileService.bindSession("ses_1", "system")
+    await createOpencodeSessionStore(opencodeStorage, "system").save({
       v: 1,
       keyID: "primary:ses_1",
       openCodeSessionID: "ses_1",
@@ -301,12 +319,12 @@ describe("ProfileRequestRouter", () => {
       mcpSignature: "",
       updatedAt: new Date().toISOString(),
     })
-    expect(await manager.hasStoredSession("default", "ses_1")).toBe(true)
+    expect(await manager.hasStoredSession("system", "ses_1")).toBe(true)
 
     const result = await router.selectSessionProfile("ses_1", "alpha")
     expect(result).toEqual({ ok: false, code: "replay-required", message: expect.any(String) })
-    expect(await sessionBindings.get("ses_1")).toBe("default")
-    expect(await manager.hasStoredSession("default", "ses_1")).toBe(true)
+    expect(await sessionBindings.get("ses_1")).toBe("system")
+    expect(await manager.hasStoredSession("system", "ses_1")).toBe(true)
 
     await router.fetch(postInput("ses_1").input, postInput("ses_1").init)
     expect(defaultStack.transport.fetch).toHaveBeenCalledTimes(1)
@@ -330,7 +348,7 @@ describe("ProfileRequestRouter", () => {
 describe("ProfileRequestRouter bench guard", () => {
   it("throws before dispatching when the resolved profile is benched, with message and appeal URL", async () => {
     const { router, manager, healthStore, defaultInfo } = makeFixture()
-    await healthStore.bench("default", {
+    await healthStore.bench("system", {
       kind: "tos_disabled",
       message: "tos disabled this account",
       appealUrl: "https://antigravity.google.com/appeal",
@@ -364,7 +382,7 @@ describe("ProfileRequestRouter bench guard", () => {
 
   it("a second turn fails immediately even after runtime disposal, without spawning", async () => {
     const { router, manager, healthStore, getSpawnCount, defaultInfo, env, root, opencodeStorage, sessionBindings, profileService } = makeFixture()
-    await healthStore.bench("default", { kind: "verification_required", message: "verify your account" })
+    await healthStore.bench("system", { kind: "verification_required", message: "verify your account" })
     const defaultStack = manager.getStack(defaultInfo)
     vi.spyOn(defaultStack.transport, "fetch").mockResolvedValue(new Response("ok", { headers: { "content-type": "text/plain" } }))
 
@@ -392,6 +410,7 @@ describe("ProfileRequestRouter bench guard", () => {
       manager: freshManager,
       sessionBindings,
       storage: opencodeStorage,
+      builtinName: "system",
     })
     const freshRouter = new ProfileRequestRouter({
       manager: freshManager,
@@ -409,7 +428,7 @@ describe("ProfileRequestRouter bench guard", () => {
 
   it("retryAfterReview clears only after the explicit call, disposes only that stack, and permits a new child", async () => {
     const { router, manager, healthStore, healthService, defaultInfo, alphaInfo, sessionBindings } = makeFixture()
-    await healthStore.bench("default", { kind: "tos_disabled", message: "tos disabled" })
+    await healthStore.bench("system", { kind: "tos_disabled", message: "tos disabled" })
     await healthStore.bench("alpha", { kind: "license_required", message: "license required" })
 
     // Bring both stacks live.
@@ -417,7 +436,7 @@ describe("ProfileRequestRouter bench guard", () => {
     const alphaStack = manager.getStack(alphaInfo)
     await defaultStack.transport.ensureConnection()
     await alphaStack.transport.ensureConnection()
-    expect(manager.hasLiveRuntime("default")).toBe(true)
+    expect(manager.hasLiveRuntime("system")).toBe(true)
     expect(manager.hasLiveRuntime("alpha")).toBe(true)
 
     // Before retry, both benches persist and both profiles fail.
@@ -428,11 +447,12 @@ describe("ProfileRequestRouter bench guard", () => {
     // retryAfterReview clears only the alpha bench.
     await healthService.retryAfterReview("alpha")
     expect(await healthStore.getBench("alpha")).toBeUndefined()
-    expect(await healthStore.getBench("default")).toMatchObject({ kind: "tos_disabled" })
+    // Legacy "default" alias resolves to the built-in "system" bench via the health service.
+    expect(await healthService.get("default")).toMatchObject({ kind: "tos_disabled" })
 
-    // Only alpha's stack was disposed; default remains live.
+    // Only alpha's stack was disposed; built-in remains live.
     expect(manager.hasLiveRuntime("alpha")).toBe(false)
-    expect(manager.hasLiveRuntime("default")).toBe(true)
+    expect(manager.hasLiveRuntime("system")).toBe(true)
 
     // Alpha now permits a new child.
     const newAlphaStack = manager.getStack(alphaInfo)
@@ -455,8 +475,8 @@ describe("ProfileRequestRouter bench guard", () => {
     await sessionBindings.set("ses-a", "alpha")
     await expect(router.fetch(postInput("ses-a").input, postInput("ses-a").init)).rejects.toThrow(/alpha tos/)
 
-    // A session bound to default (profile B) still dispatches to its own stack.
-    await sessionBindings.set("ses-b", "default")
+    // A session bound to system (profile B) still dispatches to its own stack.
+    await sessionBindings.set("ses-b", "system")
     const res = await router.fetch(postInput("ses-b").input, postInput("ses-b").init)
     expect(res.status).toBe(200)
     expect(defaultStack.transport.fetch).toHaveBeenCalledTimes(1)
@@ -466,8 +486,8 @@ describe("ProfileRequestRouter bench guard", () => {
 
   it("re-selecting the already-bound healthy profile is a no-op and preserves stored records", async () => {
     const { router, manager, opencodeStorage, profileService, diagnostics } = makeFixture()
-    await profileService.bindSession("ses_1", "default")
-    await createOpencodeSessionStore(opencodeStorage, "default").save({
+    await profileService.bindSession("ses_1", "system")
+    await createOpencodeSessionStore(opencodeStorage, "system").save({
       v: 1,
       keyID: "primary:ses_1",
       openCodeSessionID: "ses_1",
@@ -479,9 +499,9 @@ describe("ProfileRequestRouter bench guard", () => {
       updatedAt: new Date().toISOString(),
     })
 
-    const result = await router.selectSessionProfile("ses_1", "default")
-    expect(result).toEqual({ ok: true, previous: "default", unchanged: true, hadStoredSession: false })
-    expect(await manager.hasStoredSession("default", "ses_1")).toBe(true)
+    const result = await router.selectSessionProfile("ses_1", "system")
+    expect(result).toEqual({ ok: true, previous: "system", unchanged: true, hadStoredSession: false })
+    expect(await manager.hasStoredSession("system", "ses_1")).toBe(true)
     expect(diagnostics.some((d) => d.message === "ACP: session profile switched")).toBe(false)
     await manager.dispose()
   })
@@ -530,8 +550,8 @@ describe("ProfileRequestRouter bench guard", () => {
 
   it("detects and awaits deletion of all four old profile keys after a cold start without calling sessionBindings.remove", async () => {
     const { router, manager, sessionBindings, opencodeStorage, profileService, storage, diagnostics } = makeFixture()
-    await profileService.bindSession("ses_1", "default")
-    const oldStore = createOpencodeSessionStore(opencodeStorage, "default")
+    await profileService.bindSession("ses_1", "system")
+    const oldStore = createOpencodeSessionStore(opencodeStorage, "system")
     for (const keyID of ["primary:ses_1", "aux:ses_1:title", "aux:ses_1:compaction", "aux:ses_1:generate"]) {
       await oldStore.save({
         v: 1,
@@ -548,21 +568,27 @@ describe("ProfileRequestRouter bench guard", () => {
     const removeBindingSpy = vi.spyOn(sessionBindings, "remove")
 
     // Do NOT call manager.getStack(defaultInfo): simulate a cold start.
-    expect(await manager.hasStoredSession("default", "ses_1")).toBe(true)
+    expect(await manager.hasStoredSession("system", "ses_1")).toBe(true)
 
     const result = await router.selectSessionProfile("ses_1", "alpha")
-    expect(result).toEqual({ ok: true, previous: "default", unchanged: false, hadStoredSession: true })
+    expect(result).toEqual({
+      ok: true,
+      previous: "system",
+      unchanged: false,
+      hadStoredSession: true,
+      continuedConversation: false,
+    })
     expect(removeBindingSpy).not.toHaveBeenCalled()
     expect(await sessionBindings.get("ses_1")).toBe("alpha")
     for (const keyID of ["primary:ses_1", "aux:ses_1:title", "aux:ses_1:compaction", "aux:ses_1:generate"]) {
-      expect(storage.get(`acp/session/default/${keyID}`)).toBeUndefined()
+      expect(storage.get(`acp/session/system/${keyID}`)).toBeUndefined()
     }
     expect(diagnostics).toContainEqual({
       level: "warn",
       message: "ACP: session profile switched",
       fields: {
         openCodeSessionID: "ses_1",
-        previousProfileID: "default",
+        previousProfileID: "system",
         targetProfileID: "alpha",
         hadStoredSession: true,
         clearedKeysCount: 4,
@@ -587,5 +613,160 @@ describe("ProfileRequestRouter bench guard", () => {
       },
     })
     await manager.dispose()
+  })
+
+  it("preserves shared primary session across profile switches even when replaySupported is false", async () => {
+    const xdgData = makeRoot()
+    const previous = process.env.XDG_DATA_HOME
+    process.env.XDG_DATA_HOME = xdgData
+    const { router, manager, sessionBindings, storage, profileService, diagnostics } = makeFixture({
+      replaySupported: false,
+      mcpScope: "managed",
+      geminiDir: "",
+    })
+    try {
+      await profileService.bindSession("ses_shared", "system")
+      const sharedRecord = {
+        v: 1 as const,
+        keyID: "primary:ses_shared",
+        openCodeSessionID: "ses_shared",
+        agySessionID: "agy-shared-1",
+        modelID: "gemini-4-neon-high",
+        fingerprints: ["fp-1"],
+        mcpServers: [],
+        mcpSignature: "",
+        updatedAt: new Date().toISOString(),
+      }
+      storage.set("acp/session/shared/primary:ses_shared", sharedRecord)
+      storage.set("acp/session/system/aux:ses_shared:title", {
+        ...sharedRecord,
+        keyID: "aux:ses_shared:title",
+        agySessionID: "agy-default-title",
+      })
+
+      const result = await router.selectSessionProfile("ses_shared", "alpha")
+      expect(result).toEqual({
+        ok: true,
+        previous: "system",
+        unchanged: false,
+        hadStoredSession: true,
+        continuedConversation: true,
+      })
+      expect(await sessionBindings.get("ses_shared")).toBe("alpha")
+      expect(storage.get("acp/session/shared/primary:ses_shared")).toEqual(sharedRecord)
+      expect(storage.has("acp/session/system/aux:ses_shared:title")).toBe(false)
+      expect(diagnostics).toContainEqual({
+        level: "debug",
+        message: "ACP: session profile switched",
+        fields: {
+          openCodeSessionID: "ses_shared",
+          previousProfileID: "system",
+          targetProfileID: "alpha",
+          hadStoredSession: true,
+          clearedKeysCount: 3,
+          continuedConversation: true,
+        },
+      })
+    } finally {
+      if (previous === undefined) {
+        delete process.env.XDG_DATA_HOME
+      } else {
+        process.env.XDG_DATA_HOME = previous
+      }
+      await manager.dispose()
+    }
+  })
+
+  it("migrates legacy profile-scoped primary record into shared during selectSessionProfile", async () => {
+    const xdgData = makeRoot()
+    const previous = process.env.XDG_DATA_HOME
+    process.env.XDG_DATA_HOME = xdgData
+    const { router, manager, sessionBindings, storage, profileService } = makeFixture({
+      replaySupported: false,
+      mcpScope: "managed",
+      geminiDir: "",
+    })
+    try {
+      await profileService.bindSession("ses_mig", "system")
+      const legacyRecord = {
+        v: 1 as const,
+        keyID: "primary:ses_mig",
+        openCodeSessionID: "ses_mig",
+        agySessionID: "agy-mig-1",
+        modelID: "gemini-4-neon-high",
+        fingerprints: ["fp-mig"],
+        mcpServers: [],
+        mcpSignature: "",
+        updatedAt: new Date().toISOString(),
+      }
+      storage.set("acp/session/system/primary:ses_mig", legacyRecord)
+
+      const result = await router.selectSessionProfile("ses_mig", "alpha")
+      expect(result).toEqual({
+        ok: true,
+        previous: "system",
+        unchanged: false,
+        hadStoredSession: true,
+        continuedConversation: true,
+      })
+      expect(await sessionBindings.get("ses_mig")).toBe("alpha")
+      expect(storage.get("acp/session/shared/primary:ses_mig")).toEqual(legacyRecord)
+      expect(storage.has("acp/session/system/primary:ses_mig")).toBe(false)
+    } finally {
+      if (previous === undefined) {
+        delete process.env.XDG_DATA_HOME
+      } else {
+        process.env.XDG_DATA_HOME = previous
+      }
+      await manager.dispose()
+    }
+  })
+
+  it("refuses explicit acp_gemini_dir switches with replay-required when replaySupported is false", async () => {
+    const explicitDir = makeRoot()
+    const { router, manager, sessionBindings, storage, profileService } = makeFixture({
+      replaySupported: false,
+      mcpScope: "custom",
+      geminiDir: explicitDir,
+    })
+    try {
+      await profileService.bindSession("ses_exp", "system")
+      storage.set("acp/session/system/primary:ses_exp", {
+        v: 1,
+        keyID: "primary:ses_exp",
+        openCodeSessionID: "ses_exp",
+        agySessionID: "agy-exp-1",
+        modelID: "gemini-4-neon-high",
+        fingerprints: [],
+        mcpServers: [],
+        mcpSignature: "",
+        updatedAt: new Date().toISOString(),
+      })
+
+      const result = await router.selectSessionProfile("ses_exp", "alpha")
+      expect(result).toEqual({ ok: false, code: "replay-required", message: expect.any(String) })
+      expect(await sessionBindings.get("ses_exp")).toBe("system")
+      expect(storage.has("acp/session/system/primary:ses_exp")).toBe(true)
+    } finally {
+      await manager.dispose()
+    }
+  })
+
+  it("resolveProfile(undefined) resolves the built-in profile even after renaming system to work-local", async () => {
+    const { router, manager, profileService } = makeFixture()
+    try {
+      await profileService.renameProfile({ fromID: "system", toID: "work-local" })
+
+      const resolved = await router.resolveProfileForRequest(postInput(undefined).input, postInput(undefined).init)
+      expect(resolved).toMatchObject({ id: "work-local", builtin: true, ownership: "builtin" })
+
+      // Legacy "default" session binding still resolves to the renamed built-in.
+      await profileService.bindSession("ses_legacy", "default")
+      const legacyResolved = await profileService.resolveForSession("ses_legacy")
+      expect(legacyResolved.id).toBe("work-local")
+      expect(legacyResolved.builtin).toBe(true)
+    } finally {
+      await manager.dispose()
+    }
   })
 })

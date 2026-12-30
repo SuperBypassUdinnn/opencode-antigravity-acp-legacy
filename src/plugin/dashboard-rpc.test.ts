@@ -136,8 +136,20 @@ function makeServices() {
       clearedSessions: [] as string[],
       homeStatus: "retained",
     })),
+    renameProfile: vi.fn(async (input: { fromID: string; toID: string }) => ({
+      profile: {
+        id: input.toID,
+        home: `/tmp/${input.toID}`,
+        builtin: false,
+        ownership: "plugin" as "builtin" | "plugin" | "user",
+        currentDefault: false,
+      },
+      previousID: input.fromID,
+      unchanged: input.fromID === input.toID,
+      updatedSessions: [] as string[],
+    })),
     resolveForSession: vi.fn(async (_sessionID: string): Promise<ProfileInfo> => ({
-      id: "default",
+      id: "system",
       home: "/real/home",
       builtin: true,
       ownership: "builtin",
@@ -157,6 +169,7 @@ function makeServices() {
   }
   const quota = {
     get: vi.fn(),
+    invalidate: vi.fn((_profileID?: string) => undefined),
   }
   const auth = {
     status: vi.fn(async (_profileID: string, _opts?: { force?: boolean }): Promise<{ signedIn: boolean; message: string; accountEmail?: string }> => ({
@@ -244,6 +257,7 @@ describe("AntigravityDashboardRpc surface", () => {
       "profileSelect",
       "profileSetDefault",
       "profileDelete",
+      "profileRename",
       "profileRetryAfterReview",
       "profileLoginStart",
       "profileLoginComplete",
@@ -387,6 +401,34 @@ describe("registerDashboardRpc routing", () => {
     expect(result).toEqual({ ok: false, code: "replay-required", message: "replay is required" })
   })
 
+  it("profileSelect passes continuedConversation through on shared-session switch", async () => {
+    const services = makeServices()
+    services.router.selectSessionProfile.mockResolvedValueOnce({
+      ok: true,
+      previous: "system",
+      unchanged: false,
+      hadStoredSession: true,
+      continuedConversation: true,
+    })
+    const ctx = registerRpc(services)
+    const handlers = await handlersOf(ctx)
+    const result = await call<{
+      ok: true
+      previous?: string
+      unchanged?: boolean
+      hadStoredSession?: boolean
+      continuedConversation?: boolean
+    }>(handlers, "profileSelect", { sessionID: "s1", profileID: "work" })
+    expect(services.router.selectSessionProfile).toHaveBeenCalledWith("s1", "work")
+    expect(result).toEqual({
+      ok: true,
+      previous: "system",
+      unchanged: false,
+      hadStoredSession: true,
+      continuedConversation: true,
+    })
+  })
+
   it("profileSetDefault routes to profiles.setDefault", async () => {
     const services = makeServices()
     const ctx = registerRpc(services)
@@ -405,6 +447,95 @@ describe("registerDashboardRpc routing", () => {
     expect(services.profiles.deleteProfile).toHaveBeenCalledWith("work", { deleteHome: true })
     expect(services.auth.invalidate).toHaveBeenCalledWith("work")
     expect(result).toEqual({ deleted: true, clearedSessions: ["s1"], homeStatus: "removed" })
+  })
+
+  it("profileRename routes to profiles.renameProfile and invalidates auth and quota caches", async () => {
+    const services = makeServices()
+    services.profiles.renameProfile.mockResolvedValueOnce({
+      profile: { id: "pro", home: "/tmp/uuid/home", builtin: false, ownership: "plugin", currentDefault: true },
+      previousID: "pro-old",
+      unchanged: false,
+      updatedSessions: ["s1", "s2"],
+    })
+    const ctx = registerRpc(services)
+    const handlers = await handlersOf(ctx)
+    const result = await call<{
+      ok: true
+      profile: ProfileInfo
+      previousID: string
+      unchanged: boolean
+      updatedSessions: string[]
+    }>(handlers, "profileRename", { fromID: "pro-old", toID: "pro" })
+    expect(services.profiles.renameProfile).toHaveBeenCalledWith({ fromID: "pro-old", toID: "pro" })
+    expect(services.auth.invalidate).toHaveBeenCalledWith("pro-old")
+    expect(services.auth.invalidate).toHaveBeenCalledWith("pro")
+    expect(services.quota.invalidate).toHaveBeenCalledWith("pro-old")
+    expect(services.quota.invalidate).toHaveBeenCalledWith("pro")
+    expect(result).toEqual({
+      ok: true,
+      profile: { id: "pro", home: "/tmp/uuid/home", builtin: false, ownership: "plugin", currentDefault: true },
+      previousID: "pro-old",
+      unchanged: false,
+      updatedSessions: ["s1", "s2"],
+    })
+    expectNoUndefined(result, "profileRename")
+  })
+
+  it("profileRename invalidates legacy fromID, resolved previousID, and new profile.id", async () => {
+    const services = makeServices()
+    services.profiles.renameProfile.mockResolvedValueOnce({
+      profile: { id: "work-local", home: "/real/home", builtin: true, ownership: "builtin", currentDefault: true },
+      previousID: "system",
+      unchanged: false,
+      updatedSessions: ["s-legacy"],
+    })
+    const ctx = registerRpc(services)
+    const handlers = await handlersOf(ctx)
+    const result = await call<{ ok: true; previousID: string; profile: ProfileInfo; unchanged: boolean; updatedSessions: string[] }>(
+      handlers,
+      "profileRename",
+      { fromID: "default", toID: "work-local" },
+    )
+    expect(services.profiles.renameProfile).toHaveBeenCalledWith({ fromID: "default", toID: "work-local" })
+    expect(services.auth.invalidate).toHaveBeenCalledWith("default")
+    expect(services.auth.invalidate).toHaveBeenCalledWith("system")
+    expect(services.auth.invalidate).toHaveBeenCalledWith("work-local")
+    expect(services.quota.invalidate).toHaveBeenCalledWith("default")
+    expect(services.quota.invalidate).toHaveBeenCalledWith("system")
+    expect(services.quota.invalidate).toHaveBeenCalledWith("work-local")
+    expect(result.previousID).toBe("system")
+    expect(result.profile.id).toBe("work-local")
+  })
+
+  it("profileRename returns unchanged no-op without invalidating caches", async () => {
+    const services = makeServices()
+    services.profiles.renameProfile.mockResolvedValueOnce({
+      profile: { id: "work", home: "/tmp/work", builtin: false, ownership: "plugin", currentDefault: false },
+      previousID: "work",
+      unchanged: true,
+      updatedSessions: [],
+    })
+    const ctx = registerRpc(services)
+    const handlers = await handlersOf(ctx)
+    const result = await call<{ ok: true; unchanged: boolean; updatedSessions: string[] }>(
+      handlers,
+      "profileRename",
+      { fromID: "work", toID: "work" },
+    )
+    expect(result.unchanged).toBe(true)
+    expect(result.updatedSessions).toEqual([])
+    expect(services.auth.invalidate).not.toHaveBeenCalled()
+    expect(services.quota.invalidate).not.toHaveBeenCalled()
+  })
+
+  it("profileRename propagates errors from profiles.renameProfile", async () => {
+    const services = makeServices()
+    services.profiles.renameProfile.mockRejectedValueOnce(new Error('profile "work" has an active turn'))
+    const ctx = registerRpc(services)
+    const handlers = await handlersOf(ctx)
+    await expect(call(handlers, "profileRename", { fromID: "work", toID: "work2" })).rejects.toThrow("has an active turn")
+    expect(services.auth.invalidate).not.toHaveBeenCalled()
+    expect(services.quota.invalidate).not.toHaveBeenCalled()
   })
 
   it("profileRetryAfterReview routes to health.retryAfterReview and invalidates auth cache", async () => {
@@ -1009,16 +1140,37 @@ describe("session id schema guard (contract C-17)", () => {
     expect(AntigravityDashboardRpc.methods.profileLoginStatus.input.safeParse({ profileID: "work" }).success).toBe(true)
   })
 
-  it("profileSelect output schema supports unchanged, hadStoredSession, and profile-benched", () => {
+  it("profileSelect output schema supports unchanged, hadStoredSession, continuedConversation, and profile-benched", () => {
     const schema = AntigravityDashboardRpc.methods.profileSelect.output
     expect(
-      schema.safeParse({ ok: true, previous: "default", unchanged: true, hadStoredSession: false }).success,
+      schema.safeParse({ ok: true, previous: "system", unchanged: true, hadStoredSession: false }).success,
     ).toBe(true)
     expect(
-      schema.safeParse({ ok: true, previous: "default", unchanged: false, hadStoredSession: true }).success,
+      schema.safeParse({ ok: true, previous: "system", unchanged: false, hadStoredSession: true, continuedConversation: true }).success,
+    ).toBe(true)
+    expect(
+      schema.safeParse({ ok: true, previous: "system", unchanged: false, hadStoredSession: true, continuedConversation: false }).success,
     ).toBe(true)
     expect(
       schema.safeParse({ ok: false, code: "profile-benched", message: "license required" }).success,
+    ).toBe(true)
+  })
+
+  it("profileRename input and output schemas reject empty ids and validate result shape", () => {
+    const input = AntigravityDashboardRpc.methods.profileRename.input
+    expect(input.safeParse({ fromID: "", toID: "work" }).success).toBe(false)
+    expect(input.safeParse({ fromID: "work", toID: "" }).success).toBe(false)
+    expect(input.safeParse({ fromID: "pro-old", toID: "pro" }).success).toBe(true)
+
+    const output = AntigravityDashboardRpc.methods.profileRename.output
+    expect(
+      output.safeParse({
+        ok: true,
+        profile: { id: "pro", home: "/tmp/uuid/home", builtin: false, ownership: "plugin", currentDefault: false },
+        previousID: "pro-old",
+        unchanged: false,
+        updatedSessions: ["s1"],
+      }).success,
     ).toBe(true)
   })
 })

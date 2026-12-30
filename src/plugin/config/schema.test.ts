@@ -38,7 +38,8 @@ describe("v2 schema defaults", () => {
     expect(DEFAULT_CONFIG.acp_compaction_strategy).toBe("in-place");
     expect(DEFAULT_CONFIG).not.toHaveProperty("acp_auto_compact_override");
     expect(DEFAULT_CONFIG.profiles).toEqual({});
-    expect(DEFAULT_CONFIG.default_profile).toBe("default");
+    expect(DEFAULT_CONFIG.default_profile).toBe("system");
+    expect(DEFAULT_CONFIG.builtin_profile_name).toBe("system");
     expect(DEFAULT_CONFIG.max_profiles).toBe(5);
     expect(DEFAULT_CONFIG.config_version).toBe(2);
   });

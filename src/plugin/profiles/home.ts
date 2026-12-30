@@ -8,21 +8,27 @@
  *
  * Named profiles run with an isolated $HOME. The plugin only owns a home
  * directory it created itself, evidenced by `.opencode-antigravity-acp-owner.json`
- * containing `{ version: 1, profileId }`. Pre-existing custom directories are
- * accepted as user-owned and are never marked or removed by the plugin.
+ * containing `{ version: 1, profileId }` (legacy) or
+ * `{ version: 2, storageId, profileId }` (current). New plugin-owned managed
+ * homes are allocated under a stable UUID storage directory
+ * `<paths.profilesDir>/<storageId>/home` decoupled from the mutable profile id.
+ * Pre-existing custom directories are accepted as user-owned and are never
+ * marked or removed by the plugin.
  *
  * `realpath` is used only for validation. Symlinks are never followed while
  * removing a home, and no file contents are ever copied.
  */
 
-import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs"
+import { randomUUID } from "node:crypto"
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs"
 import type { Stats } from "node:fs"
 import { join } from "node:path"
 
 import type { PluginPaths } from "../paths"
 
 const OWNER_MARKER_FILENAME = ".opencode-antigravity-acp-owner.json"
-const OWNER_MARKER_VERSION = 1
+const OWNER_MARKER_VERSION_V1 = 1
+const OWNER_MARKER_VERSION_V2 = 2
 
 // Directories reserved by the operating system; never usable as a profile home.
 const SYSTEM_DIRS = ["/usr", "/etc", "/var", "/bin", "/boot", "/proc", "/sys", "/dev"]
@@ -69,6 +75,7 @@ type ValidationOutcome = ValidationResult | ValidationError
 
 interface OwnerMarker {
   version: number
+  storageId?: string
   profileId: string
 }
 
@@ -76,9 +83,11 @@ interface OwnerMarker {
  * Validate and prepare a named profile home.
  *
  * Without `configuredHome` a managed home is created under
- * `paths.profilesDir/<profileID>/home` and marked as plugin-owned. With a
- * custom absolute path the directory is accepted as user-owned when it already
- * exists, or created without a marker when it does not.
+ * `paths.profilesDir/<storageId>/home` where `storageId` is a stable UUID
+ * decoupled from the mutable `profileID`, and marked as plugin-owned with a
+ * version 2 owner marker. With a custom absolute path the directory is
+ * accepted as user-owned when it already exists, or created without a marker
+ * when it does not.
  */
 export async function prepareNamedProfileHome(input: {
   profileID: string
@@ -90,11 +99,15 @@ export async function prepareNamedProfileHome(input: {
   const { profileID, configuredHome, paths, realHome, existingProfiles } = input
 
   if (configuredHome === undefined || configuredHome === "") {
-    const home = join(paths.profilesDir, profileID, "home")
+    const storageId = randomUUID()
+    const storageDir = join(paths.profilesDir, storageId)
+    const home = join(storageDir, "home")
     let created = false
     if (!existsSync(home)) {
       mkdirSync(home, { recursive: true, mode: 0o700 })
-      writeMarker(home, profileID)
+      chmodSync(storageDir, 0o700)
+      chmodSync(home, 0o700)
+      writeMarker(home, storageId, profileID)
       created = true
     } else if (!markerMatches(home, profileID)) {
       // A pre-existing managed-path directory without our marker stays user-owned.
@@ -201,14 +214,26 @@ function canonicalizeAbsolute(candidate: string): string {
   return resolved
 }
 
-function markerMatches(home: string, profileID: string): boolean {
-  const marker = readOwnerMarker(home)
-  return marker !== undefined && marker.version === OWNER_MARKER_VERSION && marker.profileId === profileID
+function isPluginMarkerVersion(version: unknown): boolean {
+  return version === OWNER_MARKER_VERSION_V1 || version === OWNER_MARKER_VERSION_V2
 }
 
-function writeMarker(home: string, profileID: string): void {
+function markerMatches(home: string, profileID: string): boolean {
+  const marker = readOwnerMarker(home)
+  return (
+    marker !== undefined &&
+    isPluginMarkerVersion(marker.version) &&
+    marker.profileId === profileID
+  )
+}
+
+function writeMarker(home: string, storageId: string, profileID: string): void {
   const markerPath = join(home, OWNER_MARKER_FILENAME)
-  writeFileSync(markerPath, JSON.stringify({ version: OWNER_MARKER_VERSION, profileId: profileID }), "utf8")
+  writeFileSync(
+    markerPath,
+    JSON.stringify({ version: OWNER_MARKER_VERSION_V2, storageId, profileId: profileID }),
+    "utf8",
+  )
   chmodSync(markerPath, 0o600)
 }
 
@@ -232,11 +257,70 @@ function readOwnerMarker(home: string): OwnerMarker | undefined {
   if (parsed === null || typeof parsed !== "object") {
     return undefined
   }
-  const record = parsed as { version?: unknown; profileId?: unknown }
+  const record = parsed as { version?: unknown; storageId?: unknown; profileId?: unknown }
   if (typeof record.version !== "number" || typeof record.profileId !== "string") {
     return undefined
   }
-  return { version: record.version, profileId: record.profileId }
+  if (record.version === OWNER_MARKER_VERSION_V2) {
+    if (typeof record.storageId !== "string" || record.storageId.length === 0) {
+      return undefined
+    }
+    return { version: record.version, storageId: record.storageId, profileId: record.profileId }
+  }
+  const marker: OwnerMarker = { version: record.version, profileId: record.profileId }
+  if (typeof record.storageId === "string") {
+    marker.storageId = record.storageId
+  }
+  return marker
+}
+
+/**
+ * Atomically update the profile id recorded in a plugin owner marker, for both
+ * legacy v1 (`{ version: 1, profileId }`) and v2 (`{ version: 2, storageId,
+ * profileId }`) markers. The physical directory path is left untouched so
+ * renaming a profile never moves its home on disk.
+ *
+ * Throws with a structured error code (`ERR_OWNER_MARKER_MISSING`,
+ * `ERR_OWNER_MARKER_VERSION`, `ERR_OWNER_MARKER_MISMATCH`) when the home has no
+ * valid plugin marker, carries an unknown marker version, or the marker's
+ * profile id does not match `oldProfileID`, so user-owned directories are never
+ * corrupted.
+ */
+export function updateOwnerMarkerProfileId(
+  home: string,
+  oldProfileID: string,
+  newProfileID: string,
+): void {
+  const marker = readOwnerMarker(home)
+  if (marker === undefined) {
+    throw new Error(
+      `ERR_OWNER_MARKER_MISSING: no plugin owner marker at ${home}; refusing to update profile id`,
+    )
+  }
+  if (!isPluginMarkerVersion(marker.version)) {
+    throw new Error(
+      `ERR_OWNER_MARKER_VERSION: unknown owner marker version ${marker.version} at ${home}`,
+    )
+  }
+  if (marker.profileId !== oldProfileID) {
+    throw new Error(
+      `ERR_OWNER_MARKER_MISMATCH: owner marker at ${home} is for profile "${marker.profileId}", not "${oldProfileID}"`,
+    )
+  }
+
+  const next: { version: number; storageId?: string; profileId: string } = {
+    version: marker.version,
+    profileId: newProfileID,
+  }
+  if (marker.version === OWNER_MARKER_VERSION_V2 && typeof marker.storageId === "string") {
+    next.storageId = marker.storageId
+  }
+
+  const markerPath = join(home, OWNER_MARKER_FILENAME)
+  const tmpPath = join(home, `.${OWNER_MARKER_FILENAME}.tmp-${randomUUID()}`)
+  writeFileSync(tmpPath, JSON.stringify(next), "utf8")
+  chmodSync(tmpPath, 0o600)
+  renameSync(tmpPath, markerPath)
 }
 
 /**
@@ -278,7 +362,7 @@ export async function removeProfileHome(home: string, profileID: string): Promis
   if (marker === undefined) {
     return "retained"
   }
-  if (marker.version !== OWNER_MARKER_VERSION || marker.profileId !== profileID) {
+  if (!isPluginMarkerVersion(marker.version) || marker.profileId !== profileID) {
     return "not-owned"
   }
 

@@ -1,6 +1,6 @@
-// Purpose: Implements SessionStore over OpencodeStorage, namespacing ACP session records under acp/session/<namespace>/<keyID> with legacy unkeyed-record migration.
-// Data & Logic Flow: save, load, and readRecord key by keyID under the namespace prefix; load falls back to the legacy unkeyed path, re-saves keyed, removes the legacy path; invalid versions are ignored.
-// Key Components: createOpencodeSessionStore, OpencodeStorage, AcpSessionRecord, decodeRecord, legacy migration, ACP_SESSION_STORAGE_PREFIX.
+// Purpose: Implements SessionStore over OpencodeStorage, namespacing ACP session records under acp/session/<namespace>/<keyID> with optional shared primary namespace and legacy migration.
+// Data & Logic Flow: save, load, and remove route keys under profile or shared prefixes; load falls back from shared primary to profile-scoped keyed and legacy unkeyed records, migrates them forward, and cleans old paths best-effort.
+// Key Components: SHARED_PRIMARY_NAMESPACE, createOpencodeSessionStore, createSharedAwareSessionStore, OpencodeStorage, AcpSessionRecord, decodeRecord.
 
 import type { AcpCheckpoint, AcpSessionRecord, SessionStore } from "../ports"
 
@@ -9,6 +9,12 @@ import type { AcpCheckpoint, AcpSessionRecord, SessionStore } from "../ports"
  * each profile stores its records under `acp/session/<namespace>/`.
  */
 const ACP_SESSION_STORAGE_PREFIX = "acp/session/"
+
+/**
+ * Shared namespace holding primary ACP session records for profiles whose
+ * `conversations/` directory is linked to the shared OpenCode-scoped store.
+ */
+export const SHARED_PRIMARY_NAMESPACE = "shared"
 
 export interface OpencodeStorage {
   get(key: string): Promise<unknown>
@@ -122,6 +128,86 @@ export function createOpencodeSessionStore(storage: OpencodeStorage, namespace: 
     },
     async remove(keyID) {
       await storage.remove(`${prefix}${keyID}`)
+    },
+  }
+}
+
+export interface SharedAwareSessionStoreOptions {
+  storage: OpencodeStorage
+  profileNamespace: string
+  sharedPrimary: boolean
+}
+
+/**
+ * Composite SessionStore that places primary keys under
+ * `acp/session/shared/` when `sharedPrimary` is true while keeping auxiliary
+ * keys (`aux:*`) scoped under `acp/session/<profileNamespace>/`.
+ *
+ * Loading a primary key checks the shared namespace first and transparently
+ * reads through and migrates any legacy profile-scoped keyed or unkeyed record.
+ */
+export function createSharedAwareSessionStore(opts: SharedAwareSessionStoreOptions): SessionStore {
+  const { storage, profileNamespace, sharedPrimary } = opts
+  if (!sharedPrimary) {
+    return createOpencodeSessionStore(storage, profileNamespace)
+  }
+  const sharedPrefix = `${ACP_SESSION_STORAGE_PREFIX}${SHARED_PRIMARY_NAMESPACE}/`
+  const profilePrefix = `${ACP_SESSION_STORAGE_PREFIX}${profileNamespace}/`
+  return {
+    async load(keyID) {
+      const legacySessionID = primaryOpenCodeSessionID(keyID)
+      if (legacySessionID === undefined) {
+        return readRecord(storage, profilePrefix, keyID)
+      }
+      const shared = await readRecord(storage, sharedPrefix, keyID)
+      if (shared !== undefined) return shared
+
+      const profileKeyed = await readRecord(storage, profilePrefix, keyID)
+      const fromLegacyUnkeyed =
+        profileKeyed === undefined
+          ? await readRecord(storage, profilePrefix, legacySessionID, keyID, legacySessionID)
+          : undefined
+      const migrated = profileKeyed ?? fromLegacyUnkeyed
+      if (migrated === undefined) return undefined
+
+      let wroteShared = false
+      try {
+        await storage.set(`${sharedPrefix}${keyID}`, migrated)
+        wroteShared = true
+      } catch {
+        // Ignore: the legacy profile-scoped record remains loadable next time.
+      }
+      if (wroteShared) {
+        const oldKey = profileKeyed !== undefined ? keyID : legacySessionID
+        try {
+          await storage.remove(`${profilePrefix}${oldKey}`)
+        } catch {
+          // Ignore: best-effort cleanup of the migrated profile-scoped key.
+        }
+      }
+      return migrated
+    },
+    async save(record) {
+      const prefix = primaryOpenCodeSessionID(record.keyID) !== undefined ? sharedPrefix : profilePrefix
+      await storage.set(`${prefix}${record.keyID}`, record)
+    },
+    async remove(keyID) {
+      const legacySessionID = primaryOpenCodeSessionID(keyID)
+      if (legacySessionID === undefined) {
+        await storage.remove(`${profilePrefix}${keyID}`)
+        return
+      }
+      await storage.remove(`${sharedPrefix}${keyID}`)
+      try {
+        await storage.remove(`${profilePrefix}${keyID}`)
+      } catch {
+        // Ignore: best-effort cleanup so stale profile-scoped keys do not resurrect.
+      }
+      try {
+        await storage.remove(`${profilePrefix}${legacySessionID}`)
+      } catch {
+        // Ignore: best-effort cleanup of legacy unkeyed primary record.
+      }
     },
   }
 }

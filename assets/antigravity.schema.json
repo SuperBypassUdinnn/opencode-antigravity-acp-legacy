@@ -30,9 +30,15 @@
       "description": "Named profile map of profile id to { home: string }. Profile ids match ^[a-z0-9][a-z0-9_-]{0,31}$; default is reserved. User-config only."
     },
     "default_profile": {
-      "default": "default",
+      "default": "system",
       "type": "string",
-      "description": "Profile id used for new or unmapped sessions. Must be default or an existing named profile id. User-config only."
+      "description": "Profile id used for new or unmapped sessions. Must be the built-in profile id (builtin_profile_name, \"system\" by default) or an existing named profile id; \"default\" remains a reserved legacy alias. User-config only."
+    },
+    "builtin_profile_name": {
+      "default": "system",
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+      "description": "Id of the built-in profile used when default_profile is unset. Matches ^[a-z0-9][a-z0-9_-]{0,31}$; \"default\" is reserved so legacy default_profile values keep aliasing to the built-in profile. User-config only."
     },
     "max_profiles": {
       "default": 5,

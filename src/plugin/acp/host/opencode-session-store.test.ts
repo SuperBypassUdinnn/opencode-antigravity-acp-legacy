@@ -4,7 +4,11 @@
 
 import { describe, expect, it } from "vitest"
 import type { AcpSessionRecord } from "../ports"
-import { createOpencodeSessionStore } from "./opencode-session-store"
+import {
+  SHARED_PRIMARY_NAMESPACE,
+  createOpencodeSessionStore,
+  createSharedAwareSessionStore,
+} from "./opencode-session-store"
 
 const record: AcpSessionRecord = {
   v: 1,
@@ -192,6 +196,161 @@ describe("opencode session store", () => {
       await namedStore.save(record)
       await namedStore.remove("primary:ses_abc")
       expect(await namedStore.load("primary:ses_abc")).toBeUndefined()
+    })
+  })
+
+  describe("shared-aware session store", () => {
+    function makeBackingStorage() {
+      const map = new Map<string, unknown>()
+      const opencodeStorage = {
+        get: (key: string) => Promise.resolve(map.get(key)),
+        set: (key: string, value: unknown) => {
+          map.set(key, value)
+          return Promise.resolve()
+        },
+        remove: (key: string) => {
+          map.delete(key)
+          return Promise.resolve()
+        },
+      }
+      return { map, opencodeStorage }
+    }
+
+    it("exports SHARED_PRIMARY_NAMESPACE as 'shared'", () => {
+      expect(SHARED_PRIMARY_NAMESPACE).toBe("shared")
+    })
+
+    it("saves primary keys under acp/session/shared/ and aux keys under acp/session/<profile>/", async () => {
+      const { map, opencodeStorage } = makeBackingStorage()
+      const alphaStore = createSharedAwareSessionStore({
+        storage: opencodeStorage,
+        profileNamespace: "alpha",
+        sharedPrimary: true,
+      })
+      const betaStore = createSharedAwareSessionStore({
+        storage: opencodeStorage,
+        profileNamespace: "beta",
+        sharedPrimary: true,
+      })
+      const auxRecord: AcpSessionRecord = {
+        ...record,
+        keyID: "aux:ses_abc:title",
+        agySessionID: "agy-alpha-title",
+      }
+
+      await alphaStore.save(record)
+      await alphaStore.save(auxRecord)
+
+      expect(map.has("acp/session/shared/primary:ses_abc")).toBe(true)
+      expect(map.has("acp/session/alpha/primary:ses_abc")).toBe(false)
+      expect(map.has("acp/session/alpha/aux:ses_abc:title")).toBe(true)
+      expect(map.has("acp/session/shared/aux:ses_abc:title")).toBe(false)
+
+      expect(await betaStore.load("primary:ses_abc")).toEqual(record)
+      expect(await betaStore.load("aux:ses_abc:title")).toBeUndefined()
+      expect(await alphaStore.load("aux:ses_abc:title")).toEqual(auxRecord)
+    })
+
+    it("reads through and migrates a pre-existing profile-scoped primary key into shared", async () => {
+      const { map, opencodeStorage } = makeBackingStorage()
+      map.set("acp/session/alpha/primary:ses_abc", record)
+
+      const alphaStore = createSharedAwareSessionStore({
+        storage: opencodeStorage,
+        profileNamespace: "alpha",
+        sharedPrimary: true,
+      })
+
+      expect(await alphaStore.load("primary:ses_abc")).toEqual(record)
+      expect(map.get("acp/session/shared/primary:ses_abc")).toEqual(record)
+      expect(map.has("acp/session/alpha/primary:ses_abc")).toBe(false)
+    })
+
+    it("preserves the profile-scoped record when writing to shared fails during migration", async () => {
+      const { map, opencodeStorage } = makeBackingStorage()
+      map.set("acp/session/alpha/primary:ses_abc", record)
+      const failingSetStorage = {
+        ...opencodeStorage,
+        set: () => Promise.reject(new Error("disk full")),
+      }
+
+      const alphaStore = createSharedAwareSessionStore({
+        storage: failingSetStorage,
+        profileNamespace: "alpha",
+        sharedPrimary: true,
+      })
+
+      expect(await alphaStore.load("primary:ses_abc")).toEqual(record)
+      expect(map.has("acp/session/shared/primary:ses_abc")).toBe(false)
+      expect(map.get("acp/session/alpha/primary:ses_abc")).toEqual(record)
+    })
+
+    it("reads through and migrates a legacy unkeyed primary record into shared", async () => {
+      const { map, opencodeStorage } = makeBackingStorage()
+      const legacyRecord = {
+        v: 1,
+        agySessionID: "agy-legacy-shared",
+        modelID: "gemini-2.5",
+        fingerprints: ["fp-1"],
+        mcpServers: [],
+        mcpSignature: "",
+        updatedAt: "2026-12-16T00:00:00.000Z",
+      }
+      map.set("acp/session/alpha/ses_old", legacyRecord)
+
+      const alphaStore = createSharedAwareSessionStore({
+        storage: opencodeStorage,
+        profileNamespace: "alpha",
+        sharedPrimary: true,
+      })
+
+      const loaded = await alphaStore.load("primary:ses_old")
+      expect(loaded).toEqual({
+        ...legacyRecord,
+        keyID: "primary:ses_old",
+        openCodeSessionID: "ses_old",
+      })
+      expect(map.get("acp/session/shared/primary:ses_old")).toEqual(loaded)
+      expect(map.has("acp/session/alpha/ses_old")).toBe(false)
+    })
+
+    it("removes shared primary key and best-effort cleans profile-scoped primary keys", async () => {
+      const { map, opencodeStorage } = makeBackingStorage()
+      map.set("acp/session/shared/primary:ses_abc", record)
+      map.set("acp/session/alpha/primary:ses_abc", record)
+      map.set("acp/session/alpha/ses_abc", record)
+      map.set("acp/session/alpha/aux:ses_abc:title", { ...record, keyID: "aux:ses_abc:title" })
+
+      const alphaStore = createSharedAwareSessionStore({
+        storage: opencodeStorage,
+        profileNamespace: "alpha",
+        sharedPrimary: true,
+      })
+
+      await alphaStore.remove("primary:ses_abc")
+      expect(map.has("acp/session/shared/primary:ses_abc")).toBe(false)
+      expect(map.has("acp/session/alpha/primary:ses_abc")).toBe(false)
+      expect(map.has("acp/session/alpha/ses_abc")).toBe(false)
+      expect(map.has("acp/session/alpha/aux:ses_abc:title")).toBe(true)
+
+      await alphaStore.remove("aux:ses_abc:title")
+      expect(map.has("acp/session/alpha/aux:ses_abc:title")).toBe(false)
+    })
+
+    it("keeps all keys profile-scoped when sharedPrimary is false", async () => {
+      const { map, opencodeStorage } = makeBackingStorage()
+      const isolatedStore = createSharedAwareSessionStore({
+        storage: opencodeStorage,
+        profileNamespace: "alpha",
+        sharedPrimary: false,
+      })
+
+      await isolatedStore.save(record)
+      await isolatedStore.save({ ...record, keyID: "aux:ses_abc:title" })
+
+      expect(map.has("acp/session/alpha/primary:ses_abc")).toBe(true)
+      expect(map.has("acp/session/shared/primary:ses_abc")).toBe(false)
+      expect(map.has("acp/session/alpha/aux:ses_abc:title")).toBe(true)
     })
   })
 })

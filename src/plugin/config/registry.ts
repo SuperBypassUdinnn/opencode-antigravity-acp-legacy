@@ -35,14 +35,26 @@ type SettingRisk = "normal" | "risky";
 // Per-key Zod schemas (single source of the Zod types)
 // ---------------------------------------------------------------------------
 
+const PROFILE_ID_REGEX = /^[a-z0-9][a-z0-9_-]{0,31}$/;
+
 const profileIdSchema = z
   .string()
-  .regex(/^[a-z0-9][a-z0-9_-]{0,31}$/, {
-    message: "profile id must match ^[a-z0-9][a-z0-9_-]{0,31}$",
+  .regex(PROFILE_ID_REGEX, {
+    message: `profile id must match ${PROFILE_ID_REGEX.source}`,
   })
   .refine((id) => id !== "default", {
     message: "default is a reserved profile id",
   });
+
+const builtinProfileNameSchema = z
+  .string()
+  .regex(PROFILE_ID_REGEX, {
+    message: `profile id must match ${PROFILE_ID_REGEX.source}`,
+  })
+  .refine((id) => id !== "default", {
+    message: "default is a reserved profile id",
+  })
+  .default("system");
 
 const profilesSchema = z
   .record(profileIdSchema, z.object({ home: z.string() }))
@@ -52,7 +64,7 @@ const profilesSchema = z
   .default({});
 
 const configVersionSchema = z.literal(2).default(2);
-const defaultProfileSchema = z.string().default("default");
+const defaultProfileSchema = z.string().default("system");
 const maxProfilesSchema = z.number().int().min(1).max(10).default(5);
 const acpAuxRequestsSchema = z.enum(["agy", "skip"]).default("agy");
 const acpCompactionStrategySchema = z.enum(["in-place", "aux"]).default("in-place");
@@ -92,6 +104,7 @@ export const AntigravityConfigSchema = z.object({
   config_version: configVersionSchema,
   profiles: profilesSchema,
   default_profile: defaultProfileSchema,
+  builtin_profile_name: builtinProfileNameSchema,
   max_profiles: maxProfilesSchema,
   acp_aux_requests: acpAuxRequestsSchema,
   acp_compaction_strategy: acpCompactionStrategySchema,
@@ -171,13 +184,24 @@ export const SETTINGS: readonly SettingDefinition[] = [
   {
     key: "default_profile",
     schema: defaultProfileSchema,
-    defaultValue: "default",
+    defaultValue: "system",
     channel: "dashboard",
     applies: "dashboard",
     status: "verified",
     since: "1.6.0",
     scope: "user",
-    description: "Profile id used for new or unmapped sessions. Must be default or an existing named profile id. User-config only.",
+    description: "Profile id used for new or unmapped sessions. Must be the built-in profile id (builtin_profile_name, \"system\" by default) or an existing named profile id; \"default\" remains a reserved legacy alias. User-config only.",
+  },
+  {
+    key: "builtin_profile_name",
+    schema: builtinProfileNameSchema,
+    defaultValue: "system",
+    channel: "dashboard",
+    applies: "dashboard",
+    status: "verified",
+    since: "1.6.0",
+    scope: "user",
+    description: "Id of the built-in profile used when default_profile is unset. Matches ^[a-z0-9][a-z0-9_-]{0,31}$; \"default\" is reserved so legacy default_profile values keep aliasing to the built-in profile. User-config only.",
   },
   {
     key: "max_profiles",

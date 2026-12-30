@@ -494,8 +494,74 @@ export function fingerprintForVersion(version: FingerprintVersion | undefined): 
   return version === 1 ? legacyContentFingerprint : contentFingerprint
 }
 
+/**
+ * Returns true when `contents` strictly grew forward from the stored fingerprint
+ * prefix and every stored `role === "user"` message still matches its incoming
+ * counterpart at the exact same index. Non-user/model/tool-part serialization
+ * drift earlier in the transcript is tolerated, which lets a forward turn stay
+ * on `delta` for the same `agySessionId` instead of falling back to `replayFresh`.
+ *
+ * - `contents.length > storedFingerprints.length` is a prerequisite (checked by
+ *   the caller; enforced here defensively).
+ * - Each stored fingerprint is parsed as JSON `{ role, textParts, images }`
+ *   (shared by v1 and v2 fingerprints). Invalid JSON or a missing `role` fails
+ *   closed (`false`).
+ * - When the stored entry at `i` is `"user"`, `contents[i]` must be `"user"` and
+ *   its textParts+images signature must match the stored one (v1/v2 compatible:
+ *   only `textParts` and `images` are compared, so a v1 stored fingerprint of a
+ *   text/image-only user message matches identical incoming user content).
+ * - When the stored entry is not `"user"`, `contents[i]` must not be `"user"`
+ *   (a user message inserted or shifted into a model/tool position breaks the
+ *   spine).
+ * - At least one stored user turn must match; an empty stored prefix or a
+ *   prefix without any user turn returns `false`.
+ */
+export function isForwardTurnWithIntactUserSpine(
+  storedFingerprints: readonly string[],
+  contents: readonly GeminiContent[],
+  fp: (c: GeminiContent) => string = contentFingerprint,
+): boolean {
+  if (storedFingerprints.length === 0 || contents.length <= storedFingerprints.length) {
+    return false
+  }
+
+  let userTurnsMatched = 0
+  for (let i = 0; i < storedFingerprints.length; i++) {
+    const stored = storedFingerprints[i]!
+    let parsed: { role?: unknown; textParts?: unknown; images?: unknown }
+    try {
+      parsed = JSON.parse(stored) as { role?: unknown; textParts?: unknown; images?: unknown }
+    } catch {
+      // Fail closed: a stored fingerprint that is not valid JSON cannot be
+      // trusted to validate the user spine.
+      return false
+    }
+    if (parsed === null || typeof parsed !== "object" || typeof parsed.role !== "string") {
+      return false
+    }
+    const incoming = contents[i]!
+    if (parsed.role === "user") {
+      if (incoming.role !== "user") return false
+      let incomingSig: { textParts?: unknown; images?: unknown }
+      try {
+        incomingSig = JSON.parse(fp(incoming)) as { textParts?: unknown; images?: unknown }
+      } catch {
+        return false
+      }
+      if (JSON.stringify(parsed.textParts) !== JSON.stringify(incomingSig.textParts)) return false
+      if (JSON.stringify(parsed.images) !== JSON.stringify(incomingSig.images)) return false
+      userTurnsMatched++
+    } else if (incoming.role === "user") {
+      // A user message appeared where stored history held a non-user turn:
+      // the spine was inserted or shifted.
+      return false
+    }
+  }
+  return userTurnsMatched > 0
+}
+
 export type TurnPlan =
-  | { kind: "delta"; promptBlocks: AcpContentBlock[]; sentCount: number }
+  | { kind: "delta"; promptBlocks: AcpContentBlock[]; sentCount: number; driftResync?: true }
   | {
       kind: "restoreCheckpoint"
       agySessionId: string
@@ -554,12 +620,14 @@ export class AcpSessionMap {
           return { kind: "freshCompaction", promptBlocks }
         }
         // Reverted past compaction back to pre-compaction history: replay the
-        // surviving prefix fresh and deliver only the last message.
+        // surviving prefix fresh and deliver only the last message. The prefix
+        // is untrimmed here; chunking is delegated to planChunkedPrefix
+        // (up to 6 x 120 KB chunks) at the AcpRuntime runBoundedReplay layer.
         const last = contents[contents.length - 1]
         const prefixContents = contents.slice(0, -1)
         return {
           kind: "replayFresh",
-          prefixBlocks: boundedPrefixBlocks(geminiPartsToAcpBlocks(partsOf(prefixContents))),
+          prefixBlocks: geminiPartsToAcpBlocks(partsOf(prefixContents)),
           promptBlocks: last ? geminiPartsToAcpBlocks(last.parts) : [],
         }
       }
@@ -598,7 +666,7 @@ export class AcpSessionMap {
 
     // Check frozen user-turn checkpoints newest-to-oldest for an exact prefix
     // match so reverts keep full agy context occupancy instead of falling back
-    // to bounded 16 KB replayFresh.
+    // to replayFresh.
     const last = contents[contents.length - 1]
     const prefixContents = contents.slice(0, -1)
     const checkpoints = mapped.checkpoints ?? []
@@ -619,13 +687,28 @@ export class AcpSessionMap {
       }
     }
 
+    // Forward turn with an intact user-spine: only non-user/model/tool-part
+    // serialization drifted earlier in the transcript, so stay on `delta` for
+    // the same agy session and resync stored fingerprints on commit
+    // (driftResync). New turns are delivered as the tail beyond stored.length.
+    if (contents.length > stored.length && isForwardTurnWithIntactUserSpine(stored, contents, fp)) {
+      return {
+        kind: "delta",
+        promptBlocks: geminiPartsToAcpBlocks(partsOf(contents.slice(stored.length))),
+        sentCount: stored.length,
+        driftResync: true,
+      }
+    }
+
     // Any divergence, revert, regenerate, or truncation without a matching
-    // checkpoint -> replayFresh with a fresh session/new and bounded surviving
-    // prefix. Never use session/fork here: ACP session/fork has no truncation
-    // index and leaks reverted turns from the old tip.
+    // checkpoint -> replayFresh with a fresh session/new and the full surviving
+    // prefix. The 16 KB boundedPrefixBlocks cap is removed here: prefix
+    // chunking is delegated to planChunkedPrefix (up to 6 x 120 KB chunks) at
+    // the AcpRuntime runBoundedReplay layer. boundedPrefixBlocks remains
+    // exported as a pure utility so direct callers and unit tests stay intact.
     return {
       kind: "replayFresh",
-      prefixBlocks: boundedPrefixBlocks(geminiPartsToAcpBlocks(partsOf(prefixContents))),
+      prefixBlocks: geminiPartsToAcpBlocks(partsOf(prefixContents)),
       promptBlocks: last ? geminiPartsToAcpBlocks(last.parts) : [],
     }
   }
@@ -640,6 +723,10 @@ export class AcpSessionMap {
       compactionEpoch?: string
       checkpoints?: AcpSessionCheckpoint[]
       pendingPruneSessionIDs?: string[]
+      // When supplied (e.g. on a driftResync delta commit), replaces the stored
+      // fingerprints entirely instead of appending the new tail, so subsequent
+      // turns hit the exact LCP fast path again.
+      replaceFingerprints?: readonly GeminiContent[],
     },
   ): void {
     // Advance stored fingerprints by the newly-sent tail using the session's
@@ -659,7 +746,10 @@ export class AcpSessionMap {
       ...(nextState !== undefined && "compactionEpoch" in nextState
         ? { compactionEpoch: nextState.compactionEpoch }
         : {}),
-      fingerprints: [...mapped.fingerprints, ...newTail.map(fp)],
+      fingerprints:
+        nextState !== undefined && nextState.replaceFingerprints !== undefined
+          ? nextState.replaceFingerprints.map(fp)
+          : [...mapped.fingerprints, ...newTail.map(fp)],
       ...(checkpoints !== undefined ? { checkpoints: checkpoints.map((cp) => ({ ...cp, fingerprints: [...cp.fingerprints] })) } : {}),
       ...(pendingPrune !== undefined ? { pendingPruneSessionIDs: [...pendingPrune] } : {}),
     })
