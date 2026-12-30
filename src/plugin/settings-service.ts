@@ -57,7 +57,7 @@ export interface SettingView {
  * Unwrap ZodDefault/ZodOptional wrappers in Zod v4 and describe the setting's
  * value shape for typed dashboard editing.
  */
-export function describeSettingType(schema: z.ZodType): {
+function describeSettingType(schema: z.ZodType): {
   valueType: SettingView["valueType"]
   enumValues?: readonly string[]
   optional?: boolean

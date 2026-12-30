@@ -19,14 +19,14 @@ import { buildProfileEnvironment, S1_BLOCKED_ENV_VARIABLES } from "./dotfiles"
 import { runCommand, type CommandResult } from "./command-runner"
 import type { ProfileInfo } from "./service"
 
-export type AgyAuthStatus = {
+type AgyAuthStatus = {
   signedIn: boolean
   message: string
   accountEmail?: string
 }
 
 export interface AgyAuthService {
-  status(profileID: string, opts?: { force?: boolean }): Promise<AgyAuthStatus>
+  status(profileID: string, opts?: { force?: boolean }): Promise<{ signedIn: boolean; message: string; accountEmail?: string }>
   invalidate(profileID?: string): void
   login(profileID: string): Promise<{ ok: boolean; message: string; manualCommand?: string }>
 }
