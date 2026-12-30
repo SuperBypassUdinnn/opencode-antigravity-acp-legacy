@@ -22,7 +22,7 @@ import type {
   SessionStore,
 } from "./ports"
 import { sessionKeyId } from "./ports"
-import type { AcpUpdate } from "./types"
+import type { AcpModelInfo, AcpUpdate } from "./types"
 import { contentFingerprint, legacyContentFingerprint, TOOL_CALL_TAG, TOOL_RESULT_TAG, type GeminiContent } from "./session-map"
 import type { AcpNotice } from "./dialect"
 import { AcpConnection, type SpawnAcpProcess } from "./connection"
@@ -176,6 +176,7 @@ function buildRuntime(
     permission: PermissionGateway
     forms: FormGateway
     onNotice?: (notice: AcpNotice) => void
+    onAvailableModels?: (models: readonly AcpModelInfo[]) => void
     verifiedWindowStore: { read(modelId: string): Promise<{ used: number; size: number } | undefined>; write(modelId: string, window: { used: number; size: number }): Promise<void> }
     auxiliaryTools?: { prepare(input: { conn: unknown; sessionId: string; profile: unknown }): Promise<void> } | undefined
     auxGeminiDir?: string
@@ -212,6 +213,7 @@ function buildRuntime(
     },
     onDiagnostic: overrides.onDiagnostic,
     onNotice: overrides.onNotice,
+    onAvailableModels: overrides.onAvailableModels,
     verifiedWindowStore: overrides.verifiedWindowStore,
     auxiliaryTools: overrides.auxiliaryTools,
     auxGeminiDir: overrides.auxGeminiDir,
@@ -5977,6 +5979,122 @@ describe("Batch A Task 4: cold-start loadSession retry, driftResync commit, and 
       forkSpy.mockRestore()
       setModelSpy.mockRestore()
       loadSpy.mockRestore()
+      promptSpy.mockRestore()
+    }
+  })
+})
+
+describe("AcpRuntime onAvailableModels (Batch B Task 2)", () => {
+  it("invokes onAvailableModels for non-empty availableModels on session/new, session/load, and session/fork", async () => {
+    const observed: Array<readonly AcpModelInfo[]> = []
+    const modelsNew: AcpModelInfo[] = [{ modelId: "gemini-helium-high", name: "Gemini Helium (High)" }]
+    const modelsLoad: AcpModelInfo[] = [{ modelId: "gemini-4-hydrogen-medium", name: "Gemini 4 Hydrogen (Medium)" }]
+    const modelsFork: AcpModelInfo[] = [{ modelId: "gemini-helium-low", name: "Gemini Helium (Low)" }]
+
+    const newSpy = vi.spyOn(AcpConnection.prototype, "newSession").mockResolvedValue({
+      sessionId: "00000000-0000-0000-0000-000000000101",
+      models: { currentModelId: "gemini-helium-high", availableModels: modelsNew },
+    })
+    const loadSpy = vi.spyOn(AcpConnection.prototype, "loadSession").mockResolvedValue({
+      sessionId: "00000000-0000-0000-0000-000000000101",
+      models: { currentModelId: "gemini-4-hydrogen-medium", availableModels: modelsLoad },
+    })
+    const forkSpy = vi.spyOn(AcpConnection.prototype, "forkSession").mockResolvedValue({
+      sessionId: "00000000-0000-0000-0000-000000000102",
+      models: { currentModelId: "gemini-helium-low", availableModels: modelsFork },
+    })
+    const setModelSpy = vi.spyOn(AcpConnection.prototype, "setModel").mockResolvedValue()
+    const promptSpy = vi.spyOn(AcpConnection.prototype, "prompt").mockResolvedValue({ stopReason: "end_turn" })
+
+    const stored = new Map<string, AcpSessionRecord>()
+    const store: SessionStore = {
+      load: vi.fn().mockImplementation(async (keyID: string) => stored.get(keyID)),
+      save: vi.fn().mockImplementation(async (record: AcpSessionRecord) => {
+        stored.set(record.keyID, record)
+      }),
+      remove: vi.fn().mockImplementation(async (keyID: string) => {
+        stored.delete(keyID)
+      }),
+    }
+    const { spawnProcess } = spawnRecorder()
+    const runtime = buildRuntime(createFakeAgy("pong"), {
+      store,
+      spawnProcess,
+      config: { revertCheckpoints: 2 },
+      onAvailableModels: (models) => {
+        observed.push(models)
+      },
+    })
+    const sink = { onUpdate: (_update: AcpUpdate): void => {} }
+    try {
+      // session/new
+      await (await runtime.startTurn({ key, modelId: "gemini-helium-high", contents }, sink)).done
+      expect(observed).toEqual([modelsNew])
+
+      // session/fork (proactive checkpoint fork on turn 2)
+      const secondContents: GeminiContent[] = [
+        ...contents,
+        { role: "model", parts: [{ text: "reply" }] },
+        { role: "user", parts: [{ text: "follow-up" }] },
+      ]
+      await (await runtime.startTurn({ key, modelId: "gemini-helium-high", contents: secondContents }, sink)).done
+      expect(observed).toEqual([modelsNew, modelsFork])
+
+      // session/load on a fresh runtime backed by the same store
+      const runtime2 = buildRuntime(createFakeAgy("pong"), {
+        store,
+        spawnProcess: spawnRecorder().spawnProcess,
+        config: { revertCheckpoints: 2 },
+        onAvailableModels: (models) => {
+          observed.push(models)
+        },
+      })
+      try {
+        await (await runtime2.startTurn({ key, modelId: "gemini-helium-high", contents: secondContents }, sink)).done
+      } finally {
+        await runtime2.dispose()
+      }
+      expect(observed).toEqual([modelsNew, modelsFork, modelsLoad, modelsFork])
+    } finally {
+      await runtime.dispose()
+      newSpy.mockRestore()
+      loadSpy.mockRestore()
+      forkSpy.mockRestore()
+      setModelSpy.mockRestore()
+      promptSpy.mockRestore()
+    }
+  })
+
+  it("ignores empty availableModels and treats onAvailableModels errors as fail-open", async () => {
+    const onAvailableModels = vi.fn(() => {
+      throw new Error("catalog hook boom")
+    })
+    const newSpy = vi.spyOn(AcpConnection.prototype, "newSession")
+      .mockResolvedValueOnce({
+        sessionId: "00000000-0000-0000-0000-000000000201",
+        models: { currentModelId: modelId, availableModels: [] },
+      })
+      .mockResolvedValueOnce({
+        sessionId: "00000000-0000-0000-0000-000000000202",
+        models: {
+          currentModelId: modelId,
+          availableModels: [{ modelId: "gemini-helium-high", name: "Gemini Helium (High)" }],
+        },
+      })
+    const setModelSpy = vi.spyOn(AcpConnection.prototype, "setModel").mockResolvedValue()
+    const promptSpy = vi.spyOn(AcpConnection.prototype, "prompt").mockResolvedValue({ stopReason: "end_turn" })
+    const runtime = buildRuntime(createFakeAgy("pong"), { onAvailableModels })
+    const sink = { onUpdate: (_update: AcpUpdate): void => {} }
+    try {
+      await (await runtime.startTurn({ key: { kind: "primary", openCodeSessionID: "ses_empty" }, modelId, contents }, sink)).done
+      expect(onAvailableModels).not.toHaveBeenCalled()
+
+      await (await runtime.startTurn({ key: { kind: "primary", openCodeSessionID: "ses_throw" }, modelId, contents }, sink)).done
+      expect(onAvailableModels).toHaveBeenCalledTimes(1)
+    } finally {
+      await runtime.dispose()
+      newSpy.mockRestore()
+      setModelSpy.mockRestore()
       promptSpy.mockRestore()
     }
   })

@@ -47,6 +47,7 @@ import { ensureSharedConversationsLink } from "./shared-conversations"
 import type { ProfileInfo } from "./service"
 import type { ProfileHealthStore } from "./health"
 import type { AcpNotice } from "../acp/dialect"
+import type { AcpModelInfo } from "../acp/types"
 
 export interface ProfileStack {
   transport: AcpTransport
@@ -66,6 +67,9 @@ export interface ProfileRuntimeManagerOptions {
   mcp?: McpCatalog
   forms?: FormGateway
   onDiagnostic?: (level: "warn" | "debug", message: string, fields?: Record<string, unknown>) => void
+  // Invoked whenever a profile stack receives non-empty availableModels from
+  // session/new, session/load, or session/fork.
+  onAvailableModels?: (profileID: string, models: readonly AcpModelInfo[]) => void
   // Persistent health store used to bench a profile when its runtime surfaces
   // a TOS, verification, or license notice.
   healthStore?: ProfileHealthStore
@@ -116,6 +120,7 @@ export class ProfileRuntimeManager {
   private readonly mcp: McpCatalog | undefined
   private readonly forms: FormGateway | undefined
   private readonly onDiagnostic: (level: "warn" | "debug", message: string, fields?: Record<string, unknown>) => void
+  private readonly onAvailableModels: ((profileID: string, models: readonly AcpModelInfo[]) => void) | undefined
   private readonly buildProfileRuntimeEnvironment: typeof buildProfileRuntimeEnvironment
   private readonly baseEnv: NodeJS.ProcessEnv
   private readonly blockedVariables: readonly string[]
@@ -140,6 +145,7 @@ export class ProfileRuntimeManager {
     this.mcp = opts.mcp
     this.forms = opts.forms
     this.onDiagnostic = opts.onDiagnostic ?? (() => {})
+    this.onAvailableModels = opts.onAvailableModels
     this.buildProfileRuntimeEnvironment = opts.buildProfileRuntimeEnvironment
     this.baseEnv = opts.baseEnv ?? process.env
     this.blockedVariables = opts.blockedVariables ?? []
@@ -551,6 +557,13 @@ export class ProfileRuntimeManager {
       permission: runtimePermission,
       forms: this.forms,
       onDiagnostic: this.onDiagnostic,
+      ...(this.onAvailableModels !== undefined
+        ? {
+            onAvailableModels: (models: readonly AcpModelInfo[]) => {
+              this.onAvailableModels?.(profile.id, models)
+            },
+          }
+        : {}),
       verifiedWindowStore,
       auxiliaryTools,
       auxGeminiDir,

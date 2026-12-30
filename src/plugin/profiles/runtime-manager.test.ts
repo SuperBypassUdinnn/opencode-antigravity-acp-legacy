@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { tmpdir } from "node:os"
+import type { AcpModelInfo } from "../acp/types"
 import type { AcpTransportConfig } from "../acp/transport"
 import { AcpTransport } from "../acp/transport"
 import type { AcpRuntime } from "../acp/runtime"
@@ -99,6 +100,7 @@ function makeManager(overrides: {
     subagentBridged?: boolean
   }
   onDiagnostic?: (level: "warn" | "debug", message: string, fields?: Record<string, unknown>) => void
+  onAvailableModels?: (profileID: string, models: readonly AcpModelInfo[]) => void
 } = {}): {
   manager: ProfileRuntimeManager
   storage: { get: (key: string) => Promise<unknown>; set: (key: string, value: unknown) => Promise<void>; remove: (key: string) => Promise<void> }
@@ -150,6 +152,7 @@ function makeManager(overrides: {
     buildProfileRuntimeEnvironment,
     ...(overrides.policyEnforcer !== undefined ? { policyEnforcer: overrides.policyEnforcer } : {}),
     onDiagnostic: overrides.onDiagnostic,
+    ...(overrides.onAvailableModels !== undefined ? { onAvailableModels: overrides.onAvailableModels } : {}),
   })
   return {
     manager,
@@ -1122,6 +1125,34 @@ describe("ProfileRuntimeManager shared conversations (Batch A Task 2)", () => {
         await manager.dispose()
       }
     })
+  })
+
+  it("forwards onAvailableModels(profileID, models) from each profile stack runtime", async () => {
+    const observed: Array<{ profileID: string; models: readonly AcpModelInfo[] }> = []
+    const { manager } = makeManager({
+      onAvailableModels: (profileID, models) => {
+        observed.push({ profileID, models })
+      },
+    })
+    const stack = manager.getStack(profile("free-tier", tempProfileHome()))
+    try {
+      const handle = await stack.runtime.startTurn(
+        {
+          key: { kind: "primary", openCodeSessionID: "ses_models_obs" },
+          modelId: "gemini-4-neon-high",
+          contents: [{ role: "user", parts: [{ text: "hello" }] }],
+        },
+        { onUpdate: () => undefined },
+      )
+      await handle.done
+      expect(observed.length).toBeGreaterThanOrEqual(1)
+      expect(observed[0]).toEqual({
+        profileID: "free-tier",
+        models: [{ modelId: "gemini-4-neon-high", name: "Gemini 4 Neon (High)" }],
+      })
+    } finally {
+      await manager.dispose()
+    }
   })
 })
 
