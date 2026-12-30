@@ -17,6 +17,7 @@ const REGISTRY_KEYS = [
   "config_version",
   "profiles",
   "default_profile",
+  "builtin_profile_name",
   "max_profiles",
   "acp_aux_requests",
   "acp_compaction_strategy",
@@ -102,9 +103,9 @@ const schemaPath = new URL("../../../assets/antigravity.schema.json", import.met
 const docsPath = new URL("../../../docs/SETTINGS.md", import.meta.url);
 
 describe("setting registry key count and coverage", () => {
-  it("has exactly 32 verified v2 keys with unique names", () => {
-    expect(SETTINGS).toHaveLength(32);
-    expect(new Set(SETTINGS.map((def) => def.key)).size).toBe(32);
+  it("has exactly 33 verified v2 keys with unique names", () => {
+    expect(SETTINGS).toHaveLength(33);
+    expect(new Set(SETTINGS.map((def) => def.key)).size).toBe(33);
     for (const def of SETTINGS) {
       expect(def.status).toBe("verified");
     }
@@ -159,7 +160,8 @@ describe("setting defaults", () => {
     expect(DEFAULT_CONFIG.acp_compaction_strategy).toBe("in-place");
     expect(DEFAULT_CONFIG).not.toHaveProperty("acp_auto_compact_override");
     expect(DEFAULT_CONFIG.profiles).toEqual({});
-    expect(DEFAULT_CONFIG.default_profile).toBe("default");
+    expect(DEFAULT_CONFIG.default_profile).toBe("system");
+    expect(DEFAULT_CONFIG.builtin_profile_name).toBe("system");
     expect(DEFAULT_CONFIG.max_profiles).toBe(5);
     expect(DEFAULT_CONFIG.config_version).toBe(2);
     // acp_thought_level is unset, not present
@@ -221,6 +223,46 @@ describe("profiles validation", () => {
     expect(() =>
       AntigravityConfigSchema.parse({ profiles: { [maxLen]: { home: "/x" } } }),
     ).not.toThrow();
+  });
+});
+
+describe("builtin_profile_name validation", () => {
+  it("rejects the reserved default profile id", () => {
+    expect(() => AntigravityConfigSchema.parse({ builtin_profile_name: "default" })).toThrow();
+    expect(() =>
+      AntigravityConfigSchema.parse({ default_profile: "default", builtin_profile_name: "default" }),
+    ).toThrow();
+  });
+
+  it("accepts valid built-in profile ids", () => {
+    expect(AntigravityConfigSchema.parse({ builtin_profile_name: "system" }).builtin_profile_name).toBe(
+      "system",
+    );
+    expect(
+      AntigravityConfigSchema.parse({ builtin_profile_name: "my-main" }).builtin_profile_name,
+    ).toBe("my-main");
+    expect(AntigravityConfigSchema.parse({ builtin_profile_name: "a" }).builtin_profile_name).toBe(
+      "a",
+    );
+  });
+
+  it("rejects ids outside the profile id regex", () => {
+    expect(() => AntigravityConfigSchema.parse({ builtin_profile_name: "Bad Id" })).toThrow();
+    expect(() => AntigravityConfigSchema.parse({ builtin_profile_name: "PROFILE" })).toThrow();
+    expect(() => AntigravityConfigSchema.parse({ builtin_profile_name: "has.dot" })).toThrow();
+    const tooLong = "a".repeat(33);
+    expect(() => AntigravityConfigSchema.parse({ builtin_profile_name: tooLong })).toThrow();
+  });
+
+  it("accepts ids at the regex bounds", () => {
+    expect(() => AntigravityConfigSchema.parse({ builtin_profile_name: "a" })).not.toThrow();
+    const maxLen = "a".repeat(32);
+    expect(() => AntigravityConfigSchema.parse({ builtin_profile_name: maxLen })).not.toThrow();
+  });
+
+  it("rejects non-string values", () => {
+    expect(() => AntigravityConfigSchema.parse({ builtin_profile_name: 1 as unknown as string })).toThrow();
+    expect(() => AntigravityConfigSchema.parse({ builtin_profile_name: null as unknown as string })).toThrow();
   });
 });
 
@@ -375,9 +417,11 @@ describe("acp_native_subagent_guard settings", () => {
 });
 
 describe("classification metadata", () => {
-  it("classifies profiles, default_profile, max_profiles as user-only", () => {
-    for (const key of ["profiles", "default_profile", "max_profiles"]) {
+  it("classifies profiles, default_profile, builtin_profile_name, max_profiles as user-only", () => {
+    for (const key of ["profiles", "default_profile", "builtin_profile_name", "max_profiles"]) {
       expect(settingDefinition(key)?.scope).toBe("user");
+      expect(settingDefinition(key)?.channel).toBe("dashboard");
+      expect(settingDefinition(key)?.applies).toBe("dashboard");
     }
   });
   it("marks risky values with concrete risk metadata", () => {

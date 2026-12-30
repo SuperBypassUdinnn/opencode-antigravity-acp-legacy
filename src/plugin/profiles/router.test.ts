@@ -145,7 +145,7 @@ function makeFixture(overrides: {
   mkdirSync(alphaHome, { recursive: true })
   writeFileSync(join(alphaHome, ".opencode-antigravity-acp-owner.json"), JSON.stringify({ version: 1, profileId: "alpha" }), "utf8")
   const alphaInfo = profile("alpha", alphaHome)
-  writeConfig({ ...DEFAULT_CONFIG, profiles: { alpha: { home: alphaHome } } })
+  writeConfig({ ...DEFAULT_CONFIG, default_profile: "default", profiles: { alpha: { home: alphaHome } } })
   return {
     root,
     env,

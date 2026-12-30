@@ -330,14 +330,17 @@ export function loadConfigState(directory: string, env?: NodeJS.ProcessEnv): Loa
   }
 
   // Cross-field profile validation runs after the merge: default_profile must
-  // reference an existing named profile (or the built-in default), and the
-  // named profile count may not exceed max_profiles.
+  // reference an existing named profile (or the built-in profile identified by
+  // builtin_profile_name, or the legacy "default" alias), and the named
+  // profile count may not exceed max_profiles.
   const defaultProfile = configRecord.default_profile as string
+  const builtinProfile = configRecord.builtin_profile_name as string
   const profiles = configRecord.profiles as Record<string, unknown>
   const maxProfiles = configRecord.max_profiles as number
 
   if (
     defaultProfile !== "default" &&
+    defaultProfile !== builtinProfile &&
     !Object.prototype.hasOwnProperty.call(profiles, defaultProfile)
   ) {
     diagnostics.push(
@@ -346,7 +349,7 @@ export function loadConfigState(directory: string, env?: NodeJS.ProcessEnv): Loa
         "warning",
         "user",
         userPath,
-        `default_profile "${defaultProfile}" is not "default" or a defined named profile; the built-in "default" profile is used`,
+        `default_profile "${defaultProfile}" is not the built-in profile "${builtinProfile}", the legacy alias "default", or a defined named profile`,
         "default_profile",
       ),
     )

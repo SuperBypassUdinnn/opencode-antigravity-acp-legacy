@@ -162,6 +162,112 @@ describe("createProfileHealthStore", () => {
   })
 })
 
+describe("renameBench", () => {
+  it("moves a bench record from fromID to toID and deletes the old key", async () => {
+    const { storage, raw } = makeStorage()
+    const store = createProfileHealthStore(storage)
+    await store.bench("pro-old", benchRecord({ message: "old bench" }))
+    await store.bench("pro-other", benchRecord({ message: "other bench" }))
+
+    const migrated = await store.renameBench("pro-old", "pro-new")
+
+    expect(migrated).toBe(true)
+    expect((await store.getBench("pro-new"))?.message).toBe("old bench")
+    expect((await store.getBench("pro-old"))).toBeUndefined()
+    expect((await store.getBench("pro-other"))?.message).toBe("other bench")
+    const stored = JSON.stringify(raw.get("profile/health"))
+    expect(stored).toContain("pro-new")
+    expect(stored).not.toContain("pro-old")
+  })
+
+  it("migrates the legacy default alias via extraFromAliases", async () => {
+    const { storage, raw } = makeStorage()
+    const store = createProfileHealthStore(storage)
+    await store.bench("default", benchRecord({ message: "legacy default bench" }))
+
+    const migrated = await store.renameBench("system", "local-main", ["default"])
+
+    expect(migrated).toBe(true)
+    expect((await store.getBench("local-main"))?.message).toBe("legacy default bench")
+    expect((await store.getBench("default"))).toBeUndefined()
+    expect((await store.getBench("system"))).toBeUndefined()
+  })
+
+  it("prefers fromID when both fromID and an alias have benches and removes the stale alias", async () => {
+    const { storage } = makeStorage()
+    const store = createProfileHealthStore(storage)
+    await store.bench("system", benchRecord({ message: "system bench" }))
+    await store.bench("default", benchRecord({ message: "legacy bench" }))
+
+    const migrated = await store.renameBench("system", "local-main", ["default"])
+
+    expect(migrated).toBe(true)
+    expect((await store.getBench("local-main"))?.message).toBe("system bench")
+    expect((await store.getBench("system"))).toBeUndefined()
+    expect((await store.getBench("default"))).toBeUndefined()
+  })
+
+  it("returns false when neither fromID nor any alias has a bench", async () => {
+    const { storage } = makeStorage()
+    const store = createProfileHealthStore(storage)
+    await store.bench("pro-other", benchRecord({ message: "other bench" }))
+
+    const migrated = await store.renameBench("pro-old", "pro-new", ["default"])
+
+    expect(migrated).toBe(false)
+    expect((await store.getBench("pro-new"))).toBeUndefined()
+    expect((await store.getBench("pro-old"))).toBeUndefined()
+    expect((await store.getBench("pro-other"))?.message).toBe("other bench")
+  })
+
+  it("is a clean no-op when fromID equals toID with no alias match", async () => {
+    const { storage } = makeStorage()
+    const store = createProfileHealthStore(storage)
+    await store.bench("pro-old", benchRecord({ message: "bench" }))
+
+    const migrated = await store.renameBench("pro-old", "pro-old")
+
+    expect(migrated).toBe(false)
+    expect((await store.getBench("pro-old"))?.message).toBe("bench")
+  })
+
+  it("migrates an alias bench even when fromID equals toID", async () => {
+    const { storage } = makeStorage()
+    const store = createProfileHealthStore(storage)
+    await store.bench("default", benchRecord({ message: "legacy bench" }))
+
+    const migrated = await store.renameBench("system", "system", ["default"])
+
+    expect(migrated).toBe(true)
+    expect((await store.getBench("system"))?.message).toBe("legacy bench")
+    expect((await store.getBench("default"))).toBeUndefined()
+  })
+
+  it("keeps fromID and removes stale alias when fromID equals toID and both exist", async () => {
+    const { storage } = makeStorage()
+    const store = createProfileHealthStore(storage)
+    await store.bench("system", benchRecord({ message: "system bench" }))
+    await store.bench("default", benchRecord({ message: "legacy bench" }))
+
+    const migrated = await store.renameBench("system", "system", ["default"])
+
+    expect(migrated).toBe(true)
+    expect((await store.getBench("system"))?.message).toBe("system bench")
+    expect((await store.getBench("default"))).toBeUndefined()
+  })
+
+  it("persists renamed benches across store instances", async () => {
+    const { storage } = makeStorage()
+    await createProfileHealthStore(storage).bench("pro-old", benchRecord({ message: "bench" }))
+    const second = createProfileHealthStore(storage)
+    const migrated = await second.renameBench("pro-old", "pro-new")
+
+    expect(migrated).toBe(true)
+    expect((await second.getBench("pro-new"))?.message).toBe("bench")
+    expect((await second.getBench("pro-old"))).toBeUndefined()
+  })
+})
+
 describe("ProfileHealthService.retryAfterReview", () => {
   it("clears shared primary records for sessions still bound to the benched profile and preserves rebound sessions", async () => {
     const { storage, raw } = makeStorage()

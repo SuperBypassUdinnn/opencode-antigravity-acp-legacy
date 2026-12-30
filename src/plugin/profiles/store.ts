@@ -19,6 +19,11 @@ export interface SessionProfileStore {
   remove(sessionID: string): Promise<void>
   bindings(): Promise<Record<string, string>>
   removeProfileBindings(profileID: string): Promise<string[]>
+  renameProfileBindings(
+    fromID: string,
+    toID: string,
+    extraFromAliases?: readonly string[],
+  ): Promise<string[]>
 }
 
 const BINDINGS_KEY = "profile/session-bindings"
@@ -109,6 +114,28 @@ export function createSessionProfileStore(storage: OpencodeStorage): SessionProf
         }
         await writeBindings(bindings)
         return cleared
+      })
+    },
+
+    async renameProfileBindings(
+      fromID: string,
+      toID: string,
+      extraFromAliases: readonly string[] = [],
+    ): Promise<string[]> {
+      return serialize(async () => {
+        const bindings = await readBindings()
+        const sources = new Set([fromID, ...extraFromAliases])
+        const updated: string[] = []
+        for (const [sessionID, boundProfile] of Object.entries(bindings)) {
+          if (sources.has(boundProfile) && boundProfile !== toID) {
+            bindings[sessionID] = toID
+            updated.push(sessionID)
+          }
+        }
+        if (updated.length > 0) {
+          await writeBindings(bindings)
+        }
+        return updated
       })
     },
   }

@@ -2,8 +2,8 @@
 // Data & Logic Flow: vitest suites create temp roots and PluginPaths, call the home functions, and assert plugin/user ownership, error codes, marker files, and mode 0700.
 // Key Components: prepareNamedProfileHome, validateCustomHome, inspectProfileOwnership, removeProfileHome, PreparedProfileHome
 
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { basename, dirname, join } from "node:path";
 import { tmpdir } from "node:os";
 import { afterEach, describe, expect, it } from "vitest";
 
@@ -12,6 +12,7 @@ import {
   inspectProfileOwnership,
   prepareNamedProfileHome,
   removeProfileHome,
+  updateOwnerMarkerProfileId,
   type PreparedProfileHome,
   type PrepareProfileHomeResult,
 } from "./home";
@@ -51,7 +52,7 @@ function expectHomeError(result: PrepareProfileHomeResult, code: string): void {
 }
 
 describe("prepareNamedProfileHome", () => {
-  it("creates a plugin-owned managed home with mode 0700 and an owner marker", async () => {
+  it("creates a plugin-owned managed home under a UUID storage dir with a v2 owner marker", async () => {
     const root = makeRoot();
     const paths = makePaths(join(root, "state"));
     const realHome = join(root, "real-home");
@@ -69,17 +70,29 @@ describe("prepareNamedProfileHome", () => {
       throw new Error(`expected ok, got ${result.code}: ${result.message}`);
     }
 
-    const home = join(paths.profilesDir, "alpha", "home");
-    expect(result.value.home).toBe(home);
     expect(result.value.ownership).toBe("plugin");
     expect(result.value.created).toBe(true);
-    expect((statSync(home).mode & 0o777)).toBe(0o700);
+    expect((statSync(result.value.home).mode & 0o777)).toBe(0o700);
 
-    const marker = JSON.parse(readFileSync(join(home, ".opencode-antigravity-acp-owner.json"), "utf8"));
-    expect(marker).toEqual({ version: 1, profileId: "alpha" });
+    // The storage directory is a stable UUID decoupled from the mutable profile id.
+    const storageDir = dirname(result.value.home);
+    const storageId = basename(storageDir);
+    expect(storageId).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/);
+    expect(storageId).not.toBe("alpha");
+    expect(result.value.home).toBe(join(paths.profilesDir, storageId, "home"));
+
+    const marker = JSON.parse(
+      readFileSync(join(result.value.home, ".opencode-antigravity-acp-owner.json"), "utf8"),
+    );
+    expect(marker.version).toBe(2);
+    expect(marker.storageId).toBe(storageId);
+    expect(marker.profileId).toBe("alpha");
+    expect(
+      (statSync(join(result.value.home, ".opencode-antigravity-acp-owner.json")).mode & 0o777),
+    ).toBe(0o600);
   });
 
-  it("does not recreate an existing managed home", async () => {
+  it("allocates a fresh UUID storage dir on each managed-home preparation", async () => {
     const root = makeRoot();
     const paths = makePaths(join(root, "state"));
     const realHome = join(root, "real-home");
@@ -103,9 +116,14 @@ describe("prepareNamedProfileHome", () => {
     });
     if (!second.ok) throw new Error(`unexpected ${second.code}: ${second.message}`);
 
-    expect(second.value.created).toBe(false);
+    const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+    expect(first.value.created).toBe(true);
+    expect(first.value.ownership).toBe("plugin");
+    expect(basename(dirname(first.value.home))).toMatch(uuid);
+    expect(second.value.created).toBe(true);
     expect(second.value.ownership).toBe("plugin");
-    expect(second.value.home).toBe(first.value.home);
+    expect(basename(dirname(second.value.home))).toMatch(uuid);
+    expect(second.value.home).not.toBe(first.value.home);
   });
 
   it("rejects the filesystem root", async () => {
@@ -274,6 +292,204 @@ describe("prepareNamedProfileHome", () => {
     expect(result.value.created).toBe(true);
     expect(existsSync(customHome)).toBe(true);
     expect(existsSync(join(customHome, ".opencode-antigravity-acp-owner.json"))).toBe(false);
+  });
+});
+
+describe("prepareNamedProfileHome ownership recognition", () => {
+  it("reports plugin ownership for a managed home created with a v2 marker", async () => {
+    const root = makeRoot();
+    const paths = makePaths(join(root, "state"));
+    const realHome = join(root, "real-home");
+    mkdirSync(realHome, { recursive: true });
+
+    const result = await prepareNamedProfileHome({
+      profileID: "alpha",
+      configuredHome: undefined,
+      paths,
+      realHome,
+      existingProfiles: {},
+    });
+    if (!result.ok) throw new Error(`unexpected ${result.code}: ${result.message}`);
+
+    expect(await inspectProfileOwnership(result.value.home, "alpha")).toBe("plugin");
+    expect(await inspectProfileOwnership(result.value.home, "beta")).toBe("user");
+    expect((statSync(dirname(result.value.home)).mode & 0o777)).toBe(0o700);
+    expect((statSync(result.value.home).mode & 0o777)).toBe(0o700);
+  });
+
+  it("recognizes legacy v1 markers as plugin ownership without moving directories", async () => {
+    const root = makeRoot();
+    const home = join(root, "managed");
+    mkdirSync(home, { recursive: true });
+    writeFileSync(
+      join(home, ".opencode-antigravity-acp-owner.json"),
+      JSON.stringify({ version: 1, profileId: "alpha" }),
+      "utf8",
+    );
+
+    expect(await inspectProfileOwnership(home, "alpha")).toBe("plugin");
+    expect(await removeProfileHome(home, "alpha")).toBe("removed");
+    expect(existsSync(home)).toBe(false);
+  });
+
+  it("recognizes v2 markers as plugin ownership and removes v2-marked homes", async () => {
+    const root = makeRoot();
+    const home = join(root, "managed");
+    mkdirSync(home, { recursive: true });
+    const storageId = "11111111-1111-1111-1111-111111111111";
+    writeFileSync(
+      join(home, ".opencode-antigravity-acp-owner.json"),
+      JSON.stringify({ version: 2, storageId, profileId: "alpha" }),
+      "utf8",
+    );
+
+    expect(await inspectProfileOwnership(home, "alpha")).toBe("plugin");
+    expect(await removeProfileHome(home, "alpha")).toBe("removed");
+    expect(existsSync(home)).toBe(false);
+  });
+
+  it("rejects a v2 marker missing storageId or with an empty storageId", async () => {
+    const root = makeRoot();
+    const missingStorageHome = join(root, "missing-storage");
+    const emptyStorageHome = join(root, "empty-storage");
+    mkdirSync(missingStorageHome, { recursive: true });
+    mkdirSync(emptyStorageHome, { recursive: true });
+    writeFileSync(
+      join(missingStorageHome, ".opencode-antigravity-acp-owner.json"),
+      JSON.stringify({ version: 2, profileId: "alpha" }),
+      "utf8",
+    );
+    writeFileSync(
+      join(emptyStorageHome, ".opencode-antigravity-acp-owner.json"),
+      JSON.stringify({ version: 2, storageId: "", profileId: "alpha" }),
+      "utf8",
+    );
+
+    expect(await inspectProfileOwnership(missingStorageHome, "alpha")).toBe("user");
+    expect(await inspectProfileOwnership(emptyStorageHome, "alpha")).toBe("user");
+    expect(() => updateOwnerMarkerProfileId(missingStorageHome, "alpha", "beta")).toThrow(
+      /ERR_OWNER_MARKER_MISSING/,
+    );
+    expect(() => updateOwnerMarkerProfileId(emptyStorageHome, "alpha", "beta")).toThrow(
+      /ERR_OWNER_MARKER_MISSING/,
+    );
+  });
+});
+
+describe("updateOwnerMarkerProfileId", () => {
+  it("updates a v2 marker profile id atomically, preserving version, storage id, and directory path", async () => {
+    const root = makeRoot();
+    const home = join(root, "managed");
+    mkdirSync(home, { recursive: true });
+    const storageId = "11111111-1111-1111-1111-111111111111";
+    writeFileSync(
+      join(home, ".opencode-antigravity-acp-owner.json"),
+      JSON.stringify({ version: 2, storageId, profileId: "alpha" }),
+      "utf8",
+    );
+    chmodSync(join(home, ".opencode-antigravity-acp-owner.json"), 0o600);
+
+    updateOwnerMarkerProfileId(home, "alpha", "beta");
+
+    const marker = JSON.parse(
+      readFileSync(join(home, ".opencode-antigravity-acp-owner.json"), "utf8"),
+    );
+    expect(marker).toEqual({ version: 2, storageId, profileId: "beta" });
+    expect((statSync(join(home, ".opencode-antigravity-acp-owner.json")).mode & 0o777)).toBe(0o600);
+    expect(await inspectProfileOwnership(home, "beta")).toBe("plugin");
+    expect(await inspectProfileOwnership(home, "alpha")).toBe("user");
+    expect(existsSync(home)).toBe(true);
+  });
+
+  it("updates a v1 marker profile id preserving version 1 with no storage id", async () => {
+    const root = makeRoot();
+    const home = join(root, "managed");
+    mkdirSync(home, { recursive: true });
+    writeFileSync(
+      join(home, ".opencode-antigravity-acp-owner.json"),
+      JSON.stringify({ version: 1, profileId: "alpha" }),
+      "utf8",
+    );
+
+    updateOwnerMarkerProfileId(home, "alpha", "beta");
+
+    const marker = JSON.parse(
+      readFileSync(join(home, ".opencode-antigravity-acp-owner.json"), "utf8"),
+    );
+    expect(marker).toEqual({ version: 1, profileId: "beta" });
+    expect(await inspectProfileOwnership(home, "beta")).toBe("plugin");
+  });
+
+  it("renames a prepared managed home end to end so removeProfileHome recognizes the new id", async () => {
+    const root = makeRoot();
+    const paths = makePaths(join(root, "state"));
+    const realHome = join(root, "real-home");
+    mkdirSync(realHome, { recursive: true });
+
+    const result = await prepareNamedProfileHome({
+      profileID: "alpha",
+      configuredHome: undefined,
+      paths,
+      realHome,
+      existingProfiles: {},
+    });
+    if (!result.ok) throw new Error(`unexpected ${result.code}: ${result.message}`);
+
+    updateOwnerMarkerProfileId(result.value.home, "alpha", "beta");
+
+    expect(await inspectProfileOwnership(result.value.home, "beta")).toBe("plugin");
+    expect(await inspectProfileOwnership(result.value.home, "alpha")).toBe("user");
+    expect(await removeProfileHome(result.value.home, "beta")).toBe("removed");
+    expect(existsSync(result.value.home)).toBe(false);
+  });
+
+  it("throws and leaves the directory untouched when there is no plugin marker", async () => {
+    const root = makeRoot();
+    const home = join(root, "custom");
+    mkdirSync(home, { recursive: true });
+
+    expect(() => updateOwnerMarkerProfileId(home, "alpha", "beta")).toThrow(/ERR_OWNER_MARKER_MISSING.*no plugin owner marker/i);
+    expect(existsSync(join(home, ".opencode-antigravity-acp-owner.json"))).toBe(false);
+    expect(existsSync(home)).toBe(true);
+  });
+
+  it("throws when the marker profile id does not match the old id", async () => {
+    const root = makeRoot();
+    const home = join(root, "managed");
+    mkdirSync(home, { recursive: true });
+    writeFileSync(
+      join(home, ".opencode-antigravity-acp-owner.json"),
+      JSON.stringify({
+        version: 2,
+        storageId: "22222222-2222-2222-2222-222222222222",
+        profileId: "alpha",
+      }),
+      "utf8",
+    );
+
+    expect(() => updateOwnerMarkerProfileId(home, "gamma", "beta")).toThrow(/ERR_OWNER_MARKER_MISMATCH.*is for profile "alpha", not "gamma"/);
+    const marker = JSON.parse(
+      readFileSync(join(home, ".opencode-antigravity-acp-owner.json"), "utf8"),
+    );
+    expect(marker.profileId).toBe("alpha");
+  });
+
+  it("throws ERR_OWNER_MARKER_VERSION for an unknown marker version", async () => {
+    const root = makeRoot();
+    const home = join(root, "managed");
+    mkdirSync(home, { recursive: true });
+    writeFileSync(
+      join(home, ".opencode-antigravity-acp-owner.json"),
+      JSON.stringify({ version: 99, profileId: "alpha" }),
+      "utf8",
+    );
+
+    expect(() => updateOwnerMarkerProfileId(home, "alpha", "beta")).toThrow(/ERR_OWNER_MARKER_VERSION/);
+  });
+
+  it("throws for a missing home path", async () => {
+    const root = makeRoot();
+    expect(() => updateOwnerMarkerProfileId(join(root, "missing"), "alpha", "beta")).toThrow(/ERR_OWNER_MARKER_MISSING/);
   });
 });
 

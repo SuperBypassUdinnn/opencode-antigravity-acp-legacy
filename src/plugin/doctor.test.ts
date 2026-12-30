@@ -133,6 +133,7 @@ describe("collectDoctorReport coverage", () => {
     mkdirSync(configDir, { recursive: true })
     writeJson(join(configDir, "antigravity.json"), {
       debug: true,
+      default_profile: "default",
       acp_tool_narration: "full",
       profiles: { benched: { home: join(home, "profiles", "benched", "home") } },
     })

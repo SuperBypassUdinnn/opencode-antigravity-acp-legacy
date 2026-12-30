@@ -2,8 +2,8 @@
 // Data & Logic Flow: vitest suites build a fixture with loadConfigState/writeUserConfig stubs and assert profile lifecycle behavior, id validation, max_profiles limits, stale binding removal, and home ownership.
 // Key Components: ProfileService, ProfileServiceDeps, ProfileInfo, createFixture
 
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { basename, dirname, join } from "node:path";
 import { tmpdir } from "node:os";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
@@ -89,8 +89,28 @@ function createFixture(): Fixture {
     new ProfileService({
       paths,
       realHome,
-      loadState: (directory: string) => loadConfigState(directory, env),
-      writeUserConfig: (input) => writeUserConfig({ ...input, directory: configDir, env }),
+      loadState: (directory: string) => {
+        const loaded = loadConfigState(directory, env);
+        // Until Task 6 updates ProfileService to read builtin_profile_name ("system"),
+        // pin the schema-defaulted value to the legacy built-in "default".
+        if (loaded.provenance.default_profile === "default") {
+          return {
+            ...loaded,
+            config: { ...loaded.config, default_profile: "default" },
+          };
+        }
+        return loaded;
+      },
+      writeUserConfig: (input) =>
+        writeUserConfig({
+          ...input,
+          directory: configDir,
+          env,
+          updates:
+            existsSync(configPath) || Object.prototype.hasOwnProperty.call(input.updates, "default_profile")
+              ? input.updates
+              : { default_profile: "default", ...input.updates },
+        }),
       sessionBindings,
       activity,
       onDiagnostic: (message: string) => {
@@ -138,6 +158,7 @@ describe("ProfileService.list", () => {
 
     f.writeConfig({
       ...DEFAULT_CONFIG,
+      default_profile: "default",
       profiles: {
         alpha: { home: alphaHome },
         beta: { home: betaHome },
@@ -156,28 +177,35 @@ describe("ProfileService.list", () => {
 });
 
 describe("ProfileService.create", () => {
-  it("creates a managed plugin-owned home and writes profiles.<id>.home to the user config only", async () => {
+  it("creates a managed plugin-owned home under a UUID storage dir with a v2 owner marker", async () => {
     const f = createFixture();
     const service = f.newService();
-    const alphaHome = join(f.paths.profilesDir, "alpha", "home");
 
     const info = await service.create({ id: "alpha" });
 
-    expect(info).toEqual({
+    const storageId = basename(dirname(info.home));
+    expect(storageId).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/);
+    expect(storageId).not.toBe("alpha");
+    expect(info.home).toBe(join(f.paths.profilesDir, storageId, "home"));
+
+    expect(info).toMatchObject({
       id: "alpha",
-      home: alphaHome,
       builtin: false,
       ownership: "plugin",
       currentDefault: false,
     });
-    expect(existsSync(alphaHome)).toBe(true);
-    expect(
-      JSON.parse(readFileSync(join(alphaHome, ".opencode-antigravity-acp-owner.json"), "utf8")),
-    ).toEqual({ version: 1, profileId: "alpha" });
+    expect(existsSync(info.home)).toBe(true);
+    expect((statSync(info.home).mode & 0o777)).toBe(0o700);
+
+    const marker = JSON.parse(readFileSync(join(info.home, ".opencode-antigravity-acp-owner.json"), "utf8"));
+    expect(marker.version).toBe(2);
+    expect(marker.storageId).toBe(storageId);
+    expect(marker.profileId).toBe("alpha");
+    expect((statSync(join(info.home, ".opencode-antigravity-acp-owner.json")).mode & 0o777)).toBe(0o600);
 
     const config = readConfigFile(f.paths.userConfigPath);
     expect(config.config_version).toBe(2);
-    expect(config.profiles).toEqual({ alpha: { home: alphaHome } });
+    expect(config.profiles).toEqual({ alpha: { home: info.home } });
     expect(config.default_profile).toBe("default");
   });
 
@@ -321,7 +349,7 @@ describe("ProfileService.resolveForSession", () => {
     await service.bindSession("session-1", "alpha");
     expect(await f.sessionBindings.bindings()).toEqual({ "session-1": "alpha" });
 
-    f.writeConfig({ ...DEFAULT_CONFIG });
+    f.writeConfig({ ...DEFAULT_CONFIG, default_profile: "default" });
 
     const info = await service.resolveForSession("session-1");
     expect(info.id).toBe("default");
@@ -423,7 +451,7 @@ describe("ProfileService.resolveForSession", () => {
 
     // Remove alpha from config so parent's binding is stale/deleted.
     const betaHome = (await service.list()).find((p) => p.id === "beta")!.home;
-    f.writeConfig({ ...DEFAULT_CONFIG, profiles: { beta: { home: betaHome } } });
+    f.writeConfig({ ...DEFAULT_CONFIG, default_profile: "default", profiles: { beta: { home: betaHome } } });
 
     const info = await service.resolveForSession("child");
 

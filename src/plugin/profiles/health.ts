@@ -39,6 +39,11 @@ export interface ProfileHealthStore {
     record: Omit<BenchRecord, "recordedAt"> & { recordedAt?: string },
   ): Promise<BenchRecord>
   clearBench(profileID: string): Promise<void>
+  renameBench(
+    fromID: string,
+    toID: string,
+    extraFromAliases?: readonly string[],
+  ): Promise<boolean>
 }
 
 const HEALTH_KEY = "profile/health"
@@ -118,6 +123,59 @@ export function createProfileHealthStore(storage: OpencodeStorage): ProfileHealt
         const benches = await readBenches()
         delete benches[profileID]
         await writeBenches(benches)
+      })
+    },
+
+    async renameBench(
+      fromID: string,
+      toID: string,
+      extraFromAliases: readonly string[] = [],
+    ): Promise<boolean> {
+      return serialize(async () => {
+        const benches = await readBenches()
+        const candidateKeys = [fromID, ...extraFromAliases]
+
+        // Prefer fromID when both it and an alias carry a bench record.
+        let sourceKey: string | undefined
+        for (const key of candidateKeys) {
+          if (Object.prototype.hasOwnProperty.call(benches, key)) {
+            sourceKey = key
+            break
+          }
+        }
+        if (sourceKey === undefined) {
+          return false
+        }
+
+        if (sourceKey === toID) {
+          let removedStale = false
+          for (const key of candidateKeys) {
+            if (key !== toID && Object.prototype.hasOwnProperty.call(benches, key)) {
+              delete benches[key]
+              removedStale = true
+            }
+          }
+          if (!removedStale) {
+            return false
+          }
+          await writeBenches(benches)
+          return true
+        }
+
+        const record = benches[sourceKey]
+        if (record === undefined) {
+          return false
+        }
+        for (const key of candidateKeys) {
+          if (key !== toID && Object.prototype.hasOwnProperty.call(benches, key)) {
+            delete benches[key]
+          }
+        }
+        // Migrating an active bench takes precedence over any orphaned entry at
+        // toID so renaming a benched profile never silently clears its bench.
+        benches[toID] = { ...record }
+        await writeBenches(benches)
+        return true
       })
     },
   }
