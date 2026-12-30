@@ -171,7 +171,7 @@ describe("quotaRows", () => {
       "  5h: 100.00% remaining, resets 24 Dec 09:44 (ready)",
       "Claude and GPT models",
       "  1w: 50.00% remaining, resets 27 Dec 01:36 (1d 8h 42m)",
-      "  5h: 100.00% remaining, reset time unknown",
+      "  5h: 100.00% remaining, timer not started",
     ])
   })
 
@@ -183,6 +183,20 @@ describe("quotaRows", () => {
   it("falls back to the bucket label as tier and marks unknown percents", () => {
     expect(quotaRows([{ label: "6-hour", remainingPercent: undefined, resetsAt: undefined }])).toEqual([
       "  6-hour: unknown remaining, reset time unknown",
+    ])
+  })
+
+  it("reports timer not started for full buckets with empty or missing reset time and unknown for partial ones", () => {
+    expect(
+      quotaRows([
+        { label: "5h", window: "5h", remainingPercent: 100, resetsAt: "" },
+        { label: "5h", window: "5h", remainingPercent: 80, resetsAt: "" },
+        { label: "5h", window: "5h", remainingPercent: 80 },
+      ]),
+    ).toEqual([
+      "  5h: 100.00% remaining, timer not started",
+      "  5h: 80.00% remaining, reset time unknown",
+      "  5h: 80.00% remaining, reset time unknown",
     ])
   })
 

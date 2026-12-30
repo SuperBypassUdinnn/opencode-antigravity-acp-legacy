@@ -123,10 +123,12 @@ export function quotaRows(
     }
     const tier = bucket.window === "weekly" ? "1w" : bucket.window === "5h" ? "5h" : bucket.label
     const remaining = bucket.remainingPercent === undefined ? "unknown" : `${bucket.remainingPercent.toFixed(2)}%`
-    const reset =
-      bucket.resetsAt === undefined
-        ? "reset time unknown"
-        : `${formatResetStamp(bucket.resetsAt, opts)}${opts.now !== undefined ? formatResetCountdown(bucket.resetsAt, opts.now) : ""}`
+    const missingReset = bucket.resetsAt === undefined || bucket.resetsAt === ""
+    const reset = missingReset
+      ? bucket.remainingPercent === 100
+        ? "timer not started"
+        : "reset time unknown"
+      : `${formatResetStamp(bucket.resetsAt, opts)}${opts.now !== undefined ? formatResetCountdown(bucket.resetsAt, opts.now) : ""}`
     rows.push(`  ${tier}: ${remaining} remaining, ${reset}`)
   }
   return rows
