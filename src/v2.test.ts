@@ -530,6 +530,23 @@ describe("AntigravityV2Plugin ACP-only setup", () => {
     }
   })
 
+  it("omits the JSONL edit attribution writer when the host exposes the tool-part capability", async () => {
+    state.sessionToolPart = { start: vi.fn(async () => true), complete: vi.fn(async () => true), fail: vi.fn(async () => true) }
+    await host()
+    const transport = vi.mocked(ProfileRuntimeManager).mock.calls[0]?.[0] as {
+      transportConfig?: { editAttribution?: unknown }
+    }
+    expect(transport?.transportConfig?.editAttribution).toBeUndefined()
+  })
+
+  it("enables the JSONL edit attribution writer on stock OpenCode hosts without toolPart API", async () => {
+    await host()
+    const transport = vi.mocked(ProfileRuntimeManager).mock.calls[0]?.[0] as {
+      transportConfig?: { editAttribution?: unknown }
+    }
+    expect(transport?.transportConfig?.editAttribution).toBeDefined()
+  })
+
   it("keeps model catalog loading lazy and registers no native hooks", async () => {
     state.sessionToolPart = { start: vi.fn(async () => true), complete: vi.fn(async () => true), fail: vi.fn(async () => true) }
     const adapter = await host()

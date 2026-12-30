@@ -203,6 +203,19 @@ describe("mapToolForDisplay", () => {
     expect(mapToolForDisplay("replace_file_content")).toEqual(mapToolForDisplay("edit_file"))
   })
 
+  it("maps multi_replace_file_content to the native edit spec with diff extraction", () => {
+    const edit = {
+      name: "edit",
+      inputFields: [
+        { key: "path", aliases: ["Path"] },
+        { key: "old_str", aliases: ["OldStr", "oldText"] },
+        { key: "new_str", aliases: ["NewStr", "newText"] },
+      ],
+      diff: true,
+    }
+    expect(mapToolForDisplay("multi_replace_file_content")).toEqual(edit)
+  })
+
   it("keeps agy-specific tools under their own names with only safe redacted fields", () => {
     expect(mapToolForDisplay("manage_task")).toEqual({
       name: "manage_task",

@@ -307,10 +307,10 @@ export const AntigravityV2Plugin = Plugin.define({
     // hooks and the attribution plugins see nothing. The plugin observes the
     // tool_call notifications instead and records path-only, per-session
     // observations under the plugin state dir for the attribution layer.
-    const editAttribution = createOpencodeEditAttributionWriter({
-      stateDir: paths.stateDir,
-      onDiagnostic,
-    })
+    const editAttribution =
+      toolPartAPI === undefined
+        ? createOpencodeEditAttributionWriter({ stateDir: paths.stateDir, onDiagnostic })
+        : undefined
     // Shadow external child sessions for agy subagents (option 3b): agy runs
     // subagents inside its own conversations, invisible to OpenCode's session
     // tree. The bridge mirrors invoke_subagent tool calls into read-only

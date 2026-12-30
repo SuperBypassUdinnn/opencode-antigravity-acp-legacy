@@ -192,6 +192,7 @@ const AGY_TO_NATIVE: Record<string, NativeToolSpec> = {
   // Edit family: diffs extracted from content blocks
   edit_file: editSpec,
   replace_file_content: editSpec,
+  multi_replace_file_content: editSpec,
   str_replace_editor: editSpec,
   edit: editSpec,
   // Grep family
