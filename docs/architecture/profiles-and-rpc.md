@@ -17,7 +17,7 @@ The built-in profile ID comes from `builtin_profile_name` (user-only config key,
 - Eligible: built-in profile when `acp_mcp_scope === "managed"`, and named profiles when `acp_gemini_dir` is empty.
 - Ineligible (never modified): `acp_mcp_scope === "isolated"`, `acp_mcp_scope === "inherit"`, and explicit non-empty `acp_gemini_dir`. Standalone `agy` CLI sessions under `~/.gemini/antigravity-cli/conversations/` are never touched.
 
-Existing real `conversations/` directories migrate regular files (`.db`, `-wal`, `-shm`) via `renameSync` (with `copyFileSync` + `unlinkSync` fallback on `EXDEV`); destination collisions move to `<geminiRoot>/antigravity-cli/conversations.conflict-backup/<entry>` without overwriting. Foreign symlinks are preserved fail-open with a `"warn"` diagnostic. Per-profile OAuth tokens (`antigravity-oauth-token-unified`), `conversation_summaries.db`, `aux/settings.json`, and plugin hook bundles remain isolated under each profile's `<geminiRoot>/antigravity-cli/`.
+Existing real `conversations/` directories migrate regular files (`.db`, `-wal`, `-shm`) via atomic `linkSync` + `unlinkSync` (with `copyFileSync` using `COPYFILE_EXCL` + `unlinkSync` fallback on `EXDEV`, `EPERM`, `ENOTSUP`, or `ENOSYS`); destination collisions fail with `EEXIST` without overwriting and move to `<geminiRoot>/antigravity-cli/conversations.conflict-backup/<entry>`. Foreign symlinks are preserved fail-open with a `"warn"` diagnostic. Per-profile OAuth tokens (`antigravity-oauth-token-unified`), `conversation_summaries.db`, `aux/settings.json`, and plugin hook bundles remain isolated under each profile's `<geminiRoot>/antigravity-cli/`.
 
 ## Dotfile linking
 

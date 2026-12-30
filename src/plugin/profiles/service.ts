@@ -65,6 +65,7 @@ export interface ProfileServiceDeps {
   sessionBindings: SessionProfileStore
   healthStore?: ProfileHealthStore
   disposeProfileStack?: (profileID: string) => Promise<void>
+  updateOwnerMarker?: typeof updateOwnerMarkerProfileId
   activity: {
     hasLiveRuntime(profileID: string): boolean
     hasLiveTurn(profileID: string): boolean
@@ -414,12 +415,17 @@ export class ProfileService {
         )
       }
 
-      // Dispose an idle runtime stack before mutating config
-      const hasRuntime =
-        this.deps.activity.hasLiveRuntime(resolvedFromID) ||
-        (isBuiltin && this.deps.activity.hasLiveRuntime(RESERVED_LEGACY_PROFILE_ID))
-      if (hasRuntime) {
+      // Dispose any idle runtime stacks before mutating config (built-in also
+      // disposes a stack still keyed under legacy "default").
+      if (this.deps.activity.hasLiveRuntime(resolvedFromID)) {
         await this.deps.disposeProfileStack?.(resolvedFromID)
+      }
+      if (
+        isBuiltin &&
+        resolvedFromID !== RESERVED_LEGACY_PROFILE_ID &&
+        this.deps.activity.hasLiveRuntime(RESERVED_LEGACY_PROFILE_ID)
+      ) {
+        await this.deps.disposeProfileStack?.(RESERVED_LEGACY_PROFILE_ID)
       }
 
       let updatedSessions: string[] = []
@@ -445,6 +451,7 @@ export class ProfileService {
           throw new Error(`profile "${resolvedFromID}" not found`)
         }
         const home = profileEntry.home
+        const ownership = await inspectProfileOwnership(home, resolvedFromID)
         const rebuilt: Record<string, { home: string }> = {}
         for (const [id, entry] of Object.entries(config.config.profiles)) {
           if (id === resolvedFromID) {
@@ -459,16 +466,31 @@ export class ProfileService {
           updates.default_profile = toID
           nextDefaultProfile = toID
         }
-        await this.deps.writeUserConfig({
-          directory: this.deps.paths.configDir,
-          updates,
-          reason: "settings-save",
-        })
 
-        // Update owner marker when plugin-owned; physical directory is untouched
-        const ownership = await inspectProfileOwnership(home, resolvedFromID)
+        // Update owner marker before writing config so a marker failure never
+        // leaves config renamed; roll back the marker if the config write fails.
+        const updateMarker = this.deps.updateOwnerMarker ?? updateOwnerMarkerProfileId
         if (ownership === "plugin") {
-          updateOwnerMarkerProfileId(home, resolvedFromID, toID)
+          updateMarker(home, resolvedFromID, toID)
+        }
+        try {
+          await this.deps.writeUserConfig({
+            directory: this.deps.paths.configDir,
+            updates,
+            reason: "settings-save",
+          })
+        } catch (err) {
+          if (ownership === "plugin") {
+            try {
+              updateMarker(home, toID, resolvedFromID)
+            } catch (rollbackErr) {
+              this.deps.onDiagnostic?.(
+                `failed to roll back owner marker for "${resolvedFromID}" after rename config write failure: ` +
+                  `${rollbackErr instanceof Error ? rollbackErr.message : String(rollbackErr)}`,
+              )
+            }
+          }
+          throw err
         }
       }
 

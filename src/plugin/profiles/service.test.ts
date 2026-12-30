@@ -39,7 +39,14 @@ interface Fixture {
   diagnostics: string[];
   activity: { hasLiveRuntime: ReturnType<typeof vi.fn>; hasLiveTurn: ReturnType<typeof vi.fn> };
   writeConfig: (config: AntigravityConfig) => void;
-  newService: (overrides?: Partial<Pick<ProfileServiceDeps, "parentSessionID" | "healthStore" | "disposeProfileStack" | "activity">>) => ProfileService;
+  newService: (
+    overrides?: Partial<
+      Pick<
+        ProfileServiceDeps,
+        "parentSessionID" | "healthStore" | "disposeProfileStack" | "activity" | "writeUserConfig" | "updateOwnerMarker"
+      >
+    >,
+  ) => ProfileService;
 }
 
 function createFixture(): Fixture {
@@ -86,7 +93,14 @@ function createFixture(): Fixture {
     hasLiveTurn: vi.fn(() => false),
   };
 
-  const newService = (overrides?: Partial<Pick<ProfileServiceDeps, "parentSessionID" | "healthStore" | "disposeProfileStack" | "activity">>): ProfileService =>
+  const newService = (
+    overrides?: Partial<
+      Pick<
+        ProfileServiceDeps,
+        "parentSessionID" | "healthStore" | "disposeProfileStack" | "activity" | "writeUserConfig" | "updateOwnerMarker"
+      >
+    >,
+  ): ProfileService =>
     new ProfileService({
       paths,
       realHome,
@@ -903,6 +917,93 @@ describe("ProfileService.renameProfile", () => {
     await expect(service.renameProfile({ fromID: "default", toID: "work-local" })).rejects.toThrow(
       /has an active turn; wait for the turn to finish before renaming/,
     );
+  });
+
+  it("disposes both built-in and legacy default idle stacks when renaming the built-in profile", async () => {
+    const { f, service, disposedStacks, activity } = makeRenameFixture();
+    f.writeConfig({ ...DEFAULT_CONFIG });
+
+    activity.hasLiveRuntime.mockImplementation((id: string) => id === "system" || id === "default");
+
+    const result = await service.renameProfile({ fromID: "system", toID: "work-local" });
+
+    expect(result.unchanged).toBe(false);
+    expect(disposedStacks).toEqual(["system", "default"]);
+  });
+
+  it("leaves config, bindings, and benches untouched when owner marker update fails before config write", async () => {
+    const { f, healthStore, storage } = makeRenameFixture();
+    const alphaHome = join(f.paths.profilesDir, "alpha-storage", "home");
+    mkdirSync(alphaHome, { recursive: true });
+    const markerPath = join(alphaHome, ".opencode-antigravity-acp-owner.json");
+    writeFileSync(markerPath, JSON.stringify({ version: 2, storageId: "alpha-storage", profileId: "pro-old" }), "utf8");
+
+    f.writeConfig({
+      ...DEFAULT_CONFIG,
+      default_profile: "pro-old",
+      profiles: { "pro-old": { home: alphaHome } },
+    });
+
+    const writeUserConfigSpy = vi.fn(async () => {
+      throw new Error("writeUserConfig should not be called");
+    });
+    const service = f.newService({
+      healthStore,
+      writeUserConfig: writeUserConfigSpy,
+      updateOwnerMarker: () => {
+        throw new Error("ERR_OWNER_MARKER_MISMATCH: simulated marker failure");
+      },
+    });
+
+    await service.bindSession("ses-1", "pro-old");
+    await healthStoreBench(storage, "pro-old", benchRecord({ message: "old bench" }));
+
+    await expect(service.renameProfile({ fromID: "pro-old", toID: "pro" })).rejects.toThrow(
+      /ERR_OWNER_MARKER_MISMATCH/,
+    );
+
+    expect(writeUserConfigSpy).not.toHaveBeenCalled();
+    expect(readConfigFile(f.paths.userConfigPath).profiles).toEqual({ "pro-old": { home: alphaHome } });
+    expect(readConfigFile(f.paths.userConfigPath).default_profile).toBe("pro-old");
+    expect(JSON.parse(readFileSync(markerPath, "utf8")).profileId).toBe("pro-old");
+    expect(await f.sessionBindings.bindings()).toEqual({ "ses-1": "pro-old" });
+    expect((await healthStore.getBench("pro-old"))?.message).toBe("old bench");
+    expect(await healthStore.getBench("pro")).toBeUndefined();
+  });
+
+  it("rolls back the owner marker if writeUserConfig fails during named profile rename", async () => {
+    const { f, healthStore, storage } = makeRenameFixture();
+    const alphaHome = join(f.paths.profilesDir, "alpha-storage", "home");
+    mkdirSync(alphaHome, { recursive: true });
+    const markerPath = join(alphaHome, ".opencode-antigravity-acp-owner.json");
+    writeFileSync(markerPath, JSON.stringify({ version: 2, storageId: "alpha-storage", profileId: "pro-old" }), "utf8");
+
+    f.writeConfig({
+      ...DEFAULT_CONFIG,
+      default_profile: "pro-old",
+      profiles: { "pro-old": { home: alphaHome } },
+    });
+
+    const service = f.newService({
+      healthStore,
+      writeUserConfig: async () => {
+        throw new Error("simulated config write failure");
+      },
+    });
+
+    await service.bindSession("ses-1", "pro-old");
+    await healthStoreBench(storage, "pro-old", benchRecord({ message: "old bench" }));
+
+    await expect(service.renameProfile({ fromID: "pro-old", toID: "pro" })).rejects.toThrow(
+      /simulated config write failure/,
+    );
+
+    expect(readConfigFile(f.paths.userConfigPath).profiles).toEqual({ "pro-old": { home: alphaHome } });
+    expect(readConfigFile(f.paths.userConfigPath).default_profile).toBe("pro-old");
+    expect(JSON.parse(readFileSync(markerPath, "utf8")).profileId).toBe("pro-old");
+    expect(await f.sessionBindings.bindings()).toEqual({ "ses-1": "pro-old" });
+    expect((await healthStore.getBench("pro-old"))?.message).toBe("old bench");
+    expect(await healthStore.getBench("pro")).toBeUndefined();
   });
 });
 

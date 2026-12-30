@@ -996,6 +996,29 @@ describe("planTurn forward-turn user-spine preservation (Batch A Task 3)", () =>
     expectPlanKind(plan, "replayFresh")
   })
 
+  it("v1 stored fingerprint with nested functionResponse image stays on delta (driftResync) when model turn drifts", () => {
+    const map = new AcpSessionMap()
+    const userToolImg: GeminiContent = {
+      role: "user",
+      parts: [
+        {
+          functionResponse: {
+            name: "read",
+            response: { ok: true },
+            parts: [{ inlineData: { mimeType: "image/png", data: "abc" } }],
+          },
+        },
+      ],
+    }
+    // Restored without fingerprintVersion => v1 legacyContentFingerprint
+    map.restore("s", "agy-1", "gemini-4-neon", [u1, a1, userToolImg].map(legacyContentFingerprint))
+    const plan = map.planTurn("s", [u1, m("a1-drifted"), userToolImg, u3])
+    const delta = expectPlanKind(plan, "delta")
+    expect(delta.driftResync).toBe(true)
+    expect(delta.sentCount).toBe(3)
+    expect(delta.promptBlocks).toEqual([{ type: "text", text: "u3" }])
+  })
+
   it("v2 stored fingerprint: stored user images changed -> replayFresh", () => {
     const map = new AcpSessionMap()
     const withImg = { role: "user" as const, parts: [image("image/png", "abc")] }

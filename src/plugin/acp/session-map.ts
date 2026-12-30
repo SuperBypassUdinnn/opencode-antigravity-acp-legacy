@@ -666,7 +666,7 @@ export class AcpSessionMap {
 
     // Check frozen user-turn checkpoints newest-to-oldest for an exact prefix
     // match so reverts keep full agy context occupancy instead of falling back
-    // to bounded 16 KB replayFresh.
+    // to replayFresh.
     const last = contents[contents.length - 1]
     const prefixContents = contents.slice(0, -1)
     const checkpoints = mapped.checkpoints ?? []
@@ -691,7 +691,7 @@ export class AcpSessionMap {
     // serialization drifted earlier in the transcript, so stay on `delta` for
     // the same agy session and resync stored fingerprints on commit
     // (driftResync). New turns are delivered as the tail beyond stored.length.
-    if (contents.length > stored.length && isForwardTurnWithIntactUserSpine(stored, contents)) {
+    if (contents.length > stored.length && isForwardTurnWithIntactUserSpine(stored, contents, fp)) {
       return {
         kind: "delta",
         promptBlocks: geminiPartsToAcpBlocks(partsOf(contents.slice(stored.length))),
