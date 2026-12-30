@@ -1,6 +1,6 @@
 // Purpose: Unit tests for src/tui/panels.ts covering the six dashboard areas, quota cache contract, setting provenance formatting, and manual login instruction quoting.
 // Data & Logic Flow: vitest suites import pure exports from ./panels and assert DASHBOARD_AREAS order/labels, formatQuotaCacheState freshness, formatResetStamp stamps, quotaRows grouping, formatSettingProvenance segments, and login instruction quoting/escaping.
-// Key Components: DASHBOARD_AREAS, formatQuotaCacheState, formatResetStamp, quotaRows, formatSettingProvenance, buildManualLoginInstructions, CLOSE_ITEM, dashboardMenuOptions, statusDescription
+// Key Components: DASHBOARD_AREAS, formatQuotaCacheState, formatResetStamp, quotaRows, formatSettingProvenance, buildManualLoginInstructions, dashboardMenuOptions, statusDescription
 
 /**
  * Panel helper tests (Task 14, Step 1).
@@ -41,7 +41,6 @@ import type { AntigravityDashboardRpc } from "../plugin/dashboard-rpc"
 import type { SettingView } from "../plugin/settings-service"
 import {
   buildManualLoginInstructions,
-  CLOSE_ITEM,
   DASHBOARD_AREAS,
   dashboardMenuOptions,
   type DashboardContext,
@@ -171,7 +170,7 @@ describe("quotaRows", () => {
       "  5h: 100.00% remaining, resets 24 Dec 09:44 (ready)",
       "Claude and GPT models",
       "  1w: 50.00% remaining, resets 27 Dec 01:36 (1d 8h 42m)",
-      "  5h: 100.00% remaining, reset time unknown",
+      "  5h: 100.00% remaining, timer not started",
     ])
   })
 
@@ -183,6 +182,20 @@ describe("quotaRows", () => {
   it("falls back to the bucket label as tier and marks unknown percents", () => {
     expect(quotaRows([{ label: "6-hour", remainingPercent: undefined, resetsAt: undefined }])).toEqual([
       "  6-hour: unknown remaining, reset time unknown",
+    ])
+  })
+
+  it("reports timer not started for full buckets with empty or missing reset time and unknown for partial ones", () => {
+    expect(
+      quotaRows([
+        { label: "5h", window: "5h", remainingPercent: 100, resetsAt: "" },
+        { label: "5h", window: "5h", remainingPercent: 80, resetsAt: "" },
+        { label: "5h", window: "5h", remainingPercent: 80 },
+      ]),
+    ).toEqual([
+      "  5h: 100.00% remaining, timer not started",
+      "  5h: 80.00% remaining, reset time unknown",
+      "  5h: 80.00% remaining, reset time unknown",
     ])
   })
 
@@ -267,17 +280,8 @@ describe("buildManualLoginInstructions", () => {
   })
 })
 
-describe("CLOSE_ITEM", () => {
-  it("defines the trailing Close exit item", () => {
-    expect(CLOSE_ITEM.id).toBe("__close__")
-    expect(CLOSE_ITEM.label).toBe("Close")
-    expect(typeof CLOSE_ITEM.description).toBe("string")
-    expect(CLOSE_ITEM.description.length).toBeGreaterThan(0)
-  })
-})
-
 describe("dashboardMenuOptions", () => {
-  it("orders the six dashboard areas followed by the trailing Close item with live Status description", () => {
+  it("orders the six dashboard areas with live Status description and no trailing Close row", () => {
     const options = dashboardMenuOptions({
       available: true,
       activeProfile: { id: "work", home: "/tmp/work-home", builtin: false, ownership: "plugin", currentDefault: false },
@@ -291,7 +295,6 @@ describe("dashboardMenuOptions", () => {
       "settings",
       "doctor",
       "migrate",
-      CLOSE_ITEM.id,
     ])
     expect(options.map((option) => option.title)).toEqual([
       "Status",
@@ -300,7 +303,6 @@ describe("dashboardMenuOptions", () => {
       "Settings",
       "Doctor",
       "Migrate",
-      CLOSE_ITEM.label,
     ])
     expect(options[0]?.description).toContain("session: work (/tmp/work-home, plugin)")
     expect(options[0]?.description).toContain("default: default (/real/home, builtin)")
@@ -310,13 +312,12 @@ describe("dashboardMenuOptions", () => {
       const option = options.find((entry) => entry.value === area.id)
       expect(option?.description).toBe(area.description)
     }
-    expect(options.at(-1)?.description).toBe(CLOSE_ITEM.description)
   })
 
   it("renders state unavailable in the Status option when status is unavailable", () => {
     const options = dashboardMenuOptions({ available: false })
     expect(options.find((option) => option.value === "status")?.description).toBe("state unavailable")
-    expect(options.at(-1)?.value).toBe(CLOSE_ITEM.id)
+    expect(options).toHaveLength(6)
   })
 })
 
@@ -769,7 +770,10 @@ describe("showProfiles (nested ESC, email/bench, Home pending)", () => {
     ui.dialog.select
       .mockResolvedValueOnce("work")
       .mockResolvedValueOnce("select")
-      .mockResolvedValueOnce("__clear_pending__")
+      .mockImplementationOnce(async (opts: { actions?: Array<{ bind: string; title: string; onTrigger: () => void }> }) => {
+        opts.actions?.find((action) => action.title === "Clear pending profile")?.onTrigger()
+        return undefined
+      })
       .mockResolvedValueOnce(undefined)
 
     await showProfiles(ctx)
@@ -778,10 +782,17 @@ describe("showProfiles (nested ESC, email/bench, Home pending)", () => {
     expect(pendingProfile.set).toHaveBeenNthCalledWith(1, "work")
     expect(pendingProfile.set).toHaveBeenNthCalledWith(2, undefined)
     expect(onStateChanged).toHaveBeenCalledTimes(2)
+    expect(ui.dialog.clear).toHaveBeenCalledTimes(1)
     const secondList = ui.dialog.select.mock.calls[2]?.[0] as {
       options: Array<{ title: string; value: string }>
+      actions?: Array<{ bind: string; title: string; selection?: string }>
     }
-    expect(secondList.options.some((opt) => opt.title === "Clear pending profile (use default)")).toBe(true)
+    expect(secondList.options.map((opt) => opt.value)).toEqual(["default", "work"])
+    expect(secondList.actions?.map((a) => ({ bind: a.bind, title: a.title, selection: a.selection }))).toEqual([
+      { bind: "ctrl+g", title: "Create profile", selection: "none" },
+      { bind: "ctrl+y", title: "Clear pending profile", selection: "none" },
+      { bind: "escape", title: "Close", selection: "none" },
+    ])
     const workOpt = secondList.options.find((opt) => opt.value === "work")
     expect(workOpt?.title).toContain("next")
   })
@@ -945,6 +956,14 @@ describe("showSettings (nested ESC + typed editors)", () => {
     await showSettings(ctx)
 
     expect(ui.dialog.prompt).not.toHaveBeenCalled()
+    const listCall = ui.dialog.select.mock.calls[0]?.[0] as {
+      options: Array<{ title: string; value: string }>
+      actions?: Array<{ bind: string; title: string; selection?: string }>
+    }
+    expect(listCall.options.map((o) => o.value)).toEqual([boolSetting.key])
+    expect(listCall.actions?.map((a) => ({ bind: a.bind, title: a.title, selection: a.selection }))).toEqual([
+      { bind: "escape", title: "Close", selection: "none" },
+    ])
     const editorCall = ui.dialog.select.mock.calls[1]?.[0] as {
       current?: string
       options: Array<{ title: string; value: string }>

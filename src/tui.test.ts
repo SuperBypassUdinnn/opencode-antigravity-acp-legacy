@@ -337,7 +337,7 @@ describe("Antigravity TUI dashboard", () => {
     expect(switcher?.palette).toBe(true)
   })
 
-  it("opens the six-area menu in exact order plus a trailing Close item and dispatches to Doctor", async () => {
+  it("opens the six-area menu in exact order with a Close footer action and dispatches to Doctor", async () => {
     const { command, rpc, ui } = host({
       rpc: {
         status: vi.fn().mockResolvedValue({ defaultProfile: profile("default"), login: { signedIn: true, message: "ok" } }),
@@ -348,13 +348,20 @@ describe("Antigravity TUI dashboard", () => {
     await command.run!()
 
     expect(ui.dialog.select).toHaveBeenCalledTimes(2)
-    const selectCall = optionsOf<{ title: string; options: { title: string; value: string }[] }>(ui.dialog.select)
+    const selectCall = optionsOf<{
+      title: string
+      options: { title: string; value: string }[]
+      actions?: Array<{ bind: string; title: string; selection?: string; onTrigger: () => void }>
+    }>(ui.dialog.select)
     expect(selectCall.title).toContain("Antigravity")
     expect(selectCall.options.map((option) => option.title)).toEqual([
-      "Status", "Profiles", "Quota", "Settings", "Doctor", "Migrate", "Close",
+      "Status", "Profiles", "Quota", "Settings", "Doctor", "Migrate",
     ])
     expect(selectCall.options.map((option) => option.value)).toEqual([
-      "status", "profiles", "quota", "settings", "doctor", "migrate", "__close__",
+      "status", "profiles", "quota", "settings", "doctor", "migrate",
+    ])
+    expect(selectCall.actions?.map((a) => ({ bind: a.bind, title: a.title, selection: a.selection }))).toEqual([
+      { bind: "escape", title: "Close", selection: "none" },
     ])
     // 1 initial badge refresh + 2 menu status fetches
     expect(rpc.status).toHaveBeenCalledTimes(3)
@@ -372,7 +379,7 @@ describe("Antigravity TUI dashboard", () => {
     expect(rpc.doctor).not.toHaveBeenCalled()
   })
 
-  it("showDashboard lists the six areas plus Close and dispatches to the chosen area", async () => {
+  it("showDashboard lists the six areas with a Close action and dispatches to the chosen area", async () => {
     const { ctx, ui } = makeContext({
       rpc: {
         status: vi.fn().mockResolvedValue({ defaultProfile: profile("default"), login: { signedIn: true, message: "ok" } }),
@@ -383,12 +390,19 @@ describe("Antigravity TUI dashboard", () => {
 
     await showDashboard(ctx)
 
-    const selectCall = optionsOf<{ title: string; options: { title: string; value: string }[] }>(ui.dialog.select)
+    const selectCall = optionsOf<{
+      title: string
+      options: { title: string; value: string }[]
+      actions?: Array<{ bind: string; title: string; selection?: string }>
+    }>(ui.dialog.select)
     expect(selectCall.options.map((option) => option.title)).toEqual([
-      "Status", "Profiles", "Quota", "Settings", "Doctor", "Migrate", "Close",
+      "Status", "Profiles", "Quota", "Settings", "Doctor", "Migrate",
     ])
     expect(selectCall.options.map((option) => option.value)).toEqual([
-      "status", "profiles", "quota", "settings", "doctor", "migrate", "__close__",
+      "status", "profiles", "quota", "settings", "doctor", "migrate",
+    ])
+    expect(selectCall.actions?.map((a) => ({ bind: a.bind, title: a.title, selection: a.selection }))).toEqual([
+      { bind: "escape", title: "Close", selection: "none" },
     ])
     expect(ctx.rpc.doctor).toHaveBeenCalledTimes(1)
   })
@@ -406,7 +420,7 @@ describe("Antigravity TUI dashboard", () => {
         doctor: vi.fn().mockResolvedValueOnce(fullDoctorReport()),
       },
     })
-    ui.dialog.select.mockResolvedValueOnce("doctor").mockResolvedValueOnce("__close__")
+    ui.dialog.select.mockResolvedValueOnce("doctor").mockResolvedValueOnce(undefined)
 
     await showDashboard(ctx)
 
@@ -434,7 +448,7 @@ describe("Antigravity TUI dashboard", () => {
         }),
       },
     })
-    ui.dialog.select.mockResolvedValueOnce("__close__")
+    ui.dialog.select.mockResolvedValueOnce(undefined)
 
     await showDashboard(ctx)
 
@@ -456,7 +470,7 @@ describe("Antigravity TUI dashboard", () => {
         }),
       },
     })
-    ui.dialog.select.mockResolvedValueOnce("__close__")
+    ui.dialog.select.mockResolvedValueOnce(undefined)
 
     await showDashboard(ctx)
 
@@ -472,7 +486,7 @@ describe("Antigravity TUI dashboard", () => {
     const { ctx, ui, rpc } = makeContext({
       rpc: { status: vi.fn().mockRejectedValueOnce(new Error("rpc down")) },
     })
-    ui.dialog.select.mockResolvedValueOnce("__close__")
+    ui.dialog.select.mockResolvedValueOnce(undefined)
 
     await showDashboard(ctx)
 
@@ -512,7 +526,7 @@ describe("Antigravity TUI dashboard", () => {
     ui.dialog.select
       .mockResolvedValueOnce("settings")
       .mockResolvedValueOnce(undefined)
-      .mockResolvedValueOnce("__close__")
+      .mockResolvedValueOnce(undefined)
 
     await showDashboard(ctx)
 
@@ -536,11 +550,15 @@ describe("Antigravity TUI dashboard", () => {
     const { ctx, ui, rpc } = makeContext({
       rpc: { status: vi.fn().mockResolvedValue({ defaultProfile: profile("default"), login: { signedIn: true, message: "ok" } }) },
     })
-    ui.dialog.select.mockResolvedValueOnce("__close__")
+    ui.dialog.select.mockImplementationOnce(async (opts: { actions?: Array<{ title: string; onTrigger: () => void }> }) => {
+      opts.actions?.find((action) => action.title === "Close")?.onTrigger()
+      return undefined
+    })
 
     await showDashboard(ctx)
 
     expect(ui.dialog.select).toHaveBeenCalledTimes(1)
+    expect(ui.dialog.clear).toHaveBeenCalledTimes(1)
     expect(rpc.doctor).not.toHaveBeenCalled()
   })
 })
@@ -847,18 +865,28 @@ describe("showProfiles", () => {
     expect((alert as { message: string }).message).toContain("license required")
   })
 
-  it("creates a new profile", async () => {
+  it("creates a new profile via footer keybind action", async () => {
     const { ctx, ui, rpc } = makeContext({
       rpc: {
         profiles: vi.fn().mockResolvedValue({ profiles: [profile("default")] }),
         profileCreate: vi.fn().mockResolvedValueOnce({ profile: profile("new-profile") }),
       },
     })
-    ui.dialog.select.mockResolvedValueOnce("__create__").mockResolvedValueOnce(undefined)
+    ui.dialog.select
+      .mockImplementationOnce(async (opts: { actions?: Array<{ bind: string; title: string; onTrigger: () => void }> }) => {
+        expect(opts.actions?.map((a) => ({ bind: a.bind, title: a.title }))).toEqual([
+          { bind: "ctrl+g", title: "Create profile" },
+          { bind: "escape", title: "Close" },
+        ])
+        opts.actions?.find((action) => action.title === "Create profile")?.onTrigger()
+        return undefined
+      })
+      .mockResolvedValueOnce(undefined)
     ui.dialog.prompt.mockResolvedValueOnce("new-profile")
 
     await showProfiles(ctx)
 
+    expect(ui.dialog.clear).toHaveBeenCalledTimes(1)
     expect(rpc.profileCreate).toHaveBeenCalledWith({ id: "new-profile" })
     const toast = ui.toast.show.mock.calls.some((call: unknown[]) => {
       const opts = call[0] as { message?: string; variant?: string } | undefined
