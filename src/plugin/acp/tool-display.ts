@@ -44,7 +44,10 @@ export type TodoStatus = "pending" | "in_progress" | "completed" | "cancelled"
 const field = (key: string, ...aliases: string[]): NativeInputField => ({ key, aliases })
 
 const shellSpec: NativeToolSpec = { name: "shell", inputFields: [field("command", "CommandLine")] }
-const readSpec: NativeToolSpec = { name: "read", inputFields: [field("path", "Path")] }
+const readSpec: NativeToolSpec = {
+  name: "read",
+  inputFields: [field("path", "Path"), field("offset", "StartLine"), field("limit", "EndLine")],
+}
 const writeSpec: NativeToolSpec = {
   name: "write",
   inputFields: [field("path", "Path"), field("content", "Content")],
@@ -276,6 +279,19 @@ export function redactInput(
       Object.prototype.hasOwnProperty.call(input, candidate),
     )
     if (source !== undefined) {
+      if (field.key === "limit" && source === "EndLine") {
+        const end = typeof input[source] === "number" ? input[source] : Number.NaN
+        const rawStart =
+          typeof out.offset === "number"
+            ? out.offset
+            : typeof input.StartLine === "number"
+              ? input.StartLine
+              : 1
+        if (Number.isFinite(end) && Number.isFinite(rawStart) && end >= rawStart) {
+          out[field.key] = Math.trunc(end - rawStart + 1)
+        }
+        continue
+      }
       out[field.key] =
         field.key === "arguments" ? boundDisplayValue(input[source], MAX_DISPLAY_ARGUMENTS_CHARS) : input[source]
     }

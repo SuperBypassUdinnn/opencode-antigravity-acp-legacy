@@ -1,5 +1,5 @@
 // Purpose: Builds an McpCatalog mirroring OpenCode's enabled MCP servers into the agy ACP shape for a profile location.
-// Data & Logic Flow: transform.list entries are filtered by ctx.mcp.list status, disabled servers excluded, then include and exclude, then mapped via toAcpMcpServers; skips warn via onDiagnostic without logging env values, headers, or URLs.
+// Data & Logic Flow: transform.list entries are filtered by ctx.mcp.list status, disabled servers excluded (logged at debug), then include and exclude, then mapped via toAcpMcpServers; other skips warn via onDiagnostic without logging env values, headers, or URLs.
 // Key Components: createOpencodeMcpCatalog, filterMcpServers, toAcpMcpServers, mcpSignature, onDiagnostic.
 
 import type { AcpMcpServer, McpCatalog } from "../ports"
@@ -90,7 +90,7 @@ export function createOpencodeMcpCatalog(options: {
     const configs: OpencodeMcpConfig[] = []
     for (const [name, value] of entries) {
       if (disabledNames.has(name)) {
-        onDiagnostic("warn", `ACP: skipping disabled MCP server "${name}"`)
+        onDiagnostic("debug", `ACP: skipping disabled MCP server "${name}"`)
         continue
       }
       configs.push({ name, ...(value as Record<string, unknown>) } as OpencodeMcpConfig)

@@ -43,12 +43,12 @@ describe("createOpencodeMcpCatalog", () => {
     expect(servers).toEqual(expected)
   })
 
-  it("excludes a disabled server and logs a warning", async () => {
+  it("excludes a disabled server and logs at debug level", async () => {
     const { catalog, diagnostics } = makeCatalog()
     const servers = await catalog.list()
     expect(servers.map((s) => s.name)).toEqual(["local", "remote"])
     expect(diagnostics).toContainEqual({
-      level: "warn",
+      level: "debug",
       message: 'ACP: skipping disabled MCP server "disabled-server"',
     })
   })
@@ -113,7 +113,7 @@ describe("createOpencodeMcpCatalog", () => {
     const servers = await catalog.list()
     expect(servers.map((s) => s.name)).toEqual(["local", "remote"])
     expect(diagnostics).toContainEqual({
-      level: "warn",
+      level: "debug",
       message: 'ACP: skipping disabled MCP server "disabled-server"',
     })
   })
@@ -135,7 +135,7 @@ describe("createOpencodeMcpCatalog", () => {
     const servers = await catalog.list()
     expect(servers.map((s) => s.name)).toEqual(["local"])
     expect(diagnostics).toContainEqual({
-      level: "warn",
+      level: "debug",
       message: 'ACP: skipping disabled MCP server "config-off"',
     })
   })
