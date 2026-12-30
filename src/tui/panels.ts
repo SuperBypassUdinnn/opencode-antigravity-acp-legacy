@@ -225,31 +225,6 @@ interface WideContentDialog<Content> {
   set(options: Parameters<UI["dialog"]["set"]>[0]): void
 }
 
-/** Repository-local equivalent of the shared `showWideContent` helper
- * (`~/.config/opencode/plugins/lib/tui-dashboard.ts` is outside this package
- * and cannot be imported portably). Opens a wide, centered custom dialog
- * through `dialog.show`, restyles it with `dialog.set` unless closed
- * synchronously inside `dialog.show`, and resolves when `onClose` fires.
- * `render` must return a host-native JSX element; a bare string crashes the
- * OpenTUI renderer. */
-async function showWideContent<Content = unknown>(
-  dialog: WideContentDialog<Content>,
-  options: { render: () => Content; size?: "medium" | "large" | "xlarge"; centered?: boolean },
-): Promise<void> {
-  const { size = "xlarge", centered = true } = options
-  let closed = false
-  const waitForClose = new Promise<void>((resolve) => {
-    dialog.show(options.render, () => {
-      closed = true
-      resolve()
-    })
-  })
-  if (!closed) {
-    dialog.set({ size, centered })
-  }
-  await waitForClose
-}
-
 async function alertFailure(ui: DashboardContext["ui"], title: string, error: unknown): Promise<void> {
   await ui.dialog.alert({ title, message: String(error ?? "an unexpected error occurred") })
 }
@@ -1301,13 +1276,10 @@ export function paginateDoctorReport(
   }
 }
 
-/** Doctor: diagnostics shown through a custom `dialog.show` surface with a
- * snapshot/staleness line, paginated into bounded pages so long reports stay
- * above the terminal fold. Followed by a direct follow-up select offering
- * Open Settings, Open Migrate, Close, a footer Refresh action (`ctrl+r`) that
- * re-collects diagnostics, and non-letter Previous/Next actions (`ctrl+up`/
- * `ctrl+down`) when the report spans multiple pages. Plain `pageup`/`pagedown`
- * are swallowed by opencode v2.6.7's `dialog.select` before footer actions run. */
+/** Doctor: view-only diagnostics rendered via `renderInfoView` + `showKeyedInfoDialog`
+ * (`size: "medium"`, `centered: false`), paginated into bounded pages with
+ * plain-key bindings (`r` refresh, `p`/`n` prev/next page when paginated,
+ * `esc` close). No follow-up select dialog is shown after Doctor closes. */
 export async function showDoctor(ctx: DashboardContext, options: { pageSize?: number } = {}): Promise<void> {
   const { rpc, ui, now } = ctx
   const pageSize = options.pageSize ?? DEFAULT_DOCTOR_PAGE_SIZE
@@ -1336,80 +1308,46 @@ export async function showDoctor(ctx: DashboardContext, options: { pageSize?: nu
 
     const slice = paginateDoctorReport(content, page, pageSize)
     page = slice.page
+    const bindings: Record<string, "refresh" | "prev" | "next"> = { r: "refresh" }
+    const hints: string[] = ["r refresh"]
+    if (slice.pageCount > 1 && slice.page > 0) {
+      bindings.p = "prev"
+      hints.push("p prev")
+    }
+    if (slice.pageCount > 1 && slice.page < slice.pageCount - 1) {
+      bindings.n = "next"
+      hints.push("n next")
+    }
+    hints.push("esc close")
+
+    const title = slice.pageCount > 1 ? `Doctor (${slice.page + 1}/${slice.pageCount})` : "Doctor"
     // Load the OpenTUI JSX adapter only when the dialog opens; the host
     // runtime supplies @opentui/solid as an optional peer, so keeping this
     // dynamic leaves runtime consumers that never open the doctor free of it.
-    const { renderWideContent } = await import("./view")
-    await showWideContent(ui.dialog, { render: () => renderWideContent(slice.text) })
-
-    let refreshRequested = false
-    let nextPage: number | undefined
-    const actions: Array<{
-      bind: string
-      title: string
-      selection: "none"
-      onTrigger: () => void
-    }> = [
-      {
-        bind: "ctrl+r",
-        title: "Refresh",
-        selection: "none",
-        onTrigger: () => {
-          refreshRequested = true
-          ui.dialog.clear()
-        },
-      },
-    ]
-    if (slice.pageCount > 1) {
-      if (slice.page > 0) {
-        actions.push({
-          bind: "ctrl+up",
-          title: "Previous",
-          selection: "none",
-          onTrigger: () => {
-            nextPage = slice.page - 1
-            ui.dialog.clear()
-          },
-        })
-      }
-      if (slice.page < slice.pageCount - 1) {
-        actions.push({
-          bind: "ctrl+down",
-          title: "Next",
-          selection: "none",
-          onTrigger: () => {
-            nextPage = slice.page + 1
-            ui.dialog.clear()
-          },
-        })
-      }
-    }
-
-    const selectTitle = slice.pageCount > 1 ? `Doctor (${slice.page + 1}/${slice.pageCount})` : "Doctor"
-    const choice = await ui.dialog.select({
-      title: selectTitle,
-      options: [
-        { title: "Open Settings", value: "settings" },
-        { title: "Open Migrate", value: "migrate" },
-        { title: "Close", value: "close" },
-      ],
-      actions,
-    })
-    if (refreshRequested) {
+    const { renderInfoView } = await import("./view")
+    const action = await showKeyedInfoDialog<"refresh" | "prev" | "next">(
+      ui.dialog,
+      (onAction) =>
+        renderInfoView({
+          title,
+          lines: slice.text.split("\n"),
+          bindings,
+          footerHint: hints.join("   "),
+          onAction,
+        }),
+      { size: "medium", centered: false },
+    )
+    if (action === "refresh") {
       needsLoad = true
       continue
     }
-    if (nextPage !== undefined) {
-      page = nextPage
+    if (action === "prev" && slice.page > 0) {
+      page = slice.page - 1
       continue
     }
-    if (choice === "settings") {
-      await showSettings(ctx)
-      return
-    }
-    if (choice === "migrate") {
-      await showMigrate(ctx)
-      return
+    if (action === "next" && slice.page < slice.pageCount - 1) {
+      page = slice.page + 1
+      continue
     }
     return
   }

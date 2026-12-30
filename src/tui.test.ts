@@ -344,10 +344,10 @@ describe("Antigravity TUI dashboard", () => {
         doctor: vi.fn().mockResolvedValueOnce(fullDoctorReport()),
       },
     })
-    ui.dialog.select.mockResolvedValueOnce("doctor").mockResolvedValueOnce(undefined).mockResolvedValueOnce(undefined)
+    ui.dialog.select.mockResolvedValueOnce("doctor").mockResolvedValueOnce(undefined)
     await command.run!()
 
-    expect(ui.dialog.select).toHaveBeenCalledTimes(3)
+    expect(ui.dialog.select).toHaveBeenCalledTimes(2)
     const selectCall = optionsOf<{ title: string; options: { title: string; value: string }[] }>(ui.dialog.select)
     expect(selectCall.title).toContain("Antigravity")
     expect(selectCall.options.map((option) => option.title)).toEqual([
@@ -406,15 +406,15 @@ describe("Antigravity TUI dashboard", () => {
         doctor: vi.fn().mockResolvedValueOnce(fullDoctorReport()),
       },
     })
-    ui.dialog.select.mockResolvedValueOnce("doctor").mockResolvedValueOnce(undefined).mockResolvedValueOnce("__close__")
+    ui.dialog.select.mockResolvedValueOnce("doctor").mockResolvedValueOnce("__close__")
 
     await showDashboard(ctx)
 
     expect(rpc.status).toHaveBeenCalledTimes(2)
     expect(rpc.doctor).toHaveBeenCalledTimes(1)
-    expect(ui.dialog.select).toHaveBeenCalledTimes(3)
+    expect(ui.dialog.select).toHaveBeenCalledTimes(2)
     const firstMenu = optionsOf<{ options: { value: string; description: string }[] }>(ui.dialog.select, 0)
-    const secondMenu = optionsOf<{ options: { value: string; description: string }[] }>(ui.dialog.select, 2)
+    const secondMenu = optionsOf<{ options: { value: string; description: string }[] }>(ui.dialog.select, 1)
     const firstStatus = firstMenu.options.find((option) => option.value === "status")?.description
     const secondStatus = secondMenu.options.find((option) => option.value === "status")?.description
     expect(firstStatus).toContain("session: default")
@@ -1228,7 +1228,7 @@ describe("showDoctor", () => {
     expect(rpc.doctor).toHaveBeenCalledTimes(1)
   })
 
-  it("restyles dialog.show wide and centered when closed asynchronously", async () => {
+  it("restyles dialog.show to medium and non-centered when closed asynchronously", async () => {
     const { ctx, ui } = makeContext({
       rpc: {
         doctor: vi.fn().mockResolvedValueOnce(fullDoctorReport()),
@@ -1239,15 +1239,15 @@ describe("showDoctor", () => {
     ui.dialog.show.mockImplementationOnce((_render: () => unknown, onClose?: () => void) => {
       closeDialog = onClose
     })
-    ui.dialog.select.mockResolvedValueOnce("close")
 
     const pending = showDoctor(ctx)
     await vi.waitFor(() => {
-      expect(ui.dialog.set).toHaveBeenCalledWith({ size: "xlarge", centered: true })
+      expect(ui.dialog.set).toHaveBeenCalledWith({ size: "medium", centered: false })
     })
     expect(closeDialog).toBeDefined()
     closeDialog!()
     await pending
+    expect(ui.dialog.select).not.toHaveBeenCalled()
   })
 
   it("does not restyle dialog.show when closed synchronously", async () => {
@@ -1257,12 +1257,12 @@ describe("showDoctor", () => {
       },
       now: () => now,
     })
-    ui.dialog.select.mockResolvedValueOnce("close")
 
     await showDoctor(ctx)
 
     expect(ui.dialog.show).toHaveBeenCalledTimes(1)
     expect(ui.dialog.set).not.toHaveBeenCalled()
+    expect(ui.dialog.select).not.toHaveBeenCalled()
   })
 
   it("shows an info progress toast before calling rpc.doctor", async () => {
@@ -1279,16 +1279,16 @@ describe("showDoctor", () => {
     ui.toast.show.mockImplementationOnce((opts: { variant?: string }) => {
       events.push(`toast:${opts.variant}`)
     })
-    ui.dialog.select.mockResolvedValueOnce("close")
 
     await showDoctor(ctx)
 
     expect(events[0]).toBe("toast:info")
     expect(events[1]).toBe("rpc.doctor")
     expect(rpc.doctor).toHaveBeenCalledTimes(1)
+    expect(ui.dialog.select).not.toHaveBeenCalled()
   })
 
-  it("refreshes diagnostics via the footer Refresh action and loops until closed", async () => {
+  it("refreshes diagnostics via r key and exits cleanly on esc without opening a follow-up select", async () => {
     let tick = now
     const { ctx, ui, rpc } = makeContext({
       rpc: {
@@ -1301,100 +1301,35 @@ describe("showDoctor", () => {
       },
       now: () => tick,
     })
-    ui.dialog.select
-      .mockImplementationOnce(async (opts: { actions?: Array<{ title: string; bind: string; selection?: string; onTrigger: () => void }> }) => {
-        const refreshAction = opts.actions?.find((action) => action.title === "Refresh")
-        expect(refreshAction).toBeDefined()
-        expect(refreshAction?.selection).toBe("none")
-        expect(refreshAction?.bind).toBe("ctrl+r")
+    const renders: string[] = []
+    ui.dialog.show
+      .mockImplementationOnce((render: () => unknown) => {
+        mockQuotaKeyHandlers.length = 0
+        renders.push(renderedText(render()))
         tick = now + 5_000
-        refreshAction!.onTrigger()
-        return undefined
+        mockQuotaKeyHandlers[0]!({ name: "r", preventDefault: vi.fn(), stopPropagation: vi.fn() })
       })
-      .mockResolvedValueOnce("close")
+      .mockImplementationOnce((render: () => unknown, onClose?: () => void) => {
+        renders.push(renderedText(render()))
+        onClose?.()
+      })
 
     await showDoctor(ctx)
 
     expect(rpc.doctor).toHaveBeenCalledTimes(2)
     expect(ui.dialog.show).toHaveBeenCalledTimes(2)
     expect(ui.dialog.clear).toHaveBeenCalledTimes(1)
-    const firstRender = renderedText((ui.dialog.show.mock.calls[0]?.[0] as () => unknown)())
-    const secondRender = renderedText((ui.dialog.show.mock.calls[1]?.[0] as () => unknown)())
-    expect(firstRender).toContain("not reachable")
-    expect(firstRender).toContain(new Date(now).toISOString())
-    expect(secondRender).toContain("reachable")
-    expect(secondRender).toContain(new Date(now + 5_000).toISOString())
+    expect(ui.dialog.select).not.toHaveBeenCalled()
+    expect(renders[0]).toContain("not reachable")
+    expect(renders[0]).toContain(new Date(now).toISOString())
+    expect(renders[0]).toContain("r refresh   esc close")
+    expect(renders[1]).toContain("reachable")
+    expect(renders[1]).toContain(new Date(now + 5_000).toISOString())
     expect(ui.toast.show).toHaveBeenCalledTimes(2)
     expect(ui.toast.show.mock.calls[1]?.[0]).toMatchObject({ variant: "info" })
   })
 
-  it("doctor offers a direct follow-up select and dispatches Settings", async () => {
-    const { ctx, ui, rpc } = makeContext({
-      rpc: {
-        doctor: vi.fn().mockResolvedValueOnce(fullDoctorReport()),
-        settingsList: vi.fn().mockResolvedValueOnce({ settings: [], diagnostics: [], ignoredKeys: [] }),
-      },
-    })
-    ui.dialog.select.mockResolvedValueOnce("settings")
-
-    await showDoctor(ctx)
-
-    expect(ui.dialog.select).toHaveBeenCalledTimes(1)
-    const selectCall = optionsOf<{ title: string; options: { title: string; value: string }[] }>(ui.dialog.select)
-    expect(selectCall.title).toBe("Doctor")
-    expect(selectCall.options.map((o) => o.title)).toEqual(["Open Settings", "Open Migrate", "Close"])
-    expect(rpc.settingsList).toHaveBeenCalledTimes(1)
-  })
-
-  it("doctor dispatches Migrate when chosen", async () => {
-    const { ctx, ui, rpc } = makeContext({
-      rpc: {
-        doctor: vi.fn().mockResolvedValueOnce(fullDoctorReport()),
-        migrate: vi.fn().mockResolvedValueOnce({ ok: true, value: { path: "/tmp/cfg/antigravity.json", removedKeys: [], preservedUnknownKeys: [] } }),
-      },
-    })
-    ui.dialog.confirm.mockResolvedValueOnce(true)
-    ui.dialog.select.mockResolvedValueOnce("migrate")
-
-    await showDoctor(ctx)
-
-    expect(rpc.migrate).toHaveBeenCalledTimes(1)
-  })
-
-  it("doctor cancel (Esc) returns without dispatching Settings or Migrate", async () => {
-    const { ctx, ui, rpc } = makeContext({
-      rpc: {
-        doctor: vi.fn().mockResolvedValueOnce(fullDoctorReport()),
-        settingsList: vi.fn(),
-        migrate: vi.fn(),
-      },
-    })
-    ui.dialog.select.mockResolvedValueOnce(undefined)
-
-    await showDoctor(ctx)
-
-    expect(rpc.settingsList).not.toHaveBeenCalled()
-    expect(rpc.migrate).not.toHaveBeenCalled()
-  })
-
-  it("doctor Close returns without dispatching Settings or Migrate", async () => {
-    const { ctx, ui, rpc } = makeContext({
-      rpc: {
-        doctor: vi.fn().mockResolvedValueOnce(fullDoctorReport()),
-        settingsList: vi.fn(),
-        migrate: vi.fn(),
-      },
-    })
-    ui.dialog.select.mockResolvedValueOnce("close")
-
-    await showDoctor(ctx)
-
-    expect(rpc.settingsList).not.toHaveBeenCalled()
-    expect(rpc.migrate).not.toHaveBeenCalled()
-    expect(optionsOf<{ title: string; variant?: string }>(ui.toast.show).variant).toBe("info")
-  })
-
-  it("paginates long doctor reports with non-letter footer actions, keeps staleness, and resets to page 1 on ctrl+r refresh", async () => {
+  it("paginates long doctor reports via n/p keys and resets to page 1 on r refresh", async () => {
     const longReport = (prefix: string) => ({
       ...(fullDoctorReport() as Record<string, unknown>),
       legacyArtifacts: Array.from({ length: 18 }, (_, i) => `${prefix}-artifact-${i + 1}`),
@@ -1409,49 +1344,40 @@ describe("showDoctor", () => {
       now: () => tick,
     })
 
-    const seenActions: Array<Array<{ title: string; bind: string; selection?: string }>> = []
-    const seenTitles: string[] = []
-    ui.dialog.select
-      .mockImplementationOnce(async (opts: { title: string; options: { title: string }[]; actions?: Array<{ title: string; bind: string; selection?: string; onTrigger: () => void }> }) => {
-        seenTitles.push(opts.title)
-        expect(opts.options.map((o) => o.title)).toEqual(["Open Settings", "Open Migrate", "Close"])
-        seenActions.push((opts.actions ?? []).map(({ title, bind, selection }) => ({ title, bind, selection })))
-        opts.actions?.find((a) => a.bind === "ctrl+down")?.onTrigger()
-        return undefined
+    const renders: string[] = []
+    ui.dialog.show
+      .mockImplementationOnce((render: () => unknown) => {
+        mockQuotaKeyHandlers.length = 0
+        renders.push(renderedText(render()))
+        mockQuotaKeyHandlers[0]!({ name: "n", preventDefault: vi.fn(), stopPropagation: vi.fn() })
       })
-      .mockImplementationOnce(async (opts: { title: string; actions?: Array<{ title: string; bind: string; selection?: string; onTrigger: () => void }> }) => {
-        seenTitles.push(opts.title)
-        seenActions.push((opts.actions ?? []).map(({ title, bind, selection }) => ({ title, bind, selection })))
+      .mockImplementationOnce((render: () => unknown) => {
+        mockQuotaKeyHandlers.length = 0
+        renders.push(renderedText(render()))
         tick = now + 5_000
-        opts.actions?.find((a) => a.bind === "ctrl+r")?.onTrigger()
-        return undefined
+        mockQuotaKeyHandlers[0]!({ name: "r", preventDefault: vi.fn(), stopPropagation: vi.fn() })
       })
-      .mockImplementationOnce(async (opts: { title: string; actions?: Array<{ title: string; bind: string; selection?: string; onTrigger: () => void }> }) => {
-        seenTitles.push(opts.title)
-        seenActions.push((opts.actions ?? []).map(({ title, bind, selection }) => ({ title, bind, selection })))
-        return "close"
+      .mockImplementationOnce((render: () => unknown, onClose?: () => void) => {
+        renders.push(renderedText(render()))
+        onClose?.()
       })
 
     await showDoctor(ctx)
 
-    // Paging does not re-call rpc.doctor; only ctrl+r refreshes.
+    // Paging does not re-call rpc.doctor; only r refreshes.
     expect(rpc.doctor).toHaveBeenCalledTimes(2)
     expect(ui.dialog.show).toHaveBeenCalledTimes(3)
     expect(ui.dialog.clear).toHaveBeenCalledTimes(2)
-    expect(seenTitles).toEqual(["Doctor (1/3)", "Doctor (2/3)", "Doctor (1/3)"])
-    expect(seenActions[0]).toEqual([
-      { title: "Refresh", bind: "ctrl+r", selection: "none" },
-      { title: "Next", bind: "ctrl+down", selection: "none" },
-    ])
-    expect(seenActions[1]).toEqual([
-      { title: "Refresh", bind: "ctrl+r", selection: "none" },
-      { title: "Previous", bind: "ctrl+up", selection: "none" },
-      { title: "Next", bind: "ctrl+down", selection: "none" },
-    ])
+    expect(ui.dialog.select).not.toHaveBeenCalled()
+    expect(renders[0]).toContain("Doctor (1/3)")
+    expect(renders[0]).toContain("r refresh   n next   esc close")
+    expect(renders[1]).toContain("Doctor (2/3)")
+    expect(renders[1]).toContain("r refresh   p prev   n next   esc close")
+    expect(renders[2]).toContain("Doctor (1/3)")
 
-    const page1 = renderedText((ui.dialog.show.mock.calls[0]?.[0] as () => unknown)())
-    const page2 = renderedText((ui.dialog.show.mock.calls[1]?.[0] as () => unknown)())
-    const refreshed = renderedText((ui.dialog.show.mock.calls[2]?.[0] as () => unknown)())
+    const page1 = renders[0]!
+    const page2 = renders[1]!
+    const refreshed = renders[2]!
     expect(page1).toContain("v1-artifact-1")
     expect(page1).not.toContain("v1-artifact-9")
     expect(page1).toContain("static until refreshed.")
