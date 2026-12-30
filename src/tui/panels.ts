@@ -54,8 +54,10 @@ export interface DashboardContext {
 const QUOTA_CACHE_TTL_MS = 60_000
 const CLEAR_PENDING_VALUE = "__clear_pending__"
 const CREATE_PROFILE_VALUE = "__create__"
-const BACK_VALUE = "__back__"
 const UNSET_SENTINEL = "__unset__"
+const PROFILE_CREATE_BIND = "ctrl+g"
+const PROFILE_CLEAR_PENDING_BIND = "ctrl+y"
+const DIALOG_CLOSE_BIND = "escape"
 
 type ProfileEntry = Awaited<ReturnType<DashboardContext["rpc"]["profiles"]>>["profiles"][number]
 
@@ -268,23 +270,17 @@ export function statusDescription(status: DashboardStatus): string {
   return parts.join("; ")
 }
 
-/** The label of the trailing exit item appended after the six dashboard areas. */
-export const CLOSE_ITEM = { id: "__close__", label: "Close", description: "Close the dashboard menu and return to the host" }
-
-/** Builds the menu options: the six areas in contracted order plus Close. The
- * Status option shows live state; the others keep their stable descriptions. */
+/** Builds the menu options: the six areas in contracted order. The Status
+ * option shows live state; the others keep their stable descriptions. */
 export function dashboardMenuOptions(status: DashboardStatus): { title: string; value: string; description: string }[] {
-  return [
-    ...DASHBOARD_AREAS.map((area) => ({
-      title: area.label,
-      value: area.id,
-      description: area.id === "status" ? statusDescription(status) : area.description,
-    })),
-    { title: CLOSE_ITEM.label, value: CLOSE_ITEM.id, description: CLOSE_ITEM.description },
-  ]
+  return DASHBOARD_AREAS.map((area) => ({
+    title: area.label,
+    value: area.id,
+    description: area.id === "status" ? statusDescription(status) : area.description,
+  }))
 }
 
-/** Opens the looping dashboard menu (six areas plus a trailing Close exit item)
+/** Opens the looping dashboard menu (six areas plus footer Close keybind)
  * and dispatches to the chosen area. */
 export async function showDashboard(ctx: DashboardContext): Promise<void> {
   const { ui, rpc, currentSessionID } = ctx
@@ -299,8 +295,18 @@ export async function showDashboard(ctx: DashboardContext): Promise<void> {
     const choice = await ui.dialog.select({
       title: "Antigravity profile dashboard",
       options: dashboardMenuOptions(status),
+      actions: [
+        {
+          bind: DIALOG_CLOSE_BIND,
+          title: "Close",
+          selection: "none",
+          onTrigger: () => {
+            ui.dialog.clear()
+          },
+        },
+      ],
     })
-    if (choice === undefined || choice === CLOSE_ITEM.id) return
+    if (choice === undefined) return
     switch (choice) {
       case "status":
         await showStatus(ctx)
@@ -570,35 +576,53 @@ export async function showProfiles(ctx: DashboardContext): Promise<void> {
       value: profile.id,
       description: formatProfileDescription(profile),
     }))
+    let triggered: "create" | "clear-pending" | undefined
+    const actions: Array<{
+      bind: string
+      title: string
+      selection: "none"
+      onTrigger: () => void
+    }> = [
+      {
+        bind: PROFILE_CREATE_BIND,
+        title: "Create profile",
+        selection: "none",
+        onTrigger: () => {
+          triggered = "create"
+          ui.dialog.clear()
+        },
+      },
+    ]
     if (currentSessionID === undefined && pendingID !== undefined) {
-      options.push({
-        title: "Clear pending profile (use default)",
-        value: CLEAR_PENDING_VALUE,
-        description: `Stop queuing profile ${pendingID} for the next session`,
+      actions.push({
+        bind: PROFILE_CLEAR_PENDING_BIND,
+        title: "Clear pending profile",
+        selection: "none",
+        onTrigger: () => {
+          triggered = "clear-pending"
+          ui.dialog.clear()
+        },
       })
     }
-    options.push({
-      title: "Create profile",
-      value: CREATE_PROFILE_VALUE,
-      description: "Create a new agy-isolated profile",
-    })
-    options.push({
-      title: "Back",
-      value: BACK_VALUE,
-      description: "Return to the dashboard menu",
+    actions.push({
+      bind: DIALOG_CLOSE_BIND,
+      title: "Close",
+      selection: "none",
+      onTrigger: () => {
+        ui.dialog.clear()
+      },
     })
 
-    const choice = await ui.dialog.select({ title: "Profiles", options })
-    if (choice === undefined || choice === BACK_VALUE) return
-
-    if (choice === CLEAR_PENDING_VALUE) {
+    const choice = await ui.dialog.select({ title: "Profiles", options, actions })
+    if (triggered === "clear-pending") {
       await clearPendingProfile(ctx)
       continue
     }
-    if (choice === CREATE_PROFILE_VALUE) {
+    if (triggered === "create") {
       await createProfileAction(ctx)
       continue
     }
+    if (choice === undefined) return
 
     const profile = profiles.find((p) => p.id === choice)
     if (profile === undefined) continue
@@ -1115,12 +1139,23 @@ export async function showSettings(ctx: DashboardContext): Promise<void> {
 
     const choice = await ui.dialog.select({
       title: "Settings",
-      options: [
-        ...editable.map((view) => ({ title: view.key, value: view.key, description: formatSettingProvenance(view) })),
-        { title: "Back", value: BACK_VALUE, description: "Return to the dashboard menu" },
+      options: editable.map((view) => ({
+        title: view.key,
+        value: view.key,
+        description: formatSettingProvenance(view),
+      })),
+      actions: [
+        {
+          bind: DIALOG_CLOSE_BIND,
+          title: "Close",
+          selection: "none",
+          onTrigger: () => {
+            ui.dialog.clear()
+          },
+        },
       ],
     })
-    if (choice === undefined || choice === BACK_VALUE) return
+    if (choice === undefined) return
 
     const view = settings.find((v) => v.key === choice)
     if (view === undefined) continue
