@@ -664,7 +664,13 @@ describe("ProfileService.renameProfile", () => {
 
     expect(result.unchanged).toBe(false);
     expect(result.previousID).toBe("pro-old");
-    expect(result.profile).toMatchObject({ id: "pro", builtin: false, currentDefault: false });
+    expect(result.profile).toMatchObject({
+      id: "pro",
+      home: alphaHome,
+      builtin: false,
+      ownership: "plugin",
+      currentDefault: false,
+    });
     expect(result.updatedSessions).toEqual(["ses-1"]);
 
     const config = readConfigFile(f.paths.userConfigPath);
@@ -695,7 +701,13 @@ describe("ProfileService.renameProfile", () => {
     const result = await service.renameProfile({ fromID: "alpha", toID: "omega" });
 
     expect(result.unchanged).toBe(false);
-    expect(result.profile).toMatchObject({ id: "omega", builtin: false, currentDefault: true });
+    expect(result.profile).toMatchObject({
+      id: "omega",
+      home: alphaHome,
+      builtin: false,
+      ownership: "plugin",
+      currentDefault: true,
+    });
     expect(readConfigFile(f.paths.userConfigPath).default_profile).toBe("omega");
     expect(readConfigFile(f.paths.userConfigPath).profiles).toEqual({ omega: { home: alphaHome } });
   });

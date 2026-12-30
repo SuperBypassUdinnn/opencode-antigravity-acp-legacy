@@ -423,7 +423,7 @@ export class ProfileService {
       }
 
       let updatedSessions: string[] = []
-      const nextProfiles = { ...config.config.profiles }
+      let nextProfiles: Record<string, { home: string }> = { ...config.config.profiles }
       let nextDefaultProfile = config.config.default_profile
 
       if (isBuiltin) {
@@ -453,6 +453,7 @@ export class ProfileService {
             rebuilt[id] = entry
           }
         }
+        nextProfiles = rebuilt
         const updates: Record<string, unknown> = { profiles: rebuilt }
         if (config.config.default_profile === resolvedFromID) {
           updates.default_profile = toID
