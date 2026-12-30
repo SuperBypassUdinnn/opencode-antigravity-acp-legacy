@@ -38,7 +38,7 @@ interface Fixture {
   diagnostics: string[];
   activity: { hasLiveRuntime: ReturnType<typeof vi.fn>; hasLiveTurn: ReturnType<typeof vi.fn> };
   writeConfig: (config: AntigravityConfig) => void;
-  newService: () => ProfileService;
+  newService: (overrides?: Partial<Pick<ProfileServiceDeps, "parentSessionID">>) => ProfileService;
 }
 
 function createFixture(): Fixture {
@@ -84,7 +84,7 @@ function createFixture(): Fixture {
     hasLiveTurn: vi.fn(() => false),
   };
 
-  const newService = (): ProfileService =>
+  const newService = (overrides?: Partial<Pick<ProfileServiceDeps, "parentSessionID">>): ProfileService =>
     new ProfileService({
       paths,
       realHome,
@@ -95,6 +95,7 @@ function createFixture(): Fixture {
       onDiagnostic: (message: string) => {
         diagnostics.push(message);
       },
+      ...overrides,
     } as ProfileServiceDeps);
 
   return { root, paths, env, realHome, sessionBindings, diagnostics, activity, writeConfig, newService };
@@ -328,6 +329,119 @@ describe("ProfileService.resolveForSession", () => {
     expect(f.diagnostics).toHaveLength(1);
     expect(f.diagnostics[0]).toContain("session-1");
     expect(f.diagnostics[0]).toContain("alpha");
+  });
+
+  it("inherits parent named profile for direct child and persists binding", async () => {
+    const f = createFixture();
+    const parents = new Map<string, string>([["child", "parent"]]);
+    const service = f.newService({
+      parentSessionID: async (sessionID) => parents.get(sessionID),
+    });
+    await service.create({ id: "alpha" });
+    await service.bindSession("parent", "alpha");
+
+    const info = await service.resolveForSession("child");
+
+    expect(info.id).toBe("alpha");
+    expect(await f.sessionBindings.bindings()).toEqual({ parent: "alpha", child: "alpha" });
+  });
+
+  it("inherits grandparent profile when intermediate parent is unbound", async () => {
+    const f = createFixture();
+    const parents = new Map<string, string>([
+      ["grandchild", "parent"],
+      ["parent", "grandparent"],
+    ]);
+    const service = f.newService({
+      parentSessionID: async (sessionID) => parents.get(sessionID),
+    });
+    await service.create({ id: "alpha" });
+    await service.bindSession("grandparent", "alpha");
+
+    const info = await service.resolveForSession("grandchild");
+
+    expect(info.id).toBe("alpha");
+    expect(await f.sessionBindings.bindings()).toEqual({
+      grandparent: "alpha",
+      grandchild: "alpha",
+    });
+  });
+
+  it("terminates safely on parent cycle and falls back to default_profile", async () => {
+    const f = createFixture();
+    const parents = new Map<string, string>([
+      ["a", "b"],
+      ["b", "a"],
+    ]);
+    const service = f.newService({
+      parentSessionID: async (sessionID) => parents.get(sessionID),
+    });
+
+    const info = await service.resolveForSession("a");
+
+    expect(info.id).toBe("default");
+    expect(await f.sessionBindings.bindings()).toEqual({ a: "default" });
+  });
+
+  it("terminates cleanly when ancestor depth exceeds 8 and inherits at depth 8", async () => {
+    const f = createFixture();
+    const parents = new Map<string, string>();
+    for (let i = 0; i < 9; i += 1) {
+      parents.set(`s${i}`, `s${i + 1}`);
+    }
+    const service = f.newService({
+      parentSessionID: async (sessionID) => parents.get(sessionID),
+    });
+    await service.create({ id: "alpha" });
+    await service.bindSession("s9", "alpha");
+
+    // s0 -> ... -> s9 is 9 hops (> 8): falls back to default_profile.
+    const tooDeep = await service.resolveForSession("s0");
+    expect(tooDeep.id).toBe("default");
+    expect(await f.sessionBindings.get("s0")).toBe("default");
+
+    // s1 -> ... -> s9 is 8 hops (== 8): inherits alpha.
+    const atLimit = await service.resolveForSession("s1");
+    expect(atLimit.id).toBe("alpha");
+    expect(await f.sessionBindings.get("s1")).toBe("alpha");
+  });
+
+  it("falls back to default_profile when nearest bound ancestor profile was deleted", async () => {
+    const f = createFixture();
+    const parents = new Map<string, string>([
+      ["child", "parent"],
+      ["parent", "grandparent"],
+    ]);
+    const service = f.newService({
+      parentSessionID: async (sessionID) => parents.get(sessionID),
+    });
+    await service.create({ id: "alpha" });
+    await service.create({ id: "beta" });
+    await service.bindSession("parent", "alpha");
+    await service.bindSession("grandparent", "beta");
+
+    // Remove alpha from config so parent's binding is stale/deleted.
+    const betaHome = (await service.list()).find((p) => p.id === "beta")!.home;
+    f.writeConfig({ ...DEFAULT_CONFIG, profiles: { beta: { home: betaHome } } });
+
+    const info = await service.resolveForSession("child");
+
+    expect(info.id).toBe("default");
+    expect(await f.sessionBindings.get("child")).toBe("default");
+  });
+
+  it("fails open to default_profile when parentSessionID throws", async () => {
+    const f = createFixture();
+    const service = f.newService({
+      parentSessionID: async () => {
+        throw new Error("session store unavailable");
+      },
+    });
+
+    const info = await service.resolveForSession("child");
+
+    expect(info.id).toBe("default");
+    expect(await f.sessionBindings.get("child")).toBe("default");
   });
 });
 

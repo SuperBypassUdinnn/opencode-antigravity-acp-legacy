@@ -26,6 +26,7 @@ import { writeUserConfig, withPluginLock } from "../config/writer"
 const PROFILE_ID_REGEX = /^[a-z0-9][a-z0-9_-]{0,31}$/
 const RESERVED_PROFILE_ID = "default"
 const PROFILE_MUTATION_LOCK_FILENAME = "profile-mutations.lock"
+const MAX_PARENT_INHERIT_DEPTH = 8
 
 export interface ProfileInfo {
   id: string
@@ -47,6 +48,7 @@ export interface ProfileServiceDeps {
     hasLiveRuntime(profileID: string): boolean
     hasLiveTurn(profileID: string): boolean
   }
+  parentSessionID?: (sessionID: string) => Promise<string | undefined>
   onDiagnostic?: (message: string) => void
 }
 
@@ -181,8 +183,7 @@ export class ProfileService {
     const bound = bindings[sessionID]
 
     if (bound !== undefined) {
-      const profiles = config.config.profiles
-      if (bound === RESERVED_PROFILE_ID || Object.prototype.hasOwnProperty.call(profiles, bound)) {
+      if (this.isValidProfile(bound, config)) {
         return this.profileInfo(bound, config)
       }
 
@@ -197,8 +198,51 @@ export class ProfileService {
       return this.profileInfo(default_profile, config)
     }
 
-    await this.deps.sessionBindings.set(sessionID, default_profile)
-    return this.profileInfo(default_profile, config)
+    const inherited = await this.findInheritedProfile(sessionID, bindings, config)
+    const target = inherited ?? default_profile
+    await this.deps.sessionBindings.set(sessionID, target)
+    return this.profileInfo(target, config)
+  }
+
+  private isValidProfile(profileID: string, config: LoadedConfig): boolean {
+    return (
+      profileID === RESERVED_PROFILE_ID ||
+      Object.prototype.hasOwnProperty.call(config.config.profiles, profileID)
+    )
+  }
+
+  private async findInheritedProfile(
+    sessionID: string,
+    bindings: Record<string, string>,
+    config: LoadedConfig,
+  ): Promise<string | undefined> {
+    const resolveParent = this.deps.parentSessionID
+    if (resolveParent === undefined) return undefined
+
+    const visited = new Set<string>([sessionID])
+    let current = sessionID
+    for (let depth = 0; depth < MAX_PARENT_INHERIT_DEPTH; depth += 1) {
+      let parentID: string | undefined
+      try {
+        parentID = await resolveParent(current)
+      } catch (err) {
+        this.deps.onDiagnostic?.(
+          `failed to resolve parent session for "${current}"; falling back to default_profile: ` +
+            `${err instanceof Error ? err.message : String(err)}`,
+        )
+        return undefined
+      }
+      if (parentID === undefined || parentID.length === 0 || visited.has(parentID)) {
+        return undefined
+      }
+      visited.add(parentID)
+      const parentBound = bindings[parentID]
+      if (parentBound !== undefined) {
+        return this.isValidProfile(parentBound, config) ? parentBound : undefined
+      }
+      current = parentID
+    }
+    return undefined
   }
 
   async bindSession(sessionID: string, profileID: string): Promise<{ previous?: string }> {
