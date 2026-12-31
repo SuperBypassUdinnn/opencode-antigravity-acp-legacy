@@ -1,15 +1,16 @@
-// Purpose: Atomically writes the user config with mode 0600, verified private backups for legacy/unknown content, obsolete-key removal, unknown-key preservation, and plugin-lock serialization.
-// Data & Logic Flow: writeUserConfig merges DEFAULT_CONFIG with existing and updates, drops obsolete keys, validates against AntigravityConfigSchema, takes withPluginLock on the config path, backs up legacy/unknown content to legacy-backups/ with SHA-256 verification, then writes via temp file, fsync, and atomic rename.
-// Key Components: writeUserConfig, OBSOLETE_CONFIG_KEYS, withPluginLock, backupPrivateFile, BackupInfo, WriteUserConfigResult, fsyncDirectory
+// Purpose: Atomically writes the user config with mode 0600, verified private backups for legacy/unknown content, v2-to-v3 migration, obsolete-key removal, unknown-key preservation, and plugin-lock serialization.
+// Data & Logic Flow: writeUserConfig projects legacy/v2 existing content via migrateV2ConfigObject, merges DEFAULT_CONFIG with existing and updates, drops obsolete keys, validates against AntigravityConfigSchema, takes withPluginLock on the config path, backs up legacy/unknown content to legacy-backups/ with SHA-256 verification, then writes via temp file, fsync, and atomic rename. migrateUserConfigV2ToV3 runs a one-way backed-up migration under the same lock.
+// Key Components: writeUserConfig, migrateV2ConfigObject, migrateUserConfigV2ToV3, OBSOLETE_CONFIG_KEYS, withPluginLock, backupPrivateFile, BackupInfo, WriteUserConfigResult, fsyncDirectory
 
 /**
- * Atomic config writes, verified private backups, and the obsolete-key set.
+ * Atomic config writes, verified private backups, v2-to-v3 migration, and the
+ * obsolete-key set.
  *
  * Writes go to a temporary file in the target directory, are fsynced with
  * mode `0600`, and are renamed over the target atomically. Before the first
- * rewrite of v1, legacy-key, or unknown-key content, a mode `0600` backup is
- * written inside the mode `0700` `legacy-backups/` state directory and its
- * size and SHA-256 are verified. A normal v2 settings save creates no backup.
+ * rewrite of v1, v2, legacy-key, or unknown-key content, a mode `0600` backup
+ * is written inside the mode `0700` `legacy-backups/` state directory and its
+ * size and SHA-256 are verified. A normal v3 settings save creates no backup.
  *
  * All mutations are wrapped in `withPluginLock` so concurrent plugin
  * instances serialize on a state-adjacent lock target.
@@ -39,19 +40,22 @@ import {
   AntigravityConfigSchema,
   type AntigravityConfig,
   DEFAULT_CONFIG,
+  isValidAccountId,
   settingDefinition,
 } from "./schema"
 
 /**
- * Removed native keys that are obsolete in v2. The single authoritative
- * definition: imported by the loader (Task 3) and used by config writes
- * (Task 4) instead of being duplicated.
+ * Removed native and v2 keys that are obsolete in v3. The single authoritative
+ * definition: imported by the loader and used by config writes and migration
+ * instead of being duplicated.
  */
 export const OBSOLETE_CONFIG_KEYS: ReadonlySet<string> = new Set([
   "account_selection_strategy",
   "acp_auto_compact_override",
+  "acp_footer_show_profile",
   "auto_resume",
   "auto_update",
+  "builtin_profile_name",
   "cli_first",
   "claude_tool_hardening",
   "compact_system_prompt",
@@ -62,6 +66,7 @@ export const OBSOLETE_CONFIG_KEYS: ReadonlySet<string> = new Set([
   "google_search",
   "keep_thinking",
   "log_dir",
+  "max_profiles",
   "max_rate_limit_wait_seconds",
   "native_envelope",
   "pid_offset_enabled",
@@ -164,17 +169,97 @@ function mkdirRecursive(dir: string, mode: number): void {
   chmodSync(dir, mode)
 }
 
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+}
+
+function resolveLegacyBuiltinName(raw: Record<string, unknown>): string {
+  const candidate = raw.builtin_profile_name
+  return typeof candidate === "string" && isValidAccountId(candidate) ? candidate : "system"
+}
+
 /**
- * True when the existing file content is v1, legacy-key, or unknown-key
- * content: it lacks `config_version: 2`, or it carries an obsolete native key
- * or a key that is not a registered v2 setting.
+ * Transform a v2 (or v1/missing-version with legacy profile keys) config object
+ * into a v3 config object without touching the filesystem.
+ *
+ * Returns `migrated: false` unchanged when `raw.config_version === 3`.
+ */
+export function migrateV2ConfigObject(
+  raw: Record<string, unknown>,
+  options?: { builtinHome?: string; includeBuiltin?: boolean },
+): { config: Record<string, unknown>; removedKeys: string[]; migrated: boolean } {
+  if (raw.config_version === 3) {
+    return { config: { ...raw }, removedKeys: [], migrated: false }
+  }
+
+  const next: Record<string, unknown> = { ...raw }
+  const legacyBuiltin = resolveLegacyBuiltinName(raw)
+
+  const accounts: Record<string, unknown> = {}
+  if (isPlainRecord(raw.accounts)) {
+    for (const [id, entry] of Object.entries(raw.accounts)) {
+      accounts[id] = isPlainRecord(entry) ? { ...entry } : entry
+    }
+  }
+  if (isPlainRecord(raw.profiles)) {
+    for (const [id, entry] of Object.entries(raw.profiles)) {
+      accounts[id] = isPlainRecord(entry) ? { ...entry } : entry
+    }
+  }
+  if (
+    options?.includeBuiltin === true &&
+    typeof options.builtinHome === "string" &&
+    options.builtinHome.length > 0 &&
+    !Object.prototype.hasOwnProperty.call(accounts, legacyBuiltin)
+  ) {
+    accounts[legacyBuiltin] = { home: options.builtinHome }
+  }
+
+  const hasAccounts = Object.keys(accounts).length > 0
+  let defaultAccount = ""
+  if (!hasAccounts) {
+    defaultAccount = ""
+  } else if (typeof raw.default_profile === "string") {
+    defaultAccount = raw.default_profile === "default" ? legacyBuiltin : raw.default_profile
+  } else if (typeof raw.default_account === "string") {
+    defaultAccount = raw.default_account
+  } else if (Object.prototype.hasOwnProperty.call(accounts, legacyBuiltin)) {
+    defaultAccount = legacyBuiltin
+  }
+
+  delete next.profiles
+  delete next.default_profile
+
+  const removedKeys: string[] = []
+  for (const key of Object.keys(next)) {
+    if (OBSOLETE_CONFIG_KEYS.has(key)) {
+      delete next[key]
+      removedKeys.push(key)
+    }
+  }
+
+  next.config_version = 3
+  next.accounts = accounts
+  next.default_account = defaultAccount
+
+  return {
+    config: next,
+    removedKeys: removedKeys.sort(),
+    migrated: true,
+  }
+}
+
+/**
+ * True when the existing file content is v1, v2, legacy-key, or unknown-key
+ * content: its `config_version` is not 3, or it carries an obsolete key or a
+ * key that is not a registered v3 setting.
  */
 function isLegacyOrUnknownContent(existing: Record<string, unknown> | undefined): boolean {
   if (!existing) {
     return false
   }
   const version = existing["config_version"]
-  if (version === undefined || version === 1) {
+  if (version !== 3) {
     return true
   }
   for (const key of Object.keys(existing)) {
@@ -202,11 +287,89 @@ export function fsyncDirectory(dir: string): void {
   }
 }
 
+function writeAtomicPrivateJson(directory: string, configPath: string, data: Record<string, unknown>): void {
+  const tempPath = join(directory, `.antigravity.json.tmp-${process.pid}-${Date.now()}`)
+  const content = JSON.stringify(data, null, 2)
+  const fd = openSync(tempPath, "w", 0o600)
+  try {
+    fchmodSync(fd, 0o600)
+    writeSync(fd, content)
+    fsyncSync(fd)
+  } finally {
+    closeSync(fd)
+  }
+  renameSync(tempPath, configPath)
+  fsyncDirectory(directory)
+}
+
+/**
+ * Perform a one-way backed-up v2-to-v3 migration of `antigravity.json` under
+ * `withPluginLock`. Missing files and already-v3 files are no-ops. Invalid JSON
+ * throws without overwriting the file or creating a backup.
+ */
+export async function migrateUserConfigV2ToV3(input: {
+  directory: string
+  env?: NodeJS.ProcessEnv
+  now?: Date
+  resolveBuiltinHome?: (legacyBuiltinName: string) => { home: string; include: boolean }
+}): Promise<{ migrated: boolean; backup?: BackupInfo; removedKeys: string[]; path: string }> {
+  const { directory, env, now = new Date(), resolveBuiltinHome } = input
+  const configPath = join(directory, "antigravity.json")
+  const backupsDir = resolvePluginPaths(env).backupsDir
+
+  if (!existsSync(configPath)) {
+    return { migrated: false, removedKeys: [], path: configPath }
+  }
+
+  return withPluginLock(configPath, async () => {
+    if (!existsSync(configPath)) {
+      return { migrated: false, removedKeys: [], path: configPath }
+    }
+
+    let raw: unknown
+    try {
+      raw = JSON.parse(readFileSync(configPath, "utf-8"))
+    } catch (error) {
+      throw new Error(`cannot migrate user config: ${configPath} contains invalid JSON (${String(error)})`)
+    }
+    if (!isPlainRecord(raw)) {
+      throw new Error(`cannot migrate user config: ${configPath} must contain a JSON object`)
+    }
+    if (raw.config_version === 3) {
+      return { migrated: false, removedKeys: [], path: configPath }
+    }
+
+    const legacyBuiltin = resolveLegacyBuiltinName(raw)
+    const builtin = resolveBuiltinHome?.(legacyBuiltin)
+    const migrated = migrateV2ConfigObject(raw, {
+      builtinHome: builtin?.home,
+      includeBuiltin: builtin?.include,
+    })
+
+    const parsed = AntigravityConfigSchema.safeParse(migrated.config)
+    if (!parsed.success) {
+      const issues = parsed.error.issues.map((issue) => `${issue.path.join(".") || "root"}: ${issue.message}`).join("; ")
+      throw new Error(`failed to validate migrated v3 user config for ${configPath}: ${issues}`)
+    }
+
+    const backup = await backupPrivateFile(configPath, backupsDir, "v2-to-v3-migration", now)
+    writeAtomicPrivateJson(directory, configPath, migrated.config)
+
+    return {
+      migrated: true,
+      backup,
+      removedKeys: migrated.removedKeys,
+      path: configPath,
+    }
+  })
+}
+
 /**
  * Write the user config atomically. `directory` is the config directory
  * containing `antigravity.json`; `env` resolves the state directory for
- * backups. Unknown keys are preserved, known obsolete keys are dropped, and
- * the result is validated against the v2 schema before anything is written.
+ * backups. Unknown keys are preserved, known obsolete keys are dropped, v2
+ * inputs are migrated in place to v3 after backup, and the result is validated
+ * against the v3 schema before anything is written.
  */
 export async function writeUserConfig(input: {
   directory: string
@@ -233,9 +396,23 @@ export async function writeUserConfig(input: {
       }
     }
 
+    const removedKeys: string[] = []
+    let base: Record<string, unknown> | undefined = existing
+    if (existing && existing.config_version !== 3) {
+      const hasLegacyProfileKeys =
+        existing.config_version === 2 ||
+        Object.prototype.hasOwnProperty.call(existing, "profiles") ||
+        Object.prototype.hasOwnProperty.call(existing, "default_profile")
+      if (hasLegacyProfileKeys) {
+        const migrated = migrateV2ConfigObject(existing)
+        base = migrated.config
+        removedKeys.push(...migrated.removedKeys)
+      }
+    }
+
     const merged: Record<string, unknown> = { ...DEFAULT_CONFIG }
-    if (existing) {
-      for (const [key, value] of Object.entries(existing)) {
+    if (base) {
+      for (const [key, value] of Object.entries(base)) {
         merged[key] = value
       }
     }
@@ -247,14 +424,15 @@ export async function writeUserConfig(input: {
       }
     }
 
-    const removedKeys: string[] = []
     for (const key of Object.keys(merged)) {
       if (OBSOLETE_CONFIG_KEYS.has(key)) {
         delete merged[key]
-        removedKeys.push(key)
+        if (!removedKeys.includes(key)) {
+          removedKeys.push(key)
+        }
       }
     }
-    merged.config_version = 2
+    merged.config_version = 3
 
     const parsed = AntigravityConfigSchema.safeParse(merged)
     if (!parsed.success) {
@@ -271,18 +449,7 @@ export async function writeUserConfig(input: {
       backup = await backupPrivateFile(configPath, backupsDir, reason, now)
     }
 
-    const tempPath = join(directory, `.antigravity.json.tmp-${process.pid}-${Date.now()}`)
-    const content = JSON.stringify(merged, null, 2)
-    const fd = openSync(tempPath, "w", 0o600)
-    try {
-      fchmodSync(fd, 0o600)
-      writeSync(fd, content)
-      fsyncSync(fd)
-    } finally {
-      closeSync(fd)
-    }
-    renameSync(tempPath, configPath)
-    fsyncDirectory(directory)
+    writeAtomicPrivateJson(directory, configPath, merged)
 
     return {
       path: configPath,

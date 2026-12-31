@@ -1,9 +1,9 @@
-// Purpose: Single source of truth for the v2 configuration Zod schema, per-key defaults, channel/risk/scope metadata, and DEFAULT_CONFIG, exported for schema, docs, and asset generation.
+// Purpose: Single source of truth for the v3 configuration Zod schema, per-key defaults, channel/risk/scope metadata, and DEFAULT_CONFIG, exported for schema, docs, and asset generation.
 // Data & Logic Flow: AntigravityConfigSchema assembles per-key Zod schemas; SETTINGS defines each key's schema, default, channel, scope, risk, and description; DEFAULT_CONFIG is built from defaultValue entries and settingDefinition looks up keys by name.
-// Key Components: AntigravityConfigSchema, AntigravityConfig, SettingKey, SETTINGS, DEFAULT_CONFIG, settingDefinition
+// Key Components: AntigravityConfigSchema, AntigravityConfig, SettingKey, SETTINGS, DEFAULT_CONFIG, settingDefinition, ACCOUNT_ID_REGEX, isValidAccountId
 
 /**
- * Setting registry for the v2 configuration schema.
+ * Setting registry for the v3 configuration schema.
  *
  * The registry is the single source for the Zod schema, defaults, risk
  * metadata, user-only flags, provenance descriptions, generated
@@ -35,37 +35,31 @@ type SettingRisk = "normal" | "risky";
 // Per-key Zod schemas (single source of the Zod types)
 // ---------------------------------------------------------------------------
 
-const PROFILE_ID_REGEX = /^[a-z0-9][a-z0-9_-]{0,31}$/;
+export const ACCOUNT_ID_REGEX =
+  /^(?:[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}|[a-z0-9][a-z0-9_-]{0,31})$/
 
-const profileIdSchema = z
+export function isValidAccountId(id: string): boolean {
+  return id !== "default" && ACCOUNT_ID_REGEX.test(id)
+}
+
+const accountIdSchema = z
   .string()
-  .regex(PROFILE_ID_REGEX, {
-    message: `profile id must match ${PROFILE_ID_REGEX.source}`,
+  .regex(ACCOUNT_ID_REGEX, {
+    message: "account id must be a lowercase UUIDv4 or match ^[a-z0-9][a-z0-9_-]{0,31}$",
   })
   .refine((id) => id !== "default", {
-    message: "default is a reserved profile id",
-  });
-
-const builtinProfileNameSchema = z
-  .string()
-  .regex(PROFILE_ID_REGEX, {
-    message: `profile id must match ${PROFILE_ID_REGEX.source}`,
+    message: "default is a reserved account id",
   })
-  .refine((id) => id !== "default", {
-    message: "default is a reserved profile id",
-  })
-  .default("system");
 
-const profilesSchema = z
-  .record(profileIdSchema, z.object({ home: z.string() }))
+const accountsSchema = z
+  .record(accountIdSchema, z.object({ home: z.string() }))
   .refine((record) => !Object.keys(record).includes("default"), {
-    message: "default is a reserved profile id",
+    message: "default is a reserved account id",
   })
-  .default({});
+  .default({})
 
-const configVersionSchema = z.literal(2).default(2);
-const defaultProfileSchema = z.string().default("system");
-const maxProfilesSchema = z.number().int().min(1).max(10).default(5);
+const configVersionSchema = z.literal(3).default(3)
+const defaultAccountSchema = z.string().default("")
 const acpAuxRequestsSchema = z.enum(["agy", "skip"]).default("agy");
 const acpCompactionStrategySchema = z.enum(["in-place", "aux"]).default("in-place");
 
@@ -88,7 +82,6 @@ const acpSubagentShadowSessionsSchema = z.boolean().default(true);
 const acpRevertCheckpointsSchema = z.number().int().min(0).max(20).default(5);
 const acpRevertMaxForksPerProcessSchema = z.number().int().min(5).max(100).default(24);
 const acpRevertPruneOnRecycleSchema = z.boolean().default(false);
-const acpFooterShowProfileSchema = z.boolean().default(true);
 const acpFooterShowEmailSchema = z.boolean().default(true);
 const acpFooterShowQuotaSchema = z.boolean().default(true);
 const acpDeidModeSchema = z.enum(["partial", "strict"]).default("partial");
@@ -108,10 +101,8 @@ const debugSchema = z.boolean().default(false);
 
 export const AntigravityConfigSchema = z.object({
   config_version: configVersionSchema,
-  profiles: profilesSchema,
-  default_profile: defaultProfileSchema,
-  builtin_profile_name: builtinProfileNameSchema,
-  max_profiles: maxProfilesSchema,
+  accounts: accountsSchema,
+  default_account: defaultAccountSchema,
   acp_aux_requests: acpAuxRequestsSchema,
   acp_compaction_strategy: acpCompactionStrategySchema,
   agy_path: agyPathSchema,
@@ -142,7 +133,6 @@ export const AntigravityConfigSchema = z.object({
   acp_revert_checkpoints: acpRevertCheckpointsSchema,
   acp_revert_max_forks_per_process: acpRevertMaxForksPerProcessSchema,
   acp_revert_prune_on_recycle: acpRevertPruneOnRecycleSchema,
-  acp_footer_show_profile: acpFooterShowProfileSchema,
   acp_footer_show_email: acpFooterShowEmailSchema,
   acp_footer_show_quota: acpFooterShowQuotaSchema,
   debug: debugSchema,
@@ -174,57 +164,35 @@ export const SETTINGS: readonly SettingDefinition[] = [
   {
     key: "config_version",
     schema: configVersionSchema,
-    defaultValue: 2,
+    defaultValue: 3,
     channel: "dashboard",
     applies: "dashboard",
     status: "verified",
     since: "1.6.0",
     scope: "both",
-    description: "Config file format version. Literal 2; absence marks legacy input, not an error by itself. Written by explicit save or migration only; not editable as a dashboard setting.",
+    description: "Config file format version. Literal 3; v2 inputs are projected in memory on load and migrated explicitly with backup. Written by explicit save or migration only; not editable as a dashboard setting.",
   },
   {
-    key: "profiles",
-    schema: profilesSchema,
+    key: "accounts",
+    schema: accountsSchema,
     defaultValue: {},
     channel: "dashboard",
     applies: "dashboard",
     status: "verified",
     since: "1.6.0",
     scope: "user",
-    description: "Named profile map of profile id to { home: string }. Profile ids match ^[a-z0-9][a-z0-9_-]{0,31}$; default is reserved. User-config only.",
+    description: "Account map of opaque account id to { home: string }. Accepts lowercase UUIDv4 ids and legacy slugs matching ^[a-z0-9][a-z0-9_-]{0,31}$; default is reserved. User-config only.",
   },
   {
-    key: "default_profile",
-    schema: defaultProfileSchema,
-    defaultValue: "system",
+    key: "default_account",
+    schema: defaultAccountSchema,
+    defaultValue: "",
     channel: "dashboard",
     applies: "dashboard",
     status: "verified",
     since: "1.6.0",
     scope: "user",
-    description: "Profile id used for new or unmapped sessions. Must be the built-in profile id (builtin_profile_name, \"system\" by default) or an existing named profile id; \"default\" remains a reserved legacy alias. User-config only.",
-  },
-  {
-    key: "builtin_profile_name",
-    schema: builtinProfileNameSchema,
-    defaultValue: "system",
-    channel: "dashboard",
-    applies: "dashboard",
-    status: "verified",
-    since: "1.6.0",
-    scope: "user",
-    description: "Id of the built-in profile used when default_profile is unset. Matches ^[a-z0-9][a-z0-9_-]{0,31}$; \"default\" is reserved so legacy default_profile values keep aliasing to the built-in profile. User-config only.",
-  },
-  {
-    key: "max_profiles",
-    schema: maxProfilesSchema,
-    defaultValue: 5,
-    channel: "dashboard",
-    applies: "dashboard",
-    status: "verified",
-    since: "1.6.0",
-    scope: "user",
-    description: "Upper bound on named profiles. Integer from 1 to 10; counts named profiles only, excluding the built-in default. User-config only.",
+    description: "Account id used for new or unmapped sessions. Empty string when no accounts are configured; otherwise references a key in accounts. User-config only.",
   },
   {
     key: "acp_aux_requests",
@@ -561,17 +529,6 @@ export const SETTINGS: readonly SettingDefinition[] = [
     description: "Opt-in cleanup: after closing or recycling the idle primary agy child, unlink conversation .db/-wal/-shm files for expired or abandoned revert checkpoints. Fail-open; disabled by default to stay strictly inside ACP RPC boundaries.",
   },
   {
-    key: "acp_footer_show_profile",
-    schema: acpFooterShowProfileSchema,
-    defaultValue: true,
-    channel: "dashboard",
-    applies: "dashboard",
-    status: "verified",
-    since: "1.6.4",
-    scope: "both",
-    description: "Show the active or pending profile id in the OpenCode footer badge. Applies live without restarting agy.",
-  },
-  {
     key: "acp_footer_show_email",
     schema: acpFooterShowEmailSchema,
     defaultValue: true,
@@ -580,7 +537,7 @@ export const SETTINGS: readonly SettingDefinition[] = [
     status: "verified",
     since: "1.6.4",
     scope: "both",
-    description: "Show the signed-in account email in the OpenCode footer badge when terminal width is at least 96 columns. Applies live without restarting agy.",
+    description: "Show the active account identity in the OpenCode footer badge (full email at 96+ columns, local-part below 96 columns, compact id fallback when unavailable). Applies live without restarting agy.",
   },
   {
     key: "acp_footer_show_quota",

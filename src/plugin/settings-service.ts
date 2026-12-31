@@ -4,7 +4,7 @@
 
 /**
  * Settings service for the dashboard: list, save, and explicit migration of
- * the v2 configuration.
+ * the v3 configuration.
  *
  * The service is stateless: configuration is re-read through loadConfigState
  * on every call, so another process's save is observed without any persistent
@@ -12,9 +12,9 @@
  * file, through writeUserConfig (atomic, mode 0600, obsolete-key removal,
  * unknown-key preservation).
  *
- * config_version, profiles, default_profile and max_profiles are lifecycle
- * keys owned by the profile service and config format; they are not editable
- * through the dashboard settings save.
+ * config_version, accounts, and default_account are lifecycle keys owned by
+ * the account service and config format; they are not editable through the
+ * dashboard settings save.
  */
 
 import { z } from "zod"
@@ -27,9 +27,8 @@ const log = createLogger("settings-service")
 
 const PROFILE_LIFECYCLE_KEYS: readonly SettingKey[] = [
   "config_version",
-  "profiles",
-  "default_profile",
-  "max_profiles",
+  "accounts",
+  "default_account",
 ]
 
 export interface SettingView {

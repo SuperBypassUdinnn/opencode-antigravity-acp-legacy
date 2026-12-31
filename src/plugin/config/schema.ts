@@ -1,11 +1,11 @@
-// Purpose: Re-exports the v2 config schema surface from registry.ts for existing imports and provides managedGeminiDir() for the managed agy Gemini root path.
-// Data & Logic Flow: re-exports AntigravityConfigSchema, AntigravityConfig, DEFAULT_CONFIG, SETTINGS, settingDefinition, and SettingKey; managedGeminiDir resolves XDG_DATA_HOME/opencode/antigravity-acp/gemini with a ~/.local/share fallback.
-// Key Components: managedGeminiDir, AntigravityConfigSchema, DEFAULT_CONFIG, SETTINGS, settingDefinition
+// Purpose: Re-exports the v3 config schema surface from registry.ts for existing imports and provides managedGeminiDir() for the managed agy Gemini root path.
+// Data & Logic Flow: re-exports ACCOUNT_ID_REGEX, isValidAccountId, AntigravityConfigSchema, AntigravityConfig, DEFAULT_CONFIG, SETTINGS, settingDefinition, and SettingKey; managedGeminiDir resolves XDG_DATA_HOME/opencode/antigravity-acp/gemini with a ~/.local/share fallback.
+// Key Components: managedGeminiDir, ACCOUNT_ID_REGEX, isValidAccountId, AntigravityConfigSchema, DEFAULT_CONFIG, SETTINGS, settingDefinition
 
 /**
- * Configuration schema for opencode-antigravity-auth plugin (v2).
+ * Configuration schema for opencode-antigravity-auth plugin (v3).
  *
- * The v2 Zod schema, the AntigravityConfig type, and DEFAULT_CONFIG are
+ * The v3 Zod schema, the AntigravityConfig type, and DEFAULT_CONFIG are
  * assembled from the setting registry in ./registry.ts, which is the single
  * source for schema, defaults, and setting metadata (spec Section 4.1). This
  * module re-exports the registry surface so existing imports keep working,
@@ -16,9 +16,11 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 
 export {
+  ACCOUNT_ID_REGEX,
   AntigravityConfigSchema,
   type AntigravityConfig,
   DEFAULT_CONFIG,
+  isValidAccountId,
   SETTINGS,
   settingDefinition,
   type SettingKey,

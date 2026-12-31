@@ -1,13 +1,15 @@
-// Purpose: Unit tests for the v2 setting registry covering key count/coverage, defaults, profiles/max_profiles validation, compaction/thought-level validation, classification metadata, and docs/schema parity.
-// Data & Logic Flow: Vitest suites assert SETTINGS has exactly 20 unique verified keys, DEFAULT_CONFIG matches defaults, AntigravityConfigSchema validates/invalidates inputs per key, and docs/SETTINGS.md plus assets/antigravity.schema.json contain every registry key and no obsolete native key.
-// Key Components: SETTINGS, DEFAULT_CONFIG, AntigravityConfigSchema, settingDefinition
+// Purpose: Unit tests for the v3 setting registry covering key count/coverage, defaults, accounts/UUIDv4 validation, compaction/thought-level validation, classification metadata, and docs/schema parity.
+// Data & Logic Flow: Vitest suites assert SETTINGS has exactly 36 unique verified keys, DEFAULT_CONFIG matches defaults, AntigravityConfigSchema validates/invalidates inputs per key, ACCOUNT_ID_REGEX/isValidAccountId accept UUIDv4 and legacy slugs while rejecting invalid ids, and docs/SETTINGS.md plus assets/antigravity.schema.json contain every registry key and no obsolete key.
+// Key Components: SETTINGS, DEFAULT_CONFIG, AntigravityConfigSchema, settingDefinition, ACCOUNT_ID_REGEX, isValidAccountId
 
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 
 import {
+  ACCOUNT_ID_REGEX,
   AntigravityConfigSchema,
   DEFAULT_CONFIG,
+  isValidAccountId,
   SETTINGS,
   settingDefinition,
 } from "./registry";
@@ -15,10 +17,8 @@ import { DEFAULT_STRICT_MEDIA_EXTENSIONS } from "../deid/strict-settings";
 
 const REGISTRY_KEYS = [
   "config_version",
-  "profiles",
-  "default_profile",
-  "builtin_profile_name",
-  "max_profiles",
+  "accounts",
+  "default_account",
   "acp_aux_requests",
   "acp_compaction_strategy",
   "agy_path",
@@ -49,7 +49,6 @@ const REGISTRY_KEYS = [
   "acp_revert_checkpoints",
   "acp_revert_max_forks_per_process",
   "acp_revert_prune_on_recycle",
-  "acp_footer_show_profile",
   "acp_footer_show_email",
   "acp_footer_show_quota",
   "debug",
@@ -103,26 +102,29 @@ const OBSOLETE_NATIVE_KEYS = [
   "token_bucket",
   "auto_update",
   "acp_auto_compact_override",
+  "max_profiles",
+  "builtin_profile_name",
+  "acp_footer_show_profile",
 ];
 
 const schemaPath = new URL("../../../assets/antigravity.schema.json", import.meta.url);
 const docsPath = new URL("../../../docs/SETTINGS.md", import.meta.url);
 
 describe("setting registry key count and coverage", () => {
-  it("has exactly 39 verified v2 keys with unique names", () => {
-    expect(SETTINGS).toHaveLength(39);
-    expect(new Set(SETTINGS.map((def) => def.key)).size).toBe(39);
+  it("has exactly 36 verified v3 keys with unique names", () => {
+    expect(SETTINGS).toHaveLength(36);
+    expect(new Set(SETTINGS.map((def) => def.key)).size).toBe(36);
     for (const def of SETTINGS) {
       expect(def.status).toBe("verified");
     }
   });
 
-  it("covers exactly the v2 key list", () => {
+  it("covers exactly the v3 key list", () => {
     const keys = [...SETTINGS.map((def) => def.key)].sort();
     expect(keys).toEqual([...REGISTRY_KEYS].sort());
   });
 
-  it("exposes every registry key via settingDefinition and nothing else", () => {
+  it("exposes every registry key via settingDefinition and excludes retired keys", () => {
     for (const key of REGISTRY_KEYS) {
       const def = settingDefinition(key);
       expect(def).toBeDefined();
@@ -130,6 +132,11 @@ describe("setting registry key count and coverage", () => {
     }
     expect(settingDefinition("quiet_mode")).toBeUndefined();
     expect(settingDefinition("cli_first")).toBeUndefined();
+    expect(settingDefinition("max_profiles")).toBeUndefined();
+    expect(settingDefinition("builtin_profile_name")).toBeUndefined();
+    expect(settingDefinition("acp_footer_show_profile")).toBeUndefined();
+    expect(settingDefinition("profiles")).toBeUndefined();
+    expect(settingDefinition("default_profile")).toBeUndefined();
     expect(settingDefinition("nonexistent_key")).toBeUndefined();
   });
 });
@@ -168,11 +175,12 @@ describe("setting defaults", () => {
     expect(DEFAULT_CONFIG.acp_aux_requests).toBe("agy");
     expect(DEFAULT_CONFIG.acp_compaction_strategy).toBe("in-place");
     expect(DEFAULT_CONFIG).not.toHaveProperty("acp_auto_compact_override");
-    expect(DEFAULT_CONFIG.profiles).toEqual({});
-    expect(DEFAULT_CONFIG.default_profile).toBe("system");
-    expect(DEFAULT_CONFIG.builtin_profile_name).toBe("system");
-    expect(DEFAULT_CONFIG.max_profiles).toBe(5);
-    expect(DEFAULT_CONFIG.config_version).toBe(2);
+    expect(DEFAULT_CONFIG).not.toHaveProperty("max_profiles");
+    expect(DEFAULT_CONFIG).not.toHaveProperty("builtin_profile_name");
+    expect(DEFAULT_CONFIG).not.toHaveProperty("acp_footer_show_profile");
+    expect(DEFAULT_CONFIG.accounts).toEqual({});
+    expect(DEFAULT_CONFIG.default_account).toBe("");
+    expect(DEFAULT_CONFIG.config_version).toBe(3);
     // acp_thought_level is unset, not present
     expect(DEFAULT_CONFIG).not.toHaveProperty("acp_thought_level");
   });
@@ -191,100 +199,56 @@ describe("setting defaults", () => {
   });
 });
 
-describe("profiles validation", () => {
-  it("rejects the reserved default profile id in profiles", () => {
-    expect(() =>
-      AntigravityConfigSchema.parse({ profiles: { default: { home: "/x" } } }),
-    ).toThrow();
-  });
+describe("accounts and ACCOUNT_ID_REGEX validation", () => {
+  const sampleUuid = "550e8400-e29b-41d4-a716-446655440000"
 
-  it("accepts valid profile ids", () => {
+  it("exports ACCOUNT_ID_REGEX and isValidAccountId accepting legacy slugs and lowercase UUIDv4", () => {
+    expect(ACCOUNT_ID_REGEX).toBeInstanceOf(RegExp)
+    for (const valid of ["system", "free-tier", "pro-fadlonudin86", "free_tier2", "a", "a".repeat(32), sampleUuid]) {
+      expect(ACCOUNT_ID_REGEX.test(valid)).toBe(true)
+      expect(isValidAccountId(valid)).toBe(true)
+    }
+  })
+
+  it("rejects reserved default, emails, uppercase UUIDs, paths, and empty strings", () => {
+    for (const invalid of [
+      "default",
+      "a@b.com",
+      sampleUuid.toUpperCase(),
+      "550e8400-e29b-31d4-a716-446655440000",
+      "550e8400-e29b-41d4-c716-446655440000",
+      "../escape",
+      "/tmp/home",
+      "",
+      "Bad Id",
+      "PROFILE",
+      "has.dot",
+      "a".repeat(33),
+    ]) {
+      expect(isValidAccountId(invalid)).toBe(false)
+      expect(() =>
+        AntigravityConfigSchema.parse({ accounts: { [invalid]: { home: "/x" } } }),
+      ).toThrow()
+    }
+  })
+
+  it("accepts valid legacy slugs and UUIDv4 account entries", () => {
     const parsed = AntigravityConfigSchema.parse({
-      profiles: { "my-profile": { home: "/x" }, a: { home: "/y" } },
-    });
-    expect(parsed.profiles).toEqual({
-      "my-profile": { home: "/x" },
-      a: { home: "/y" },
-    });
-  });
-
-  it("rejects profile ids outside the id regex", () => {
-    expect(() =>
-      AntigravityConfigSchema.parse({ profiles: { "Bad Id": { home: "/x" } } }),
-    ).toThrow();
-    expect(() =>
-      AntigravityConfigSchema.parse({ profiles: { "PROFILE": { home: "/x" } } }),
-    ).toThrow();
-    expect(() =>
-      AntigravityConfigSchema.parse({ profiles: { "has.dot": { home: "/x" } } }),
-    ).toThrow();
-    const tooLong = "a".repeat(33);
-    expect(() =>
-      AntigravityConfigSchema.parse({ profiles: { [tooLong]: { home: "/x" } } }),
-    ).toThrow();
-  });
-
-  it("accepts profile ids at the regex bounds", () => {
-    expect(() =>
-      AntigravityConfigSchema.parse({ profiles: { a: { home: "/x" } } }),
-    ).not.toThrow();
-    const maxLen = "a".repeat(32);
-    expect(() =>
-      AntigravityConfigSchema.parse({ profiles: { [maxLen]: { home: "/x" } } }),
-    ).not.toThrow();
-  });
-});
-
-describe("builtin_profile_name validation", () => {
-  it("rejects the reserved default profile id", () => {
-    expect(() => AntigravityConfigSchema.parse({ builtin_profile_name: "default" })).toThrow();
-    expect(() =>
-      AntigravityConfigSchema.parse({ default_profile: "default", builtin_profile_name: "default" }),
-    ).toThrow();
-  });
-
-  it("accepts valid built-in profile ids", () => {
-    expect(AntigravityConfigSchema.parse({ builtin_profile_name: "system" }).builtin_profile_name).toBe(
-      "system",
-    );
-    expect(
-      AntigravityConfigSchema.parse({ builtin_profile_name: "my-main" }).builtin_profile_name,
-    ).toBe("my-main");
-    expect(AntigravityConfigSchema.parse({ builtin_profile_name: "a" }).builtin_profile_name).toBe(
-      "a",
-    );
-  });
-
-  it("rejects ids outside the profile id regex", () => {
-    expect(() => AntigravityConfigSchema.parse({ builtin_profile_name: "Bad Id" })).toThrow();
-    expect(() => AntigravityConfigSchema.parse({ builtin_profile_name: "PROFILE" })).toThrow();
-    expect(() => AntigravityConfigSchema.parse({ builtin_profile_name: "has.dot" })).toThrow();
-    const tooLong = "a".repeat(33);
-    expect(() => AntigravityConfigSchema.parse({ builtin_profile_name: tooLong })).toThrow();
-  });
-
-  it("accepts ids at the regex bounds", () => {
-    expect(() => AntigravityConfigSchema.parse({ builtin_profile_name: "a" })).not.toThrow();
-    const maxLen = "a".repeat(32);
-    expect(() => AntigravityConfigSchema.parse({ builtin_profile_name: maxLen })).not.toThrow();
-  });
-
-  it("rejects non-string values", () => {
-    expect(() => AntigravityConfigSchema.parse({ builtin_profile_name: 1 as unknown as string })).toThrow();
-    expect(() => AntigravityConfigSchema.parse({ builtin_profile_name: null as unknown as string })).toThrow();
-  });
-});
-
-describe("max_profiles bounds", () => {
-  it("accepts max_profiles 1 and 10", () => {
-    expect(() => AntigravityConfigSchema.parse({ max_profiles: 1 })).not.toThrow();
-    expect(() => AntigravityConfigSchema.parse({ max_profiles: 10 })).not.toThrow();
-  });
-  it("rejects max_profiles 0 and 11", () => {
-    expect(() => AntigravityConfigSchema.parse({ max_profiles: 0 })).toThrow();
-    expect(() => AntigravityConfigSchema.parse({ max_profiles: 11 })).toThrow();
-  });
-});
+      accounts: {
+        system: { home: "/s" },
+        "my-account": { home: "/x" },
+        [sampleUuid]: { home: "/u" },
+      },
+      default_account: sampleUuid,
+    })
+    expect(parsed.accounts).toEqual({
+      system: { home: "/s" },
+      "my-account": { home: "/x" },
+      [sampleUuid]: { home: "/u" },
+    })
+    expect(parsed.default_account).toBe(sampleUuid)
+  })
+})
 
 describe("acp_thought_level", () => {
   it("is unset by default", () => {
@@ -469,7 +433,6 @@ describe("acp_native_shell_guard settings", () => {
 
 describe("footer display settings", () => {
   const footerKeys = [
-    "acp_footer_show_profile",
     "acp_footer_show_email",
     "acp_footer_show_quota",
   ] as const;
@@ -504,8 +467,8 @@ describe("footer display settings", () => {
 });
 
 describe("classification metadata", () => {
-  it("classifies profiles, default_profile, builtin_profile_name, max_profiles as user-only dashboard keys", () => {
-    for (const key of ["profiles", "default_profile", "builtin_profile_name", "max_profiles"]) {
+  it("classifies accounts and default_account as user-only dashboard keys", () => {
+    for (const key of ["accounts", "default_account"]) {
       expect(settingDefinition(key)?.scope).toBe("user");
       expect(settingDefinition(key)?.channel).toBe("dashboard");
       expect(settingDefinition(key)?.applies).toBe("dashboard");
