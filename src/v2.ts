@@ -669,6 +669,7 @@ export const AntigravityV2Plugin = Plugin.define({
       quota: quotaService,
       auth: authService,
       modelCatalog: modelCatalogService,
+      disposeProfileStack: (profileID: string) => activeManager.disposeProfileStack(profileID),
       settings: settingsService,
       doctor: async () => {
         try {
