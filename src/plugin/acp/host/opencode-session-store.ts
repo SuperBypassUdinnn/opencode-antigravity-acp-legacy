@@ -67,6 +67,9 @@ function decodeRecord(
     ...(record.fingerprintVersion === 1 || record.fingerprintVersion === 2
       ? { fingerprintVersion: record.fingerprintVersion }
       : {}),
+    ...(typeof record.compactionEpoch === "string" && record.compactionEpoch.length > 0
+      ? { compactionEpoch: record.compactionEpoch }
+      : {}),
     ...(checkpoints !== undefined ? { checkpoints } : {}),
     ...(pendingPruneSessionIDs !== undefined ? { pendingPruneSessionIDs } : {}),
     mcpServers: Array.isArray(record.mcpServers) ? record.mcpServers : [],

@@ -335,6 +335,7 @@ interface PendingInPlaceCompaction {
   preSnapshotID: string
   preFingerprints: string[]
   preFingerprintVersion?: FingerprintVersion
+  preCompactionEpoch?: string
   preCheckpoints?: AcpSessionCheckpoint[]
   prePendingPrune?: string[]
 }
@@ -2311,6 +2312,7 @@ export class AcpRuntime {
         modelId: record.modelID,
         fingerprints: [...record.fingerprints],
         fingerprintVersion: record.fingerprintVersion ?? 1,
+        ...(record.compactionEpoch !== undefined ? { compactionEpoch: record.compactionEpoch } : {}),
         ...(record.checkpoints !== undefined
           ? { checkpoints: record.checkpoints.map((cp) => ({ ...cp, fingerprints: [...cp.fingerprints] })) }
           : {}),
@@ -2385,6 +2387,9 @@ export class AcpRuntime {
           preFingerprints: [...mapped.fingerprints],
           ...(mapped.fingerprintVersion !== undefined
             ? { preFingerprintVersion: mapped.fingerprintVersion }
+            : {}),
+          ...(mapped.compactionEpoch !== undefined
+            ? { preCompactionEpoch: mapped.compactionEpoch }
             : {}),
           ...(mapped.checkpoints !== undefined
             ? { preCheckpoints: mapped.checkpoints.map((cp) => ({ ...cp, fingerprints: [...cp.fingerprints] })) }
@@ -2577,6 +2582,7 @@ export class AcpRuntime {
         pending.preFingerprintVersion ?? 1,
         pending.preCheckpoints,
         nextPendingPrune,
+        pending.preCompactionEpoch,
       )
       const record: AcpSessionRecord = {
         v: 1,
@@ -2587,6 +2593,9 @@ export class AcpRuntime {
         fingerprints: [...pending.preFingerprints],
         ...(pending.preFingerprintVersion !== undefined
           ? { fingerprintVersion: pending.preFingerprintVersion }
+          : {}),
+        ...(pending.preCompactionEpoch !== undefined
+          ? { compactionEpoch: pending.preCompactionEpoch }
           : {}),
         ...(pending.preCheckpoints !== undefined && pending.preCheckpoints.length > 0
           ? { checkpoints: pending.preCheckpoints.map((cp) => ({ ...cp, fingerprints: [...cp.fingerprints] })) }
