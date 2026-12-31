@@ -13,7 +13,11 @@ import {
   showQuickProfilePicker,
   showQuota,
   type DashboardContext,
+  type FooterQuotaBucket,
+  type FooterQuotaSnapshot,
 } from "./tui/panels"
+
+export type { FooterQuotaBucket, FooterQuotaSnapshot }
 
 /**
  * `/antigravity` (alias `/ag`) TUI plugin: the agy-only profile dashboard.
@@ -39,6 +43,7 @@ const DEFAULT_TERMINAL_WIDTH = 120
 
 export const BADGE_EMAIL_MIN_WIDTH = 96
 export const BADGE_QUOTA_MIN_WIDTH = 72
+export const FOOTER_QUOTA_TTL_MS = 10_000
 export const QUOTA_WARN_PERCENT = 25
 export const QUOTA_ERROR_PERCENT = 10
 
@@ -52,19 +57,6 @@ export const DEFAULT_FOOTER_DISPLAY_PREFS: FooterDisplayPrefs = {
   showProfile: true,
   showEmail: true,
   showQuota: true,
-}
-
-export interface FooterQuotaBucket {
-  readonly window?: string
-  readonly group?: string
-  readonly remainingPercent?: number
-  readonly resetsAt?: string
-}
-
-export interface FooterQuotaSnapshot {
-  readonly profileID: string
-  readonly buckets: readonly FooterQuotaBucket[]
-  readonly fetchedAt: number
 }
 
 export interface FormattedFooterQuota {
@@ -321,6 +313,23 @@ function getExperimentalProviderUi(ctx: Plugin.Context): ExperimentalProviderUi 
   }
 }
 
+function toFooterQuotaSnapshot(
+  profileID: string,
+  buckets: readonly FooterQuotaBucket[],
+  fetchedAt: number,
+): FooterQuotaSnapshot {
+  return {
+    profileID,
+    buckets: buckets.map((bucket) => ({
+      window: bucket.window,
+      group: bucket.group,
+      remainingPercent: bucket.remainingPercent,
+      resetsAt: bucket.resetsAt,
+    })),
+    fetchedAt,
+  }
+}
+
 function readFooterDisplayPrefs(
   settings: ReadonlyArray<{ readonly key?: unknown; readonly effective?: unknown }> | undefined,
 ): FooterDisplayPrefs {
@@ -426,28 +435,32 @@ export const AntigravityTuiPlugin = {
       }
     }
 
+    const applyQuotaSnapshot = (snapshot: FooterQuotaSnapshot): void => {
+      setQuotaByProfile((prev) => {
+        const existing = prev[snapshot.profileID]
+        if (existing !== undefined && existing.fetchedAt > snapshot.fetchedAt) return prev
+        return { ...prev, [snapshot.profileID]: snapshot }
+      })
+    }
+
     const fetchFooterQuota = async (profileID: string): Promise<void> => {
       if (typeof rpc.quotaGet !== "function") return
       if (!footerPrefs().showQuota) return
+      const existing = quotaByProfile()[profileID]
+      if (existing !== undefined) {
+        const ageMs = Date.now() - existing.fetchedAt
+        if (ageMs >= 0 && ageMs < FOOTER_QUOTA_TTL_MS) return
+      }
+      const force = existing !== undefined
       const generation = quotaGeneration
       if (quotaFetchInFlight.get(profileID) === generation) return
       quotaFetchInFlight.set(profileID, generation)
       quotaFetchAttempted.set(profileID, generation)
       try {
-        const res = await rpc.quotaGet({ profileID, force: false })
+        const res = await rpc.quotaGet({ profileID, force })
         if (generation !== quotaGeneration) return
         if (res?.ok && Array.isArray(res.buckets)) {
-          const snapshot: FooterQuotaSnapshot = {
-            profileID,
-            buckets: res.buckets.map((bucket) => ({
-              window: bucket.window,
-              group: bucket.group,
-              remainingPercent: bucket.remainingPercent,
-              resetsAt: bucket.resetsAt,
-            })),
-            fetchedAt: res.fetchedAt,
-          }
-          setQuotaByProfile((prev) => ({ ...prev, [profileID]: snapshot }))
+          applyQuotaSnapshot(toFooterQuotaSnapshot(profileID, res.buckets, res.fetchedAt))
         }
       } catch (error) {
         // Fail open silently: keep any previous valid snapshot or omit quota segment.
@@ -587,6 +600,9 @@ export const AntigravityTuiPlugin = {
         })
         void refreshBadge({ allowNonAcp: true })
       },
+      onQuotaUpdated: (snapshot) => {
+        applyQuotaSnapshot(toFooterQuotaSnapshot(snapshot.profileID, snapshot.buckets, snapshot.fetchedAt))
+      },
     })
 
     const resolveBadgeView = (expectedRoute: "home" | "session") => {
@@ -725,26 +741,29 @@ export const AntigravityTuiPlugin = {
     }
 
     if (typeof ctx.data?.on === "function") {
+      const refreshBadgeAndFooterQuota = (sessionID: string) => {
+        if (sessionID !== currentSessionID()) return
+        scheduleRefresh()
+        const currentProfileID = badge()?.profileID
+        if (currentProfileID !== undefined && footerPrefs().showQuota) {
+          void fetchFooterQuota(currentProfileID)
+        }
+      }
       ctx.data.on("session.model.selected", (event) => {
-        if (event.data.sessionID !== currentSessionID()) return
         if (event.data.model.providerID !== ACP_PROVIDER_ID) return
-        scheduleRefresh()
-        const currentProfileID = badge()?.profileID
-        if (currentProfileID !== undefined && footerPrefs().showQuota) {
-          void fetchFooterQuota(currentProfileID)
-        }
+        refreshBadgeAndFooterQuota(event.data.sessionID)
       })
-      ctx.data.on("session.idle", (event) => {
-        if (event.data.sessionID !== currentSessionID()) return
-        scheduleRefresh()
-        const currentProfileID = badge()?.profileID
-        if (currentProfileID !== undefined && footerPrefs().showQuota) {
-          void fetchFooterQuota(currentProfileID)
-        }
+      ctx.data.on("session.execution.succeeded", (event) => {
+        refreshBadgeAndFooterQuota(event.data.sessionID)
+      })
+      ctx.data.on("session.execution.interrupted", (event) => {
+        refreshBadgeAndFooterQuota(event.data.sessionID)
       })
       ctx.data.on("session.execution.failed", (event) => {
-        if (event.data.sessionID !== currentSessionID()) return
-        scheduleRefresh()
+        refreshBadgeAndFooterQuota(event.data.sessionID)
+      })
+      ctx.data.on("session.idle", (event) => {
+        refreshBadgeAndFooterQuota(event.data.sessionID)
       })
     }
 

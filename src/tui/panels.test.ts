@@ -570,6 +570,7 @@ function makePanelHarness(overrides: {
   currentSessionID?: string
   pendingProfileID?: string
   now?: () => number
+  onQuotaUpdated?: DashboardContext["onQuotaUpdated"]
 } = {}) {
   const rpc = {
     status: vi.fn(),
@@ -615,6 +616,7 @@ function makePanelHarness(overrides: {
     now: overrides.now,
     pendingProfile,
     onStateChanged,
+    onQuotaUpdated: overrides.onQuotaUpdated,
   }
   return { ctx, rpc, ui, pendingProfile, onStateChanged }
 }
@@ -933,6 +935,71 @@ describe("showQuota (view-only dialog with r/s/esc)", () => {
     expect(rpc.profileSelect).not.toHaveBeenCalled()
     expect(rpc.quotaGet).toHaveBeenNthCalledWith(1, { profileID: "default", force: false })
     expect(rpc.quotaGet).toHaveBeenNthCalledWith(2, { profileID: "work", force: false })
+  })
+
+  it("emits onQuotaUpdated with fresh snapshots on ok responses and skips it on failures", async () => {
+    mockKeyboardHandlers.length = 0
+    const onQuotaUpdated = vi.fn()
+    const { ctx, ui } = makePanelHarness({
+      currentSessionID: "sess-1",
+      now: () => now,
+      onQuotaUpdated,
+      rpc: {
+        status: vi.fn().mockResolvedValueOnce({
+          defaultProfile: makeProfile("default"),
+          login: { signedIn: true, message: "ok" },
+        }),
+        quotaGet: vi.fn()
+          .mockResolvedValueOnce({
+            ok: true,
+            profileID: "default",
+            buckets: [{ label: "1w", group: "Gemini Models", window: "weekly", remainingPercent: 80 }],
+            fetchedAt: now,
+          })
+          .mockResolvedValueOnce({
+            ok: true,
+            profileID: "default",
+            buckets: [{ label: "1w", group: "Gemini Models", window: "weekly", remainingPercent: 72 }],
+            fetchedAt: now + 2_000,
+          })
+          .mockResolvedValueOnce({
+            ok: false,
+            profileID: "default",
+            buckets: [],
+            fetchedAt: now + 3_000,
+            error: "boom",
+          }),
+      },
+    })
+    ui.dialog.show
+      .mockImplementationOnce((render: () => unknown) => {
+        mockKeyboardHandlers.length = 0
+        render()
+        mockKeyboardHandlers[0]!({ name: "r", preventDefault: vi.fn(), stopPropagation: vi.fn() })
+      })
+      .mockImplementationOnce((render: () => unknown) => {
+        mockKeyboardHandlers.length = 0
+        render()
+        mockKeyboardHandlers[0]!({ name: "r", preventDefault: vi.fn(), stopPropagation: vi.fn() })
+      })
+      .mockImplementationOnce((render: () => unknown, onClose?: () => void) => {
+        render()
+        onClose?.()
+      })
+
+    await showQuota(ctx)
+
+    expect(onQuotaUpdated).toHaveBeenCalledTimes(2)
+    expect(onQuotaUpdated).toHaveBeenNthCalledWith(1, {
+      profileID: "default",
+      buckets: [{ label: "1w", group: "Gemini Models", window: "weekly", remainingPercent: 80 }],
+      fetchedAt: now,
+    })
+    expect(onQuotaUpdated).toHaveBeenNthCalledWith(2, {
+      profileID: "default",
+      buckets: [{ label: "1w", group: "Gemini Models", window: "weekly", remainingPercent: 72 }],
+      fetchedAt: now + 2_000,
+    })
   })
 })
 

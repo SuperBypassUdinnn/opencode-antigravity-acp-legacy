@@ -54,6 +54,7 @@ import {
   BADGE_EMAIL_MIN_WIDTH,
   BADGE_QUOTA_MIN_WIDTH,
   DEFAULT_FOOTER_DISPLAY_PREFS,
+  FOOTER_QUOTA_TTL_MS,
   formatAuthEntryStatus,
   formatFooterQuota,
   formatProfileBadge,
@@ -2423,6 +2424,207 @@ describe("footer badge slots and route guard", () => {
       })
       dispose()
     })
+  })
+
+  it("refreshes footer quota on session.execution.succeeded/failed/interrupted and syncs manual Quota refresh without overwriting fresher data", async () => {
+    let fakeNow = now
+    const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => fakeNow)
+    try {
+      let currentQuota = { fetchedAt: now, percent: 12 }
+      const quotaGet = vi.fn().mockImplementation(async () => ({
+        ok: true,
+        profileID: "work",
+        fetchedAt: currentQuota.fetchedAt,
+        buckets: [{ label: "1w", group: "Gemini Models", window: "weekly", remainingPercent: currentQuota.percent }],
+      }))
+      const h = host({
+        route: { type: "session", sessionID: "sess-exec" },
+        width: 120,
+        model: { providerID: "antigravity-acp", modelID: "gemini-helium" },
+        rpc: {
+          status: vi.fn().mockResolvedValue({
+            activeProfile: profile("work"),
+            defaultProfile: profile("default"),
+            login: { signedIn: true, message: "ok", accountEmail: "work@example.com" },
+          }),
+          quotaGet,
+        },
+      })
+      const promptClaim = h.ui.slot.mock.calls.find(
+        (call): call is [Extract<SlotClaim, { append: "prompt.footer.status" }>] =>
+          call[0].append === "prompt.footer.status",
+      )?.[0]
+
+      await createRoot(async (dispose) => {
+        let node: { props?: { children?: Array<{ props?: { onMouseUp?: () => void } }> } } | undefined
+        await vi.waitFor(() => {
+          node = promptClaim!.render({ sessionID: "sess-exec", mode: "normal", showDetails: false }) as unknown as {
+            props?: { children?: Array<{ props?: { onMouseUp?: () => void } }> }
+          }
+          expect(renderedText(node)).toBe("ag: work (work@example.com) · 1w 12%")
+        })
+        expect(quotaGet).toHaveBeenNthCalledWith(1, { profileID: "work", force: false })
+
+        fakeNow = now + 61_000
+        currentQuota = { fetchedAt: fakeNow, percent: 25 }
+        h.emit("session.execution.succeeded", {
+          type: "session.execution.succeeded",
+          data: { sessionID: "sess-exec" },
+        })
+        await vi.waitFor(() => {
+          node = promptClaim!.render({ sessionID: "sess-exec", mode: "normal", showDetails: false }) as unknown as {
+            props?: { children?: Array<{ props?: { onMouseUp?: () => void } }> }
+          }
+          expect(renderedText(node)).toBe("ag: work (work@example.com) · 1w 25%")
+        })
+        expect(quotaGet).toHaveBeenNthCalledWith(2, { profileID: "work", force: true })
+
+        fakeNow = now + 72_000
+        currentQuota = { fetchedAt: fakeNow, percent: 30 }
+        h.emit("session.execution.interrupted", {
+          type: "session.execution.interrupted",
+          data: { sessionID: "sess-exec", reason: "user" },
+        })
+        await vi.waitFor(() => {
+          expect(renderedText(promptClaim!.render({ sessionID: "sess-exec", mode: "normal", showDetails: false }))).toBe(
+            "ag: work (work@example.com) · 1w 30%",
+          )
+        })
+        expect(quotaGet).toHaveBeenNthCalledWith(3, { profileID: "work", force: true })
+
+        fakeNow = now + 83_000
+        currentQuota = { fetchedAt: fakeNow, percent: 35 }
+        h.emit("session.execution.failed", {
+          type: "session.execution.failed",
+          data: { sessionID: "sess-exec", error: "boom" },
+        })
+        await vi.waitFor(() => {
+          expect(renderedText(promptClaim!.render({ sessionID: "sess-exec", mode: "normal", showDetails: false }))).toBe(
+            "ag: work (work@example.com) · 1w 35%",
+          )
+        })
+        expect(quotaGet).toHaveBeenNthCalledWith(4, { profileID: "work", force: true })
+
+        // Opening the Quota dialog syncs its ok snapshot directly into the footer.
+        fakeNow = now + 85_000
+        currentQuota = { fetchedAt: fakeNow, percent: 50 }
+        h.ui.dialog.show.mockImplementationOnce((render: () => unknown, onClose?: () => void) => {
+          render()
+          onClose?.()
+        })
+        const [, , quotaBox] = node!.props!.children!
+        quotaBox?.props?.onMouseUp?.()
+        await vi.waitFor(() => {
+          expect(renderedText(promptClaim!.render({ sessionID: "sess-exec", mode: "normal", showDetails: false }))).toBe(
+            "ag: work (work@example.com) · 1w 50%",
+          )
+        })
+
+        // Stale older response must not overwrite the fresher 50% snapshot.
+        fakeNow = now + 96_000
+        currentQuota = { fetchedAt: now + 10_000, percent: 9 }
+        const callsBefore = quotaGet.mock.calls.length
+        h.emit("session.execution.succeeded", {
+          type: "session.execution.succeeded",
+          data: { sessionID: "sess-exec" },
+        })
+        await vi.waitFor(() => {
+          expect(quotaGet.mock.calls.length).toBeGreaterThan(callsBefore)
+        })
+        await Promise.resolve()
+        expect(renderedText(promptClaim!.render({ sessionID: "sess-exec", mode: "normal", showDetails: false }))).toBe(
+          "ag: work (work@example.com) · 1w 50%",
+        )
+        dispose()
+      })
+    } finally {
+      nowSpy.mockRestore()
+    }
+  })
+
+  it("caches footer quota for 10 seconds and bypasses the server 60s cache once stale", async () => {
+    expect(FOOTER_QUOTA_TTL_MS).toBe(10_000)
+    const baseNow = 1_800_000_000_000
+    let fakeNow = baseNow
+    const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => fakeNow)
+    try {
+      let currentPercent = 80
+      const quotaGet = vi.fn().mockImplementation(async () => ({
+        ok: true,
+        profileID: "work",
+        fetchedAt: fakeNow,
+        buckets: [{ label: "1w", group: "Gemini Models", window: "weekly", remainingPercent: currentPercent }],
+      }))
+      const h = host({
+        route: { type: "session", sessionID: "sess-ttl" },
+        width: 120,
+        model: { providerID: "antigravity-acp", modelID: "gemini-helium" },
+        rpc: {
+          status: vi.fn().mockResolvedValue({
+            activeProfile: profile("work"),
+            defaultProfile: profile("default"),
+            login: { signedIn: true, message: "ok", accountEmail: "work@example.com" },
+          }),
+          quotaGet,
+        },
+      })
+      const promptClaim = h.ui.slot.mock.calls.find(
+        (call): call is [Extract<SlotClaim, { append: "prompt.footer.status" }>] =>
+          call[0].append === "prompt.footer.status",
+      )?.[0]
+
+      await createRoot(async (dispose) => {
+        await vi.waitFor(() => {
+          expect(quotaGet).toHaveBeenCalledTimes(1)
+          expect(renderedText(promptClaim!.render({ sessionID: "sess-ttl", mode: "normal", showDetails: false }))).toBe(
+            "ag: work (work@example.com) · 1w 80%",
+          )
+        })
+        expect(quotaGet).toHaveBeenNthCalledWith(1, { profileID: "work", force: false })
+
+        // Within 10 seconds: footer cache hit skips RPC completely.
+        fakeNow = baseNow + 9_999
+        currentPercent = 70
+        h.emit("session.execution.succeeded", {
+          type: "session.execution.succeeded",
+          data: { sessionID: "sess-ttl" },
+        })
+        await Promise.resolve()
+        await Promise.resolve()
+        expect(quotaGet).toHaveBeenCalledTimes(1)
+        expect(renderedText(promptClaim!.render({ sessionID: "sess-ttl", mode: "normal", showDetails: false }))).toBe(
+          "ag: work (work@example.com) · 1w 80%",
+        )
+
+        // At 10 seconds: bypasses the 60s server cache via force: true.
+        fakeNow = baseNow + 10_000
+        h.emit("session.execution.succeeded", {
+          type: "session.execution.succeeded",
+          data: { sessionID: "sess-ttl" },
+        })
+        await vi.waitFor(() => {
+          expect(quotaGet).toHaveBeenCalledTimes(2)
+          expect(renderedText(promptClaim!.render({ sessionID: "sess-ttl", mode: "normal", showDetails: false }))).toBe(
+            "ag: work (work@example.com) · 1w 70%",
+          )
+        })
+        expect(quotaGet).toHaveBeenNthCalledWith(2, { profileID: "work", force: true })
+
+        // Negative age (backward clock skew) treats the snapshot as stale and forces refresh.
+        fakeNow = baseNow + 5_000
+        h.emit("session.execution.succeeded", {
+          type: "session.execution.succeeded",
+          data: { sessionID: "sess-ttl" },
+        })
+        await vi.waitFor(() => {
+          expect(quotaGet).toHaveBeenCalledTimes(3)
+        })
+        expect(quotaGet).toHaveBeenNthCalledWith(3, { profileID: "work", force: true })
+        dispose()
+      })
+    } finally {
+      nowSpy.mockRestore()
+    }
   })
 })
 

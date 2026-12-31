@@ -1,12 +1,12 @@
 // Purpose: Dashboard panel helpers and action flows for the /antigravity TUI that run pure logic over an injected context and call dashboard RPC methods only.
 // Data & Logic Flow: each panel action (status, profiles, quick picker, quota, settings, doctor, migrate, login) reads rpc/ui/location from the context, invokes AntigravityDashboardRpc methods, and renders results through host dialogs and toasts.
-// Key Components: DashboardContext, DashboardArea, DASHBOARD_AREAS, showDashboard, showStatus, showProfiles, showQuickProfilePicker, showLogin, showQuota, showSettings, showDoctor, showMigrate, quotaRows, formatSettingProvenance, formatSettingPromptDescription, paginateDoctorReport
+// Key Components: DashboardContext, FooterQuotaBucket, FooterQuotaSnapshot, DashboardArea, DASHBOARD_AREAS, showDashboard, showStatus, showProfiles, showQuickProfilePicker, showLogin, showQuota, showSettings, showDoctor, showMigrate, quotaRows, formatSettingProvenance, formatSettingPromptDescription, paginateDoctorReport
 
 /**
  * Dashboard panel helpers and action flows for the `/antigravity` TUI.
  *
  * Everything here is pure over an injected context `{ rpc; ui; location;
- * currentSessionID?; now?; pendingProfile?; onStateChanged? }`: host dialogs
+ * currentSessionID?; now?; pendingProfile?; onStateChanged?; onQuotaUpdated? }`: host dialogs
  * and toasts plus the text view adapter in `./view`, no web UI, no client-side
  * credential or token storage.
  * Every panel action calls dashboard RPC methods only and never imports native
@@ -46,6 +46,19 @@ interface DashboardModelApi {
   ): boolean
 }
 
+export interface FooterQuotaBucket {
+  readonly window?: string
+  readonly group?: string
+  readonly remainingPercent?: number
+  readonly resetsAt?: string
+}
+
+export interface FooterQuotaSnapshot {
+  readonly profileID: string
+  readonly buckets: readonly FooterQuotaBucket[]
+  readonly fetchedAt: number
+}
+
 /** The narrow injected context every dashboard action runs over. */
 export interface DashboardContext {
   rpc: RpcClient<typeof AntigravityDashboardRpc>
@@ -58,6 +71,7 @@ export interface DashboardContext {
     set(id: string | undefined): void
   }
   onStateChanged?: () => void
+  onQuotaUpdated?: (snapshot: FooterQuotaSnapshot) => void
 }
 
 const ACP_PROVIDER_ID = "antigravity-acp"
@@ -1043,6 +1057,13 @@ export async function showQuota(ctx: DashboardContext): Promise<void> {
     force = false
 
     const currentNow = now ? now() : Date.now()
+    if (result.ok) {
+      ctx.onQuotaUpdated?.({
+        profileID,
+        buckets: result.buckets,
+        fetchedAt: result.fetchedAt,
+      })
+    }
     const state = formatQuotaCacheState(result.fetchedAt, currentNow)
     const rows = result.ok ? quotaRows(result.buckets, { now: currentNow }) : [`Error: ${result.error}`]
     const { renderInfoView } = await import("./view")
