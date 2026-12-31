@@ -49,6 +49,9 @@ const REGISTRY_KEYS = [
   "acp_revert_checkpoints",
   "acp_revert_max_forks_per_process",
   "acp_revert_prune_on_recycle",
+  "acp_footer_show_profile",
+  "acp_footer_show_email",
+  "acp_footer_show_quota",
   "debug",
 ] as const;
 
@@ -106,9 +109,9 @@ const schemaPath = new URL("../../../assets/antigravity.schema.json", import.met
 const docsPath = new URL("../../../docs/SETTINGS.md", import.meta.url);
 
 describe("setting registry key count and coverage", () => {
-  it("has exactly 36 verified v2 keys with unique names", () => {
-    expect(SETTINGS).toHaveLength(36);
-    expect(new Set(SETTINGS.map((def) => def.key)).size).toBe(36);
+  it("has exactly 39 verified v2 keys with unique names", () => {
+    expect(SETTINGS).toHaveLength(39);
+    expect(new Set(SETTINGS.map((def) => def.key)).size).toBe(39);
     for (const def of SETTINGS) {
       expect(def.status).toBe("verified");
     }
@@ -461,6 +464,42 @@ describe("acp_native_shell_guard settings", () => {
     });
     expect(parsed.acp_native_shell_guard).toBe(false);
     expect(parsed.acp_native_shell_allowlist).toEqual(["ses_1", "ses_2"]);
+  });
+});
+
+describe("footer display settings", () => {
+  const footerKeys = [
+    "acp_footer_show_profile",
+    "acp_footer_show_email",
+    "acp_footer_show_quota",
+  ] as const;
+
+  it("defaults all footer visibility toggles to true with live dashboard metadata", () => {
+    const parsed = AntigravityConfigSchema.parse({});
+    for (const key of footerKeys) {
+      expect(parsed[key]).toBe(true);
+      expect(settingDefinition(key)).toMatchObject({
+        defaultValue: true,
+        scope: "both",
+        channel: "dashboard",
+        applies: "dashboard",
+        status: "verified",
+        since: "1.6.4",
+      });
+    }
+  });
+
+  it("rejects non-boolean values and accepts explicit false individually", () => {
+    for (const key of footerKeys) {
+      expect(() =>
+        AntigravityConfigSchema.parse({ [key]: "yes" as unknown as boolean }),
+      ).toThrow();
+      const parsed = AntigravityConfigSchema.parse({ [key]: false });
+      expect(parsed[key]).toBe(false);
+      for (const other of footerKeys) {
+        if (other !== key) expect(parsed[other]).toBe(true);
+      }
+    }
   });
 });
 

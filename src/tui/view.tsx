@@ -67,15 +67,45 @@ export function renderInfoView<Action extends string>(props: {
   )
 }
 
-/** Renders the clickable active-profile footer badge using a semantic theme color. */
+/** Renders the clickable active-profile footer badge and optional clickable
+ * quota segment using semantic theme colors. */
 export function renderProfileBadge(props: {
-  readonly text: string
-  readonly color: BadgeColor
-  readonly onClick: () => void
+  readonly text?: string
+  readonly color?: BadgeColor
+  readonly onClick?: () => void
+  readonly quotaText?: string
+  readonly quotaColor?: BadgeColor
+  readonly separatorColor?: BadgeColor
+  readonly onQuotaClick?: () => void
 }) {
-  return (
-    <box flexShrink={0} onMouseUp={props.onClick}>
-      <text fg={props.color}>{props.text}</text>
-    </box>
-  )
+  const hasProfile = props.text !== undefined && props.text !== ""
+  const hasQuota = props.quotaText !== undefined && props.quotaText !== ""
+  if (hasProfile && hasQuota) {
+    return (
+      <box flexDirection="row" flexShrink={0}>
+        <box flexShrink={0} onMouseUp={props.onClick}>
+          <text fg={props.color}>{props.text}</text>
+        </box>
+        <text fg={props.separatorColor ?? props.color}>{" · "}</text>
+        <box flexShrink={0} onMouseUp={props.onQuotaClick}>
+          <text fg={props.quotaColor ?? props.color}>{props.quotaText}</text>
+        </box>
+      </box>
+    )
+  }
+  if (hasProfile) {
+    return (
+      <box flexShrink={0} onMouseUp={props.onClick}>
+        <text fg={props.color}>{props.text}</text>
+      </box>
+    )
+  }
+  if (hasQuota) {
+    return (
+      <box flexShrink={0} onMouseUp={props.onQuotaClick}>
+        <text fg={props.quotaColor ?? props.color}>{`ag: ${props.quotaText}`}</text>
+      </box>
+    )
+  }
+  return null
 }

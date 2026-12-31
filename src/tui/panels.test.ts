@@ -47,6 +47,7 @@ import {
   formatDoctorReport,
   formatQuotaCacheState,
   formatResetStamp,
+  formatSettingPromptDescription,
   formatSettingProvenance,
   paginateDoctorReport,
   quotaRows,
@@ -162,21 +163,24 @@ describe("quotaRows", () => {
     { label: "Five Hour Limit Remaining", group: "Claude and GPT models", window: "5h", remainingPercent: 100 },
   ]
 
-  it("mirrors the agy usage shape: one header per model group, 1w and 5h tiers with two decimals and countdown", () => {
+  it("mirrors the agy usage shape: one header per model group separated by a blank line, 1w and 5h tiers with two decimals and countdown", () => {
     const fixedNow = Date.parse("2026-12-25T16:54:41Z")
     expect(quotaRows(buckets, { timeZone: "UTC", now: fixedNow })).toEqual([
       "Gemini Models",
       "  1w: 95.00% remaining, resets 28 Dec 06:29 (2d 13h 35m)",
       "  5h: 100.00% remaining, resets 24 Dec 09:44 (ready)",
+      "",
       "Claude and GPT models",
       "  1w: 50.00% remaining, resets 27 Dec 01:36 (1d 8h 42m)",
       "  5h: 100.00% remaining, timer not started",
     ])
   })
 
-  it("keeps consecutive rows under the same group header", () => {
+  it("keeps consecutive rows under the same group header without leading or trailing blank lines", () => {
     const rows = quotaRows([buckets[0]!, buckets[1]!], { timeZone: "UTC" })
     expect(rows.filter((row) => !row.startsWith(" "))).toEqual(["Gemini Models"])
+    expect(rows[0]).not.toBe("")
+    expect(rows[rows.length - 1]).not.toBe("")
   })
 
   it("falls back to the bucket label as tier and marks unknown percents", () => {
@@ -304,8 +308,10 @@ describe("dashboardMenuOptions", () => {
       "Doctor",
       "Migrate",
     ])
-    expect(options[0]?.description).toContain("session: work (/tmp/work-home, plugin)")
-    expect(options[0]?.description).toContain("default: default (/real/home, builtin)")
+    expect(options[0]?.description).toContain("session: work (plugin)")
+    expect(options[0]?.description).toContain("default: default (builtin)")
+    expect(options[0]?.description).not.toContain("/tmp/work-home")
+    expect(options[0]?.description).not.toContain("/real/home")
     expect(options[0]?.description).toContain("login: signed in")
     for (const area of DASHBOARD_AREAS) {
       if (area.id === "status") continue
@@ -334,8 +340,10 @@ describe("statusDescription", () => {
       login: { signedIn: true, message: "signed in" },
       bench: { kind: "verification_required", message: "waiting for identity verification", appealUrl: "https://example.com/appeal" },
     })
-    expect(result).toContain("session: work (/tmp/work-home, plugin)")
-    expect(result).toContain("default: default (/real/home, builtin)")
+    expect(result).toContain("session: work (plugin)")
+    expect(result).toContain("default: default (builtin)")
+    expect(result).not.toContain("/tmp/work-home")
+    expect(result).not.toContain("/real/home")
     expect(result).toContain("login: signed in")
     expect(result).toContain("bench: verification_required — waiting for identity verification")
   })
@@ -346,8 +354,9 @@ describe("statusDescription", () => {
       defaultProfile: { id: "default", home: "/real/home", builtin: true, ownership: "builtin", currentDefault: true },
       login: { signedIn: false, message: "not signed in" },
     })
-    expect(result).toContain("session: default (/real/home, builtin)")
-    expect(result).toContain("default: default (/real/home, builtin)")
+    expect(result).toContain("session: default (builtin)")
+    expect(result).toContain("default: default (builtin)")
+    expect(result).not.toContain("/real/home")
     expect(result).toContain("login: not signed in")
     expect(result).not.toContain("bench")
   })
@@ -414,7 +423,8 @@ describe("formatDoctorReport", () => {
     expect(output).toContain("agy: /usr/bin/agy")
     expect(output).toContain("reachable")
     expect(output).toContain("ACP: available (tools, forms)")
-    expect(output).toContain("Active profile: work (/tmp/work-home, plugin)")
+    expect(output).toContain("Active profile: work (plugin)")
+    expect(output).not.toContain("/tmp/work-home")
     expect(output).toContain("Bench on work: license_required")
     expect(output).toContain("https://example.com/appeal")
     expect(output).toContain("Config diagnostic: legacy-key")
@@ -750,8 +760,13 @@ describe("showProfiles (nested ESC, email/bench, Home pending)", () => {
     }
     const workOption = firstList.options.find((opt) => opt.value === "work")
     expect(workOption?.title).toContain("benched")
+    expect(workOption?.description).toContain("[plugin]")
     expect(workOption?.description).toContain("work@example.com")
     expect(workOption?.description).toContain("verification_required")
+    expect(workOption?.description).not.toContain("/tmp/work-home")
+    const defOption = firstList.options.find((opt) => opt.value === "default")
+    expect(defOption?.description).toContain("[builtin]")
+    expect(defOption?.description).not.toContain("/real/home")
     const actionMenu = ui.dialog.select.mock.calls[1]?.[0] as { title: string }
     expect(actionMenu.title).toBe("Profile work")
     const secondList = ui.dialog.select.mock.calls[2]?.[0] as { title: string }
@@ -1069,6 +1084,66 @@ describe("showSettings (nested ESC + typed editors)", () => {
       updates: { [arrSetting.key]: ["one", "two", "three"] },
       confirmRisky: false,
     })
+
+    const promptCall = ui.dialog.prompt.mock.calls[0]?.[0] as { description?: string }
+    const lines = (promptCall.description ?? "").split("\n")
+    expect(lines[0]).toBe("Default: []")
+    expect(lines[1]).toBe('Current: ["a"]')
+    expect(lines[2]).toBe('Enter a JSON array (e.g. ["a","b"]) or comma-separated values.')
+    expect(promptCall.description).not.toContain("provenance")
+    expect(promptCall.description).not.toContain("/tmp/cfg")
+  })
+
+  it("renders multiline free-text prompt descriptions without provenance", () => {
+    const numberLines = formatSettingPromptDescription(
+      view({
+        valueType: "number",
+        defaultValue: 600000,
+        effective: 120000,
+        provenance: "user",
+        sourcePath: "/tmp/cfg/antigravity.json",
+      }),
+    ).split("\n")
+    expect(numberLines).toEqual([
+      "Default: 600000",
+      "Current: 120000",
+    ])
+
+    const arrayLines = formatSettingPromptDescription(
+      view({
+        key: "acp_mcp_include",
+        valueType: "string-array",
+        defaultValue: [],
+        effective: ["a"],
+        provenance: "user",
+        sourcePath: "/tmp/cfg/antigravity.json",
+      }),
+    ).split("\n")
+    expect(arrayLines).toEqual([
+      "Default: []",
+      'Current: ["a"]',
+      'Enter a JSON array (e.g. ["a","b"]) or comma-separated values.',
+    ])
+
+    const warningLines = formatSettingPromptDescription(
+      view({
+        valueType: "string",
+        key: "agy_path",
+        defaultValue: "agy",
+        effective: "agy",
+        validation: "invalid-fallback",
+        validationMessage: "must be string",
+        restartPending: true,
+        provenance: "user",
+        sourcePath: "/tmp/cfg/antigravity.json",
+      }),
+    ).split("\n")
+    expect(warningLines).toEqual([
+      "Default: agy",
+      "Current: agy",
+      "Validation: invalid-fallback (must be string)",
+      "Restart pending: applies on the next agy spawn.",
+    ])
   })
 })
 

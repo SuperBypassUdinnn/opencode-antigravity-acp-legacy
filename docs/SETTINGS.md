@@ -50,6 +50,9 @@ confirmation before saving in the settings editor.
 | `acp_revert_checkpoints` | `5` | acp-config | turn | verified | 1.6.4 | both | - | Maximum frozen user-turn agy session checkpoints retained per primary session via proactive session/fork so reverts keep full context occupancy without replayFresh. Set 0 to disable proactive checkpointing and rely on replayFresh only. |
 | `acp_revert_max_forks_per_process` | `24` | acp-config | turn | verified | 1.6.4 | both | - | Recycle the idle primary agy acp child once this many proactive session/fork calls have been issued on that process, bounding agy 1.6.4 SQLite FD and RSS retention across forks. |
 | `acp_revert_prune_on_recycle` | `false` | acp-config | turn | verified | 1.6.4 | both | - | Opt-in cleanup: after closing or recycling the idle primary agy child, unlink conversation .db/-wal/-shm files for expired or abandoned revert checkpoints. Fail-open; disabled by default to stay strictly inside ACP RPC boundaries. |
+| `acp_footer_show_profile` | `true` | dashboard | dashboard | verified | 1.6.4 | both | - | Show the active or pending profile id in the OpenCode footer badge. Applies live without restarting agy. |
+| `acp_footer_show_email` | `true` | dashboard | dashboard | verified | 1.6.4 | both | - | Show the signed-in account email in the OpenCode footer badge when terminal width is at least 96 columns. Applies live without restarting agy. |
+| `acp_footer_show_quota` | `true` | dashboard | dashboard | verified | 1.6.4 | both | - | Show active-model-group quota remaining percentages (5h and 1w) in the OpenCode footer when terminal width is at least 72 columns. Applies live without restarting agy. |
 | `debug` | `false` | dashboard | dashboard | verified | 1.6.0 | both | - | Enable debug logging to plugin-owned state. No secrets are logged. |
 
 ## Obsolete keys

@@ -38,6 +38,9 @@ describe("v2 schema defaults", () => {
     expect(DEFAULT_CONFIG.acp_compaction_strategy).toBe("in-place");
     expect(DEFAULT_CONFIG.acp_native_shell_guard).toBe(true);
     expect(DEFAULT_CONFIG.acp_native_shell_allowlist).toEqual([]);
+    expect(DEFAULT_CONFIG.acp_footer_show_profile).toBe(true);
+    expect(DEFAULT_CONFIG.acp_footer_show_email).toBe(true);
+    expect(DEFAULT_CONFIG.acp_footer_show_quota).toBe(true);
     expect(DEFAULT_CONFIG).not.toHaveProperty("acp_auto_compact_override");
     expect(DEFAULT_CONFIG.profiles).toEqual({});
     expect(DEFAULT_CONFIG.default_profile).toBe("system");

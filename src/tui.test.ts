@@ -52,11 +52,18 @@ import { createRoot } from "solid-js"
 import {
   AntigravityTuiPlugin,
   BADGE_EMAIL_MIN_WIDTH,
+  BADGE_QUOTA_MIN_WIDTH,
+  DEFAULT_FOOTER_DISPLAY_PREFS,
   formatAuthEntryStatus,
+  formatFooterQuota,
   formatProfileBadge,
+  QUOTA_ERROR_PERCENT,
+  QUOTA_WARN_PERCENT,
   resolveBadgeColor,
+  selectFooterQuotaGroup,
   shouldRenderBadgeSlot,
 } from "./tui"
+import { renderProfileBadge } from "./tui/view"
 import {
   showDashboard,
   showDoctor,
@@ -701,11 +708,11 @@ describe("showStatus", () => {
     expect(rpc.status).toHaveBeenCalledWith({ sessionID: "sess-1" })
     expect(ui.dialog.select).not.toHaveBeenCalled()
     expect(message).toContain("work")
-    expect(message).toContain("/tmp/work-home")
     expect(message).toContain("plugin")
+    expect(message).not.toContain("/tmp/work-home")
     expect(message).toContain("default")
-    expect(message).toContain("/real/home")
     expect(message).toContain("builtin")
+    expect(message).not.toContain("/real/home")
     expect(message).toContain("signed in")
     expect(message).toContain("verification_required")
     expect(message).toContain("waiting for identity verification")
@@ -1905,6 +1912,154 @@ describe("formatProfileBadge and semantic theme colors", () => {
     expect(formatAuthEntryStatus({ profileID: "work", pending: false, signedIn: false, benched: false }))
       .toEqual({ connected: false, summary: "work · signed out", attention: "warning" })
   })
+
+  it("handles footer display toggle combinations in formatProfileBadge", () => {
+    const healthy = {
+      profileID: "work",
+      accountEmail: "dev@example.com",
+      pending: false,
+      signedIn: true,
+      benched: false,
+    }
+    expect(DEFAULT_FOOTER_DISPLAY_PREFS).toEqual({
+      showProfile: true,
+      showEmail: true,
+      showQuota: true,
+    })
+    expect(formatProfileBadge(healthy, 120, { showProfile: true, showEmail: false, showQuota: true }))
+      .toEqual({ text: "ag: work", tone: "muted" })
+    expect(formatProfileBadge(healthy, 120, { showProfile: false, showEmail: true, showQuota: true }))
+      .toEqual({ text: "ag: dev@example.com", tone: "muted" })
+    expect(formatProfileBadge({ ...healthy, pending: true }, 120, { showProfile: false, showEmail: true, showQuota: true }))
+      .toEqual({ text: "ag: dev@example.com (next)", tone: "base" })
+    expect(formatProfileBadge({ ...healthy, benched: true }, 120, { showProfile: false, showEmail: true, showQuota: true }))
+      .toEqual({ text: "ag: dev@example.com (benched)", tone: "error" })
+    expect(formatProfileBadge({ ...healthy, signedIn: false }, 120, { showProfile: false, showEmail: true, showQuota: true }))
+      .toEqual({ text: "ag: dev@example.com (signed out)", tone: "warning" })
+    expect(formatProfileBadge(healthy, 80, { showProfile: false, showEmail: true, showQuota: true }))
+      .toBeUndefined()
+    expect(formatProfileBadge(healthy, 120, { showProfile: false, showEmail: false, showQuota: true }))
+      .toBeUndefined()
+  })
+
+  it("selects active model group quota buckets and formats thresholds and tones", () => {
+    expect(BADGE_QUOTA_MIN_WIDTH).toBe(72)
+    expect(QUOTA_WARN_PERCENT).toBe(25)
+    expect(QUOTA_ERROR_PERCENT).toBe(10)
+
+    const structured = [
+      { group: "Gemini Models", window: "5h", remainingPercent: 82.4 },
+      { group: "Gemini Models", window: "weekly", remainingPercent: 93.6 },
+      { group: "Claude and GPT models", window: "5h", remainingPercent: 25 },
+      { group: "Claude and GPT models", window: "weekly", remainingPercent: 9.8 },
+    ]
+    expect(selectFooterQuotaGroup(structured, "gemini-helium").map((b) => b.group)).toEqual([
+      "Gemini Models",
+      "Gemini Models",
+    ])
+    expect(selectFooterQuotaGroup(structured, undefined).map((b) => b.group)).toEqual([
+      "Gemini Models",
+      "Gemini Models",
+    ])
+    expect(selectFooterQuotaGroup(structured, "claude-sonnet-5-5").map((b) => b.group)).toEqual([
+      "Claude and GPT models",
+      "Claude and GPT models",
+    ])
+    expect(selectFooterQuotaGroup(structured, "gpt-oss").map((b) => b.group)).toEqual([
+      "Claude and GPT models",
+      "Claude and GPT models",
+    ])
+    expect(
+      selectFooterQuotaGroup([{ window: "5h", remainingPercent: 50 }], "gemini-helium"),
+    ).toEqual([{ window: "5h", remainingPercent: 50 }])
+    expect(
+      selectFooterQuotaGroup(
+        [{ group: "Claude and GPT models", window: "5h", remainingPercent: 50 }],
+        "gemini-helium",
+      ),
+    ).toEqual([])
+
+    expect(formatFooterQuota(structured, "gemini-4-neon", 120)).toEqual({
+      text: "5h 82% · 1w 94%",
+      tone: "muted",
+    })
+    expect(formatFooterQuota(structured, "claude-opus-5-5", 72)).toEqual({
+      text: "5h 25% · 1w 10%",
+      tone: "error",
+    })
+    expect(
+      formatFooterQuota(
+        [{ group: "Claude and GPT models", window: "5h", remainingPercent: 25 }],
+        "claude-sonnet-5-5",
+        80,
+      ),
+    ).toEqual({
+      text: "5h 25%",
+      tone: "warning",
+    })
+    expect(
+      formatFooterQuota(
+        [{ group: "Gemini Models", window: "7d", remainingPercent: 77.2 }],
+        "gemini-helium",
+        80,
+      ),
+    ).toEqual({
+      text: "1w 77%",
+      tone: "muted",
+    })
+    expect(formatFooterQuota(structured, "gemini-helium", 71)).toBeUndefined()
+    expect(
+      formatFooterQuota(structured, "gemini-helium", 120, {
+        showProfile: true,
+        showEmail: true,
+        showQuota: false,
+      }),
+    ).toBeUndefined()
+    expect(
+      formatFooterQuota([{ group: "Gemini Models", window: "5h" }], "gemini-helium", 120),
+    ).toBeUndefined()
+  })
+
+  it("renders profile-only, profile+quota with distinct handlers, and quota-only footer views", () => {
+    const onProfile = vi.fn()
+    const onQuota = vi.fn()
+
+    const profileOnly = renderProfileBadge({
+      text: "ag: work",
+      color: "theme-text-muted",
+      onClick: onProfile,
+    }) as unknown as { props: { onMouseUp?: () => void } }
+    expect(renderedText(profileOnly)).toBe("ag: work")
+    profileOnly.props.onMouseUp?.()
+    expect(onProfile).toHaveBeenCalledTimes(1)
+
+    const combined = renderProfileBadge({
+      text: "ag: work (dev@example.com)",
+      color: "theme-text-muted",
+      onClick: onProfile,
+      quotaText: "5h 82% · 1w 94%",
+      quotaColor: "theme-warning",
+      separatorColor: "theme-text-muted",
+      onQuotaClick: onQuota,
+    }) as unknown as { props: { children: Array<{ props?: { onMouseUp?: () => void } }> } }
+    expect(renderedText(combined)).toBe("ag: work (dev@example.com) · 5h 82% · 1w 94%")
+    const [profileChild, , quotaChild] = combined.props.children
+    profileChild?.props?.onMouseUp?.()
+    quotaChild?.props?.onMouseUp?.()
+    expect(onProfile).toHaveBeenCalledTimes(2)
+    expect(onQuota).toHaveBeenCalledTimes(1)
+
+    const quotaOnly = renderProfileBadge({
+      quotaText: "5h 82% · 1w 94%",
+      quotaColor: "theme-text-muted",
+      onQuotaClick: onQuota,
+    }) as unknown as { props: { onMouseUp?: () => void } }
+    expect(renderedText(quotaOnly)).toBe("ag: 5h 82% · 1w 94%")
+    quotaOnly.props.onMouseUp?.()
+    expect(onQuota).toHaveBeenCalledTimes(2)
+
+    expect(renderProfileBadge({})).toBeNull()
+  })
 })
 
 describe("footer badge slots and route guard", () => {
@@ -2006,6 +2161,265 @@ describe("footer badge slots and route guard", () => {
       await vi.waitFor(() => {
         const promptNode = promptClaim!.render({ sessionID: "sess-42", mode: "normal", showDetails: false })
         expect(renderedText(promptNode)).toBe("ag: work (work@example.com)")
+      })
+      dispose()
+    })
+  })
+
+  it("wires live footer quota, settingsList prefs, independent click targets, and fails open without polling", async () => {
+    const intervalSpy = vi.spyOn(globalThis, "setInterval")
+    try {
+      const settingsPayload = {
+        settings: [
+          { key: "acp_footer_show_profile", effective: true },
+          { key: "acp_footer_show_email", effective: true },
+          { key: "acp_footer_show_quota", effective: true },
+        ],
+        diagnostics: [],
+        ignoredKeys: [],
+      }
+      const geminiQuota = {
+        ok: true,
+        fetchedAt: now,
+        buckets: [
+          { label: "5h", group: "Gemini Models", window: "5h", remainingPercent: 82 },
+          { label: "1w", group: "Gemini Models", window: "weekly", remainingPercent: 94 },
+          { label: "5h", group: "Claude and GPT models", window: "5h", remainingPercent: 18 },
+        ],
+      }
+      const quotaGet = vi.fn().mockResolvedValue(geminiQuota)
+      const h = host({
+        route: { type: "session", sessionID: "sess-q" },
+        width: 120,
+        model: { providerID: "antigravity-acp", modelID: "gemini-helium" },
+        rpc: {
+          status: vi.fn().mockResolvedValue({
+            activeProfile: profile("work"),
+            defaultProfile: profile("default"),
+            login: { signedIn: true, message: "ok", accountEmail: "work@example.com" },
+          }),
+          profiles: vi.fn().mockResolvedValue({ profiles: [profile("work")] }),
+          settingsList: vi.fn().mockImplementation(async () => settingsPayload),
+          quotaGet,
+        },
+      })
+      expect(intervalSpy).not.toHaveBeenCalled()
+
+      const promptClaim = h.ui.slot.mock.calls.find(
+        (call): call is [Extract<SlotClaim, { append: "prompt.footer.status" }>] =>
+          call[0].append === "prompt.footer.status",
+      )?.[0]
+      expect(promptClaim).toBeDefined()
+
+      await createRoot(async (dispose) => {
+        let node: { props?: { children?: Array<{ props?: { onMouseUp?: () => void } }> } } | undefined
+        await vi.waitFor(() => {
+          node = promptClaim!.render({ sessionID: "sess-q", mode: "normal", showDetails: false }) as unknown as {
+            props?: { children?: Array<{ props?: { onMouseUp?: () => void } }> }
+          }
+          expect(renderedText(node)).toBe("ag: work (work@example.com) · 5h 82% · 1w 94%")
+        })
+        expect(h.rpc.quotaGet).toHaveBeenCalledWith({ profileID: "work", force: false })
+
+        // Clicking profile opens quick picker; clicking quota opens Quota dialog.
+        const [profileBox, , quotaBox] = node!.props!.children!
+        h.ui.dialog.select.mockResolvedValueOnce(undefined)
+        profileBox?.props?.onMouseUp?.()
+        await vi.waitFor(() => {
+          expect(h.rpc.profiles).toHaveBeenCalledTimes(1)
+        })
+
+        h.ui.dialog.show.mockImplementationOnce((_render: () => unknown, onClose?: () => void) => {
+          onClose?.()
+        })
+        quotaBox?.props?.onMouseUp?.()
+        await vi.waitFor(() => {
+          expect(h.ui.dialog.show).toHaveBeenCalledTimes(1)
+        })
+
+        // Event-driven triggers fetch cached quota.
+        h.emit("session.idle", { type: "session.idle", data: { sessionID: "sess-q" } })
+        h.emit("session.model.selected", {
+          type: "session.model.selected",
+          data: { sessionID: "sess-q", model: { providerID: "antigravity-acp", modelID: "claude-sonnet-5-5" } },
+        })
+        await vi.waitFor(() => {
+          expect(quotaGet.mock.calls.length).toBeGreaterThanOrEqual(3)
+        })
+        dispose()
+      })
+    } finally {
+      intervalSpy.mockRestore()
+    }
+  })
+
+  it("deduplicates concurrent quotaGet calls and discards stale responses after onStateChanged", async () => {
+    let resolveFirst!: (value: unknown) => void
+    const firstPromise = new Promise((resolve) => {
+      resolveFirst = resolve
+    })
+    let callCount = 0
+    const quotaGet = vi.fn().mockImplementation(() => {
+      callCount += 1
+      if (callCount === 1) return firstPromise
+      return Promise.resolve({
+        ok: true,
+        fetchedAt: now + 1000,
+        buckets: [{ label: "5h", group: "Gemini Models", window: "5h", remainingPercent: 99 }],
+      })
+    })
+    const h = host({
+      withProviderUi: true,
+      route: { type: "session", sessionID: "sess-race" },
+      width: 120,
+      model: { providerID: "antigravity-acp", modelID: "gemini-helium" },
+      rpc: {
+        status: vi.fn().mockResolvedValue({
+          activeProfile: profile("work"),
+          defaultProfile: profile("default"),
+          login: { signedIn: true, message: "ok", accountEmail: "work@example.com" },
+        }),
+        profiles: vi.fn().mockResolvedValue({ profiles: [profile("work")] }),
+        profileSetDefault: vi.fn().mockResolvedValue({ ok: true }),
+        quotaGet,
+      },
+    })
+
+    const promptClaim = h.ui.slot.mock.calls.find(
+      (call): call is [Extract<SlotClaim, { append: "prompt.footer.status" }>] =>
+        call[0].append === "prompt.footer.status",
+    )?.[0]
+
+    await createRoot(async (dispose) => {
+      await vi.waitFor(() => {
+        expect(quotaGet).toHaveBeenCalledTimes(1)
+      })
+      // Concurrent session.idle while first fetch is still pending must be deduplicated.
+      h.emit("session.idle", { type: "session.idle", data: { sessionID: "sess-race" } })
+      expect(quotaGet).toHaveBeenCalledTimes(1)
+
+      // Trigger onStateChanged via /auth -> set-default, bumping quotaGeneration.
+      h.ui.dialog.select
+        .mockResolvedValueOnce("work")
+        .mockResolvedValueOnce("set-default")
+        .mockResolvedValueOnce(undefined)
+      await h.getRegistration()!.auth!.run()
+
+      await vi.waitFor(() => {
+        const node = promptClaim!.render({ sessionID: "sess-race", mode: "normal", showDetails: false })
+        expect(renderedText(node)).toBe("ag: work (work@example.com) · 5h 99%")
+      })
+
+      // Resolve the stale first response (11%) — it must be discarded.
+      resolveFirst({
+        ok: true,
+        fetchedAt: now,
+        buckets: [{ label: "5h", group: "Gemini Models", window: "5h", remainingPercent: 11 }],
+      })
+      await Promise.resolve()
+      await Promise.resolve()
+
+      const finalNode = promptClaim!.render({ sessionID: "sess-race", mode: "normal", showDetails: false })
+      expect(renderedText(finalNode)).toBe("ag: work (work@example.com) · 5h 99%")
+      dispose()
+    })
+  })
+
+  it("hides the footer completely when all toggles are false and updates live after saving Settings", async () => {
+    let settingsPayload = {
+      settings: [
+        { key: "acp_footer_show_profile", effective: true, defaultValue: true, valueType: "boolean", provenance: "default", validation: "valid", channel: "dashboard", applies: "dashboard", editable: true, risk: "normal", restartPending: false, description: "show profile" },
+        { key: "acp_footer_show_email", effective: true, defaultValue: true, valueType: "boolean", provenance: "default", validation: "valid", channel: "dashboard", applies: "dashboard", editable: true, risk: "normal", restartPending: false, description: "show email" },
+        { key: "acp_footer_show_quota", effective: true, defaultValue: true, valueType: "boolean", provenance: "default", validation: "valid", channel: "dashboard", applies: "dashboard", editable: true, risk: "normal", restartPending: false, description: "show quota" },
+      ],
+      diagnostics: [],
+      ignoredKeys: [],
+    }
+    const h = host({
+      route: { type: "session", sessionID: "sess-live" },
+      width: 120,
+      model: { providerID: "antigravity-acp", modelID: "gemini-helium" },
+      rpc: {
+        status: vi.fn().mockResolvedValue({
+          activeProfile: profile("work"),
+          defaultProfile: profile("default"),
+          login: { signedIn: true, message: "ok", accountEmail: "work@example.com" },
+        }),
+        settingsList: vi.fn().mockImplementation(async () => settingsPayload),
+        settingsSave: vi.fn().mockImplementation(async (input: { updates: Record<string, boolean> }) => {
+          settingsPayload = {
+            ...settingsPayload,
+            settings: settingsPayload.settings.map((s) =>
+              s.key in input.updates ? { ...s, effective: input.updates[s.key]! } : s,
+            ),
+          }
+          return { ok: true, value: { path: "/tmp/cfg/antigravity.json", removedKeys: [], preservedUnknownKeys: [] }, config: {} }
+        }),
+        quotaGet: vi.fn().mockResolvedValue({
+          ok: true,
+          fetchedAt: now,
+          buckets: [{ label: "5h", group: "Gemini Models", window: "5h", remainingPercent: 80 }],
+        }),
+      },
+    })
+
+    const promptClaim = h.ui.slot.mock.calls.find(
+      (call): call is [Extract<SlotClaim, { append: "prompt.footer.status" }>] =>
+        call[0].append === "prompt.footer.status",
+    )?.[0]
+
+    await createRoot(async (dispose) => {
+      await vi.waitFor(() => {
+        const node = promptClaim!.render({ sessionID: "sess-live", mode: "normal", showDetails: false })
+        expect(renderedText(node)).toBe("ag: work (work@example.com) · 5h 80%")
+      })
+
+      // Open /antigravity -> Settings and disable all three toggles.
+      h.ui.dialog.select
+        .mockResolvedValueOnce("settings")
+        .mockResolvedValueOnce("acp_footer_show_profile")
+        .mockResolvedValueOnce("false")
+        .mockResolvedValueOnce("acp_footer_show_email")
+        .mockResolvedValueOnce("false")
+        .mockResolvedValueOnce("acp_footer_show_quota")
+        .mockResolvedValueOnce("false")
+        .mockResolvedValueOnce(undefined)
+        .mockResolvedValueOnce(undefined)
+
+      await h.command.run!("")
+
+      await vi.waitFor(() => {
+        expect(promptClaim!.render({ sessionID: "sess-live", mode: "normal", showDetails: false })).toBeFalsy()
+      })
+      dispose()
+    })
+  })
+
+  it("keeps profile badge visible when settingsList or quotaGet fails", async () => {
+    const h = host({
+      route: { type: "session", sessionID: "sess-err" },
+      width: 120,
+      model: { providerID: "antigravity-acp", modelID: "gemini-helium" },
+      rpc: {
+        status: vi.fn().mockResolvedValue({
+          activeProfile: profile("work"),
+          defaultProfile: profile("default"),
+          login: { signedIn: true, message: "ok", accountEmail: "work@example.com" },
+        }),
+        settingsList: vi.fn().mockRejectedValue(new Error("settings boom")),
+        quotaGet: vi.fn().mockResolvedValue({ ok: false, fetchedAt: now, error: "quota boom" }),
+      },
+    })
+    const promptClaim = h.ui.slot.mock.calls.find(
+      (call): call is [Extract<SlotClaim, { append: "prompt.footer.status" }>] =>
+        call[0].append === "prompt.footer.status",
+    )?.[0]
+
+    await createRoot(async (dispose) => {
+      await vi.waitFor(() => {
+        expect(h.rpc.quotaGet).toHaveBeenCalledTimes(1)
+        const node = promptClaim!.render({ sessionID: "sess-err", mode: "normal", showDetails: false })
+        expect(renderedText(node)).toBe("ag: work (work@example.com)")
       })
       dispose()
     })

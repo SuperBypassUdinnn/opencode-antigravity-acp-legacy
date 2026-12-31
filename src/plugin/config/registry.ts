@@ -88,6 +88,9 @@ const acpSubagentShadowSessionsSchema = z.boolean().default(true);
 const acpRevertCheckpointsSchema = z.number().int().min(0).max(20).default(5);
 const acpRevertMaxForksPerProcessSchema = z.number().int().min(5).max(100).default(24);
 const acpRevertPruneOnRecycleSchema = z.boolean().default(false);
+const acpFooterShowProfileSchema = z.boolean().default(true);
+const acpFooterShowEmailSchema = z.boolean().default(true);
+const acpFooterShowQuotaSchema = z.boolean().default(true);
 const acpDeidModeSchema = z.enum(["partial", "strict"]).default("partial");
 const acpDeidStrictMediaExtensionsSchema = z.array(z.string()).default([...DEFAULT_STRICT_MEDIA_EXTENSIONS]);
 const acpDeidStrictDenyToolsSchema = z.array(z.string()).default([]);
@@ -139,6 +142,9 @@ export const AntigravityConfigSchema = z.object({
   acp_revert_checkpoints: acpRevertCheckpointsSchema,
   acp_revert_max_forks_per_process: acpRevertMaxForksPerProcessSchema,
   acp_revert_prune_on_recycle: acpRevertPruneOnRecycleSchema,
+  acp_footer_show_profile: acpFooterShowProfileSchema,
+  acp_footer_show_email: acpFooterShowEmailSchema,
+  acp_footer_show_quota: acpFooterShowQuotaSchema,
   debug: debugSchema,
 });
 
@@ -553,6 +559,39 @@ export const SETTINGS: readonly SettingDefinition[] = [
     since: "1.6.4",
     scope: "both",
     description: "Opt-in cleanup: after closing or recycling the idle primary agy child, unlink conversation .db/-wal/-shm files for expired or abandoned revert checkpoints. Fail-open; disabled by default to stay strictly inside ACP RPC boundaries.",
+  },
+  {
+    key: "acp_footer_show_profile",
+    schema: acpFooterShowProfileSchema,
+    defaultValue: true,
+    channel: "dashboard",
+    applies: "dashboard",
+    status: "verified",
+    since: "1.6.4",
+    scope: "both",
+    description: "Show the active or pending profile id in the OpenCode footer badge. Applies live without restarting agy.",
+  },
+  {
+    key: "acp_footer_show_email",
+    schema: acpFooterShowEmailSchema,
+    defaultValue: true,
+    channel: "dashboard",
+    applies: "dashboard",
+    status: "verified",
+    since: "1.6.4",
+    scope: "both",
+    description: "Show the signed-in account email in the OpenCode footer badge when terminal width is at least 96 columns. Applies live without restarting agy.",
+  },
+  {
+    key: "acp_footer_show_quota",
+    schema: acpFooterShowQuotaSchema,
+    defaultValue: true,
+    channel: "dashboard",
+    applies: "dashboard",
+    status: "verified",
+    since: "1.6.4",
+    scope: "both",
+    description: "Show active-model-group quota remaining percentages (5h and 1w) in the OpenCode footer when terminal width is at least 72 columns. Applies live without restarting agy.",
   },
   {
     key: "debug",

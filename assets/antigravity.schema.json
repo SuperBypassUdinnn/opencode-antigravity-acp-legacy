@@ -285,6 +285,21 @@
       "type": "boolean",
       "description": "Opt-in cleanup: after closing or recycling the idle primary agy child, unlink conversation .db/-wal/-shm files for expired or abandoned revert checkpoints. Fail-open; disabled by default to stay strictly inside ACP RPC boundaries."
     },
+    "acp_footer_show_profile": {
+      "default": true,
+      "type": "boolean",
+      "description": "Show the active or pending profile id in the OpenCode footer badge. Applies live without restarting agy."
+    },
+    "acp_footer_show_email": {
+      "default": true,
+      "type": "boolean",
+      "description": "Show the signed-in account email in the OpenCode footer badge when terminal width is at least 96 columns. Applies live without restarting agy."
+    },
+    "acp_footer_show_quota": {
+      "default": true,
+      "type": "boolean",
+      "description": "Show active-model-group quota remaining percentages (5h and 1w) in the OpenCode footer when terminal width is at least 72 columns. Applies live without restarting agy."
+    },
     "debug": {
       "default": false,
       "type": "boolean",
