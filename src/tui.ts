@@ -759,17 +759,81 @@ export const AntigravityTuiPlugin = {
     }
 
     if (typeof ctx.data?.on === "function") {
-      const refreshBadgeAndFooterQuota = (sessionID: string) => {
-        if (sessionID !== currentSessionID()) return
-        scheduleRefresh()
+      const sessionParents = new Map<string, string>()
+      const MAX_PARENT_DEPTH = 8
+      const MAX_SESSION_PARENTS = 512
+      const isDescendantOfCurrentSession = (sessionID: string): boolean => {
+        const active = currentSessionID()
+        if (active === undefined || sessionID === active) return false
+        const sessionApi = ctx.data.session
+        if (sessionApi !== undefined) {
+          if (typeof sessionApi.family === "function") {
+            try {
+              if (sessionApi.family(active).includes(sessionID)) return true
+            } catch {
+              // Fall through to root/parent map when host store lacks the session.
+            }
+          }
+          if (typeof sessionApi.root === "function") {
+            try {
+              const rootActive = sessionApi.root(active)
+              const rootTarget = sessionApi.root(sessionID)
+              if (typeof rootTarget === "string" && rootTarget !== "" && rootTarget === rootActive) {
+                return true
+              }
+            } catch {
+              // Fall through to parent map when host store lacks the session.
+            }
+          }
+        }
+        const seen = new Set<string>([sessionID])
+        let cursor: string | undefined = sessionParents.get(sessionID)
+        for (let depth = 0; depth < MAX_PARENT_DEPTH && cursor !== undefined; depth++) {
+          if (cursor === active) return true
+          if (seen.has(cursor)) return false
+          seen.add(cursor)
+          cursor = sessionParents.get(cursor)
+        }
+        return false
+      }
+      const refreshFooterQuotaOnly = (sessionID: string) => {
+        if (sessionID !== currentSessionID() && !isDescendantOfCurrentSession(sessionID)) return
         const currentAccountID = badge()?.accountID
         if (currentAccountID !== undefined && footerPrefs().showQuota) {
           void fetchFooterQuota(currentAccountID)
         }
       }
+      const refreshBadgeAndFooterQuota = (sessionID: string) => {
+        if (sessionID === currentSessionID()) {
+          scheduleRefresh()
+        }
+        refreshFooterQuotaOnly(sessionID)
+      }
+      ctx.data.on("session.created", (event) => {
+        if (event.data.parentID !== undefined) {
+          sessionParents.delete(event.data.sessionID)
+          sessionParents.set(event.data.sessionID, event.data.parentID)
+          if (sessionParents.size > MAX_SESSION_PARENTS) {
+            const oldest = sessionParents.keys().next().value
+            if (oldest !== undefined) sessionParents.delete(oldest)
+          }
+        }
+      })
       ctx.data.on("session.model.selected", (event) => {
         if (event.data.model.providerID !== ACP_PROVIDER_ID) return
         refreshBadgeAndFooterQuota(event.data.sessionID)
+      })
+      ctx.data.on("session.usage.updated", (event) => {
+        refreshFooterQuotaOnly(event.data.sessionID)
+      })
+      ctx.data.on("session.step.ended", (event) => {
+        refreshFooterQuotaOnly(event.data.sessionID)
+      })
+      ctx.data.on("session.tool.success", (event) => {
+        refreshFooterQuotaOnly(event.data.sessionID)
+      })
+      ctx.data.on("session.tool.failed", (event) => {
+        refreshFooterQuotaOnly(event.data.sessionID)
       })
       ctx.data.on("session.execution.succeeded", (event) => {
         refreshBadgeAndFooterQuota(event.data.sessionID)

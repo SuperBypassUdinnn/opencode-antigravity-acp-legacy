@@ -276,6 +276,8 @@ function host(overrides: {
   withProviderUi?: boolean
   withModelSet?: boolean
   initialPendingProfileID?: string
+  sessionFamily?: (sessionID: string) => string[]
+  sessionRoot?: (sessionID: string) => string
 } = {}) {
   const rpc = rpcClient(overrides.rpc)
   const ui = uiHost({ withModelSet: overrides.withModelSet })
@@ -322,6 +324,14 @@ function host(overrides: {
           eventHandlers.set(type, (eventHandlers.get(type) ?? []).filter((h) => h !== handler))
         }
       }),
+      ...(overrides.sessionFamily !== undefined || overrides.sessionRoot !== undefined
+        ? {
+            session: {
+              ...(overrides.sessionFamily !== undefined ? { family: overrides.sessionFamily } : {}),
+              ...(overrides.sessionRoot !== undefined ? { root: overrides.sessionRoot } : {}),
+            },
+          }
+        : {}),
     } as unknown as Plugin.Context["data"],
     ui: ui as unknown as Plugin.Context["ui"],
     keymap: { layer: (factory: () => KeymapLayer) => { layer = factory() } },
@@ -1835,6 +1845,208 @@ describe("renderProfileBadge click targets, quota dedupe, live settings, and non
         await vi.waitFor(() => { expect(quotaGet.mock.calls.length).toBeGreaterThan(callsBefore) })
         await Promise.resolve()
         expect(renderedText(promptClaim!.render({ sessionID: "sess-exec", mode: "normal", showDetails: false }))).toBe("ag: alice@example.com · 1w 50%")
+        dispose()
+      })
+    } finally {
+      nowSpy.mockRestore()
+    }
+  })
+
+  it("refreshes footer quota when background subagent steps or completes without polling status, and ignores unrelated sessions", async () => {
+    let fakeNow = now
+    const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => fakeNow)
+    try {
+      let currentQuota = { fetchedAt: now, percent: 80 }
+      const quotaGet = vi.fn().mockImplementation(async () => ({
+        ok: true,
+        accountID: UUID_A,
+        fetchedAt: currentQuota.fetchedAt,
+        buckets: [{ label: "1w", group: "Gemini Models", window: "weekly", remainingPercent: currentQuota.percent }],
+      }))
+      const status = vi.fn().mockResolvedValue({
+        accountCount: 1,
+        activeAccount: account(UUID_A, { currentDefault: true }),
+        defaultAccount: account(UUID_A, { currentDefault: true }),
+        login: { signedIn: true, message: "ok", accountEmail: "alice@example.com" },
+      })
+      const h = host({
+        route: { type: "session", sessionID: "sess-parent" },
+        width: 120,
+        model: { providerID: "antigravity-acp", modelID: "gemini-helium" },
+        sessionFamily: (id) => (id === "sess-parent" ? ["sess-parent", "sess-child-family"] : [id]),
+        rpc: { status, quotaGet },
+      })
+      const promptClaim = h.ui.slot.mock.calls.find((call): call is [Extract<SlotClaim, { append: "prompt.footer.status" }>] => call[0].append === "prompt.footer.status")?.[0]
+
+      await createRoot(async (dispose) => {
+        await vi.waitFor(() => {
+          expect(renderedText(promptClaim!.render({ sessionID: "sess-parent", mode: "normal", showDetails: false }))).toBe("ag: alice@example.com · 1w 80%")
+        })
+        const statusCallsAfterMount = status.mock.calls.length
+
+        // Unrelated session events must not trigger quota or status refresh.
+        fakeNow = now + 11_000
+        currentQuota = { fetchedAt: fakeNow, percent: 65 }
+        const quotaCallsBeforeUnrelated = quotaGet.mock.calls.length
+        h.emit("session.step.ended", { type: "session.step.ended", data: { sessionID: "sess-other" } })
+        h.emit("session.execution.succeeded", { type: "session.execution.succeeded", data: { sessionID: "sess-other" } })
+        await Promise.resolve()
+        await Promise.resolve()
+        expect(quotaGet).toHaveBeenCalledTimes(quotaCallsBeforeUnrelated)
+        expect(status).toHaveBeenCalledTimes(statusCallsAfterMount)
+
+        // Child discovered via ctx.data.session.family refreshes footer quota on step end.
+        h.emit("session.step.ended", { type: "session.step.ended", data: { sessionID: "sess-child-family" } })
+        await vi.waitFor(() => {
+          expect(renderedText(promptClaim!.render({ sessionID: "sess-parent", mode: "normal", showDetails: false }))).toBe("ag: alice@example.com · 1w 65%")
+        })
+        expect(status).toHaveBeenCalledTimes(statusCallsAfterMount)
+
+        // Nested child discovered via session.created parentID chain refreshes footer quota on completion.
+        h.emit("session.created", { type: "session.created", data: { sessionID: "sess-child-created", parentID: "sess-parent" } })
+        h.emit("session.created", { type: "session.created", data: { sessionID: "sess-grandchild", parentID: "sess-child-created" } })
+        fakeNow = now + 22_000
+        currentQuota = { fetchedAt: fakeNow, percent: 50 }
+        h.emit("session.execution.succeeded", { type: "session.execution.succeeded", data: { sessionID: "sess-grandchild" } })
+        await vi.waitFor(() => {
+          expect(renderedText(promptClaim!.render({ sessionID: "sess-parent", mode: "normal", showDetails: false }))).toBe("ag: alice@example.com · 1w 50%")
+        })
+        expect(status).toHaveBeenCalledTimes(statusCallsAfterMount)
+
+        // Mid-turn events inside a single long agy turn refresh quota every >= 10s without polling status.
+        fakeNow = now + 33_000
+        currentQuota = { fetchedAt: fakeNow, percent: 44 }
+        h.emit("session.usage.updated", { type: "session.usage.updated", data: { sessionID: "sess-parent" } })
+        await vi.waitFor(() => {
+          expect(renderedText(promptClaim!.render({ sessionID: "sess-parent", mode: "normal", showDetails: false }))).toBe("ag: alice@example.com · 1w 44%")
+        })
+        fakeNow = now + 44_000
+        currentQuota = { fetchedAt: fakeNow, percent: 39 }
+        h.emit("session.tool.success", { type: "session.tool.success", data: { sessionID: "sess-parent" } })
+        await vi.waitFor(() => {
+          expect(renderedText(promptClaim!.render({ sessionID: "sess-parent", mode: "normal", showDetails: false }))).toBe("ag: alice@example.com · 1w 39%")
+        })
+        fakeNow = now + 55_000
+        currentQuota = { fetchedAt: fakeNow, percent: 31 }
+        h.emit("session.tool.failed", { type: "session.tool.failed", data: { sessionID: "sess-child-family" } })
+        await vi.waitFor(() => {
+          expect(renderedText(promptClaim!.render({ sessionID: "sess-parent", mode: "normal", showDetails: false }))).toBe("ag: alice@example.com · 1w 31%")
+        })
+        expect(status).toHaveBeenCalledTimes(statusCallsAfterMount)
+
+        // Sub-10s mid-turn/child events are throttled by FOOTER_QUOTA_TTL_MS.
+        fakeNow = now + 60_000
+        currentQuota = { fetchedAt: fakeNow, percent: 25 }
+        const callsBeforeThrottle = quotaGet.mock.calls.length
+        h.emit("session.usage.updated", { type: "session.usage.updated", data: { sessionID: "sess-parent" } })
+        h.emit("session.tool.success", { type: "session.tool.success", data: { sessionID: "sess-child-family" } })
+        await Promise.resolve()
+        await Promise.resolve()
+        expect(quotaGet).toHaveBeenCalledTimes(callsBeforeThrottle)
+
+        // Parent chain deeper than MAX_PARENT_DEPTH (8) and cycles must not match or loop.
+        let prev = "sess-parent"
+        for (let i = 1; i <= 9; i++) {
+          const next = `sess-depth-${i}`
+          h.emit("session.created", { type: "session.created", data: { sessionID: next, parentID: prev } })
+          prev = next
+        }
+        h.emit("session.created", { type: "session.created", data: { sessionID: "sess-cycle-a", parentID: "sess-cycle-b" } })
+        h.emit("session.created", { type: "session.created", data: { sessionID: "sess-cycle-b", parentID: "sess-cycle-a" } })
+        fakeNow = now + 70_000
+        currentQuota = { fetchedAt: fakeNow, percent: 15 }
+        h.emit("session.step.ended", { type: "session.step.ended", data: { sessionID: "sess-depth-9" } })
+        h.emit("session.step.ended", { type: "session.step.ended", data: { sessionID: "sess-cycle-a" } })
+        await Promise.resolve()
+        await Promise.resolve()
+        expect(quotaGet).toHaveBeenCalledTimes(callsBeforeThrottle)
+        dispose()
+      })
+    } finally {
+      nowSpy.mockRestore()
+    }
+  })
+
+  it("ignores empty or undefined session root() matches and honors non-empty shared root()", async () => {
+    let fakeNow = now
+    const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => fakeNow)
+    try {
+      let currentQuota = { fetchedAt: now, percent: 80 }
+      const quotaGet = vi.fn().mockImplementation(async () => ({
+        ok: true,
+        accountID: UUID_A,
+        fetchedAt: currentQuota.fetchedAt,
+        buckets: [{ label: "1w", group: "Gemini Models", window: "weekly", remainingPercent: currentQuota.percent }],
+      }))
+      const h = host({
+        route: { type: "session", sessionID: "sess-active" },
+        width: 120,
+        model: { providerID: "antigravity-acp", modelID: "gemini-helium" },
+        sessionRoot: (id) => {
+          if (id === "sess-shared-child") return "sess-active"
+          if (id === "sess-empty-root") return ""
+          return id === "sess-active" ? "" : ""
+        },
+        rpc: {
+          status: vi.fn().mockResolvedValue({
+            accountCount: 1,
+            activeAccount: account(UUID_A, { currentDefault: true }),
+            defaultAccount: account(UUID_A, { currentDefault: true }),
+            login: { signedIn: true, message: "ok", accountEmail: "alice@example.com" },
+          }),
+          quotaGet,
+        },
+      })
+      const promptClaim = h.ui.slot.mock.calls.find((call): call is [Extract<SlotClaim, { append: "prompt.footer.status" }>] => call[0].append === "prompt.footer.status")?.[0]
+      await createRoot(async (dispose) => {
+        await vi.waitFor(() => {
+          expect(renderedText(promptClaim!.render({ sessionID: "sess-active", mode: "normal", showDetails: false }))).toBe("ag: alice@example.com · 1w 80%")
+        })
+        const before = quotaGet.mock.calls.length
+        fakeNow = now + 15_000
+        currentQuota = { fetchedAt: fakeNow, percent: 40 }
+        // Both return "" -> must NOT be treated as same family.
+        h.emit("session.step.ended", { type: "session.step.ended", data: { sessionID: "sess-empty-root" } })
+        await Promise.resolve()
+        await Promise.resolve()
+        expect(quotaGet).toHaveBeenCalledTimes(before)
+        dispose()
+      })
+
+      // Non-empty matching root refreshes footer quota.
+      fakeNow = now
+      currentQuota = { fetchedAt: now, percent: 80 }
+      const hMatch = host({
+        route: { type: "session", sessionID: "sess-active" },
+        width: 120,
+        model: { providerID: "antigravity-acp", modelID: "gemini-helium" },
+        sessionRoot: (id) => (id === "sess-active" || id === "sess-shared-child" ? "root-1" : "root-other"),
+        rpc: {
+          status: vi.fn().mockResolvedValue({
+            accountCount: 1,
+            activeAccount: account(UUID_A, { currentDefault: true }),
+            defaultAccount: account(UUID_A, { currentDefault: true }),
+            login: { signedIn: true, message: "ok", accountEmail: "alice@example.com" },
+          }),
+          quotaGet,
+        },
+      })
+      const matchClaim = hMatch.ui.slot.mock.calls.find((call): call is [Extract<SlotClaim, { append: "prompt.footer.status" }>] => call[0].append === "prompt.footer.status")?.[0]
+      await createRoot(async (dispose) => {
+        await vi.waitFor(() => {
+          expect(renderedText(matchClaim!.render({ sessionID: "sess-active", mode: "normal", showDetails: false }))).toBe("ag: alice@example.com · 1w 80%")
+        })
+        const before = quotaGet.mock.calls.length
+        fakeNow = now + 15_000
+        currentQuota = { fetchedAt: fakeNow, percent: 42 }
+        hMatch.emit("session.step.ended", { type: "session.step.ended", data: { sessionID: "sess-other" } })
+        await Promise.resolve()
+        await Promise.resolve()
+        expect(quotaGet).toHaveBeenCalledTimes(before)
+        hMatch.emit("session.step.ended", { type: "session.step.ended", data: { sessionID: "sess-shared-child" } })
+        await vi.waitFor(() => {
+          expect(renderedText(matchClaim!.render({ sessionID: "sess-active", mode: "normal", showDetails: false }))).toBe("ag: alice@example.com · 1w 42%")
+        })
         dispose()
       })
     } finally {
