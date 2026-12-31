@@ -226,16 +226,24 @@ try {
     if (spawnRecord.home !== home) {
       throw new Error(`ACP child did not receive the isolated HOME: ${String(spawnRecord.home)}`)
     }
-    if (spawnRecord.pin !== null) {
-      throw new Error("Builtin default profile must not force file token storage")
+    if (spawnRecord.pin !== "true") {
+      throw new Error("Builtin default profile must pin file token storage on derived profile root")
     }
     if (spawnRecord.xdgConfigHome !== null || spawnRecord.xdgDataHome !== null) {
       throw new Error("ACP child inherited blocked XDG credential/state environment variables")
     }
   }
-  const managedGeminiDir = join(temporary, "data", "opencode", "antigravity-acp", "gemini")
-  if (!spawns.some((record) => record.args.includes(managedGeminiDir))) {
-    throw new Error("Primary ACP child did not use the managed gemini directory")
+  const builtinGeminiDir = join(
+    temporary,
+    "state",
+    "opencode-antigravity-acp",
+    "profiles",
+    "builtin",
+    "home",
+    ".gemini",
+  )
+  if (!spawns.some((record) => record.args.includes(builtinGeminiDir))) {
+    throw new Error("Primary ACP child did not use the derived built-in gemini directory")
   }
 
   const rpcs = records.filter((record) => record.kind === "rpc")

@@ -36,7 +36,7 @@ import type { RpcHandlers } from "@opencode/plugin/promise/rpc"
 
 import type { DoctorReport } from "./doctor"
 import type { BenchRecord, ProfileHealthService } from "./profiles/health"
-import type { ProfileInfo, RenameProfileResult } from "./profiles/service"
+import { isDefaultHomeProfile, type ProfileInfo, type RenameProfileResult } from "./profiles/service"
 import type { ProfileRequestRouter } from "./profiles/router"
 import type { QuotaService } from "./profiles/quota"
 import type { AgyAuthService } from "./profiles/auth"
@@ -417,7 +417,7 @@ export function registerDashboardRpc(
           baseEnv: process.env,
           profileHome: profile.home,
           blockedVariables: S1_BLOCKED_ENV_VARIABLES,
-          isDefaultHome: profile.builtin,
+          isDefaultHome: isDefaultHomeProfile(profile),
         }))
       } catch (error) {
         return loginFailure(profile.home, `login process failed: ${error instanceof Error ? error.message : String(error)}`)

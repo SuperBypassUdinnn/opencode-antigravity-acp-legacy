@@ -412,6 +412,34 @@ describe("ProfileModelCatalogService", () => {
     expect(runCalls[2]?.cwd).toBe(alphaHome)
   })
 
+  it("pins file-token storage for derived built-in profile and leaves legacyMode unpinned", async () => {
+    const derivedHome = makeRoot()
+    const legacyHome = makeRoot()
+    const envs: NodeJS.ProcessEnv[] = []
+    const run = vi.fn(async (input: CommandRunInput): Promise<CommandResult> => {
+      envs.push(input.env)
+      return { code: 0, stdout: toCliOutput(FREE_TIER_MODELS), stderr: "" }
+    })
+    const derived = new ProfileModelCatalogService(
+      makeDeps({
+        getProfile: async () => makeProfile("system", derivedHome, true),
+        run,
+      }).deps,
+    )
+    const legacy = new ProfileModelCatalogService(
+      makeDeps({
+        getProfile: async () => ({ ...makeProfile("system", legacyHome, true), legacyMode: true }),
+        run,
+      }).deps,
+    )
+    await derived.get("system")
+    await legacy.get("system")
+    expect(envs[0]?.HOME).toBe(derivedHome)
+    expect(envs[0]?.AGY_CLI_FORCE_FILE_TOKEN_STORAGE).toBe("true")
+    expect(envs[1]?.HOME).toBe(legacyHome)
+    expect(envs[1]?.AGY_CLI_FORCE_FILE_TOKEN_STORAGE).toBeUndefined()
+  })
+
   it("does not register any setInterval polling timers", () => {
     const spy = vi.spyOn(globalThis, "setInterval")
     try {

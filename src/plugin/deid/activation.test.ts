@@ -157,6 +157,39 @@ describe("createDeidActivation", () => {
       }),
     )
     expect(vi.mocked(engineHost.createHostEngine)).toHaveBeenCalledTimes(1)
+    expect(activation?.maskText("plain text")).toBe("plain text")
+  })
+
+  it("maskText merges shim states before acquiring the engine", () => {
+    vi.mocked(engineHost.detectVault).mockReturnValue("/vault.json")
+    const callOrder: string[] = []
+    const mergeShimStates = vi.fn(() => {
+      callOrder.push("merge")
+    })
+    const fakeEngine = {
+      pseudonymize: (s: string) => `masked:${s}`,
+      restore: (s: string) => s,
+      restoreShape: (s: string) => s,
+      hasUnknownTokens: () => false,
+      findValueSpans: () => [],
+    }
+    const engine = vi.fn(() => {
+      callOrder.push("engine")
+      return fakeEngine
+    })
+    vi.mocked(engineHost.createHostEngine).mockReturnValue({
+      engine,
+      vaultPath: "/vault.json",
+      customPrefixes: () => [],
+      mergeShimStates,
+    })
+
+    const activation = createDeidActivation(baseOpts)
+    expect(activation).not.toBe(null)
+    expect(activation!.maskText("sample")).toBe("masked:sample")
+    expect(mergeShimStates).toHaveBeenCalledTimes(1)
+    expect(engine).toHaveBeenCalledTimes(1)
+    expect(callOrder).toEqual(["merge", "engine"])
   })
 
   it("strict activation failure throws DeidActivationError", () => {

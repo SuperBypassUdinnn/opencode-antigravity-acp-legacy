@@ -414,6 +414,7 @@ export const AntigravityV2Plugin = Plugin.define({
       permissionFallback: acpConfig.acp_permission_fallback,
       mcpScope: acpConfig.acp_mcp_scope,
       geminiDir: acpConfig.acp_gemini_dir,
+      homeMirror: acpConfig.acp_home_mirror,
       disableTelemetry: true,
       maxConcurrentChildren: acpConfig.acp_max_concurrent_children,
       acp_thought_level: acpConfig.acp_thought_level,
@@ -534,7 +535,16 @@ export const AntigravityV2Plugin = Plugin.define({
           return undefined
         }
       },
-      onDiagnostic: (message: string) => log.debug(message),
+      onDiagnostic: (message: string) => {
+        const lower = message.toLowerCase()
+        if ((lower.includes("migration") || lower.includes("migrate")) && lower.includes("failed")) {
+          log.warn(message)
+        } else if (lower.includes("root migrated")) {
+          log.info(message)
+        } else {
+          log.debug(message)
+        }
+      },
     })
     const healthService = new ProfileHealthService({
       store: healthStore,

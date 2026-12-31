@@ -23,12 +23,29 @@ runtime children keep the real user `HOME` for child shells and isolate via
 `--gemini-dir <profile home>/.gemini`; login/quota commands run with
 `HOME=<profile home>`. _Avoid_ "account" for the profile concept.
 
-**Built-in profile (`system`)**: The default built-in profile backed by the real
-user `HOME` and OS keyring login, named by `builtin_profile_name` (default
-`"system"`, renameable, undeletable, exempt from `max_profiles`). The legacy id
-`"default"` is reserved (`RESERVED_LEGACY_PROFILE_ID`) and transparently aliased
-to the current built-in profile at read time. _Avoid_ calling it
+**Built-in profile (`system`)**: The default built-in profile named by
+`builtin_profile_name` (default `"system"`, renameable, undeletable, exempt
+from `max_profiles`). Under the default `acp_mcp_scope: "managed"` with empty
+`acp_gemini_dir`, it uses a plugin-owned home (`<profilesDir>/builtin/home`,
+mode `0700`, v2 owner marker) with pinned file-token storage and
+`--gemini-dir <builtinHome>/.gemini`, matching named profiles. Escape hatches
+(`inherit`, `isolated`, `custom`, explicit `acp_gemini_dir`) or a failed legacy
+migration fall back to legacy real-HOME mode (`legacyMode: true`). The legacy
+id `"default"` is reserved (`RESERVED_LEGACY_PROFILE_ID`) and transparently
+aliased to the current built-in profile at read time. _Avoid_ calling it
 `"default (builtin)"`.
+
+**Profile root**: The derived `<profile.home>/.gemini` directory passed via
+`--gemini-dir` for both named profiles and non-legacy built-in profiles,
+isolating per-profile credentials, `conversation_summaries.db`, `aux/`, and hook
+state while keeping the real user `HOME` for child shells.
+
+**Home mirror**: Idempotent symlinks created by `ensureHomeMirror` inside each
+derived profile root for entries listed in `acp_home_mirror` (default
+`config/skills.json` and `config/mcp_config.json`), pointing to the real user
+`.gemini` files so edits take effect immediately while credential and state
+paths stay deny-listed. Writes by `agy` through a mirrored link modify the
+user's original file.
 
 **Shared conversations**: The plugin-managed directory
 (`$XDG_STATE_HOME/opencode-antigravity-acp/shared/conversations`) symlinked into

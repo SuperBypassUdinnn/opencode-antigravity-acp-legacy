@@ -11,6 +11,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { collectDoctorReport, listLegacyArtifacts } from "./doctor"
 import { resolvePluginPaths } from "./paths"
 import { managedGeminiDir } from "./config/schema"
+import { builtinProfileHome } from "./profiles/home"
 import { DEFAULT_STRICT_MEDIA_EXTENSIONS } from "./deid/strict-settings"
 import type { LegacyAccountsResult } from "./migration/legacy-accounts"
 import type { ProfileHealthStore } from "./profiles/health"
@@ -466,7 +467,8 @@ describe("collectDoctorReport deid", () => {
     process.env.DEID_VAULT_PATH = join(home, "no-vault-here.json")
     process.env.XDG_DATA_HOME = xdgRoot
 
-    const report = await collectDoctorReport(baseInput(home, directory))
+    const input = baseInput(home, directory)
+    const report = await collectDoctorReport(input)
 
     expect(report.deid).toMatchObject({
       integration: true,
@@ -478,7 +480,7 @@ describe("collectDoctorReport deid", () => {
     expect(report.deid.diagnostics).toEqual([])
     expect(report.deid.hooks).toHaveLength(1)
     expect(report.deid.hooks[0]).toMatchObject({
-      geminiRoot: managedGeminiDir(),
+      geminiRoot: join(builtinProfileHome(input.paths), ".gemini"),
       provisioned: false,
       heartbeat: null,
     })
@@ -814,11 +816,28 @@ describe("collectDoctorReport deid", () => {
       profiles: { work: { home: namedHome } },
     })
 
-    const report = await collectDoctorReport(baseInput(home, directory))
+    const input = baseInput(home, directory)
+    const report = await collectDoctorReport(input)
 
     expect(report.deid.diagnostics).toEqual([])
     expect(report.deid.hooks).toHaveLength(2)
-    expect(report.deid.hooks[0]!.geminiRoot).toBe(managedGeminiDir())
+    expect(report.deid.hooks[0]!.geminiRoot).toBe(join(builtinProfileHome(input.paths), ".gemini"))
     expect(report.deid.hooks[1]!.geminiRoot).toBe(join(namedHome, ".gemini"))
+  })
+
+  it("falls back to managedGeminiDir when legacy root exists and built-in derived root does not", async () => {
+    const home = makeRoot()
+    const directory = makeRoot()
+    const vaultRoot = makeRoot()
+    const vaultFile = join(vaultRoot, "vault.json")
+    writeFileSync(vaultFile, JSON.stringify({ version: 1, values: [] }), "utf-8")
+    process.env.DEID_VAULT_PATH = vaultFile
+    process.env.XDG_DATA_HOME = makeRoot()
+    mkdirSync(managedGeminiDir(), { recursive: true })
+
+    const report = await collectDoctorReport(baseInput(home, directory))
+
+    expect(report.deid.diagnostics).toEqual([])
+    expect(report.deid.hooks[0]!.geminiRoot).toBe(managedGeminiDir())
   })
 })

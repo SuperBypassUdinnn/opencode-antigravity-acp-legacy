@@ -254,6 +254,7 @@ export interface AcpTransportConfig {
   // derived named-profile root <profile.home>/.gemini). Explicit user
   // acp_gemini_dir configuration keeps the strict missing-directory error.
   ensureGeminiDir?: boolean
+  homeMirror?: string[]
   disableTelemetry: boolean
   maxConcurrentChildren: number
   toolNarration?: AcpToolNarrationMode

@@ -6,11 +6,14 @@ import { describe, expect, it } from "vitest"
 import { AGY_OVERLAY_TEXT, buildAgyOverlay, type AgyOverlayOptions } from "./agy-overlay"
 import {
   ACP_DROPPED_INSTRUCTION_KEYS,
+  analyzeWorkspaceRuleDedupe,
   createPromptPolicy,
   deduplicateWorkspaceRules,
   filterReasoningParts,
   fingerprintContents,
   trimSystemParts,
+  type WorkspaceRuleDedupeEntry,
+  type WorkspaceRuleDedupeReason,
 } from "./prompt-policy"
 import type { PromptPolicy } from "./ports"
 import type { GeminiContent } from "./session-map"
@@ -389,5 +392,150 @@ describe("deduplicateWorkspaceRules", () => {
   it("leaves prompts untouched when no Instructions from header or workspace dir is present", () => {
     expect(deduplicateWorkspaceRules("plain system prompt", [cwd], reader)).toBe("plain system prompt")
     expect(deduplicateWorkspaceRules(`Instructions from: ${repoAgentsPath}\n${repoAgents}`, [], reader)).toContain(repoAgentsPath)
+  })
+})
+
+describe("analyzeWorkspaceRuleDedupe", () => {
+  const cwd = "/work/repo"
+  const repoAgentsPath = "/work/repo/AGENTS.md"
+  const repoAgents = "# Repo AGENTS\n- rule A\n- rule B\n"
+
+  const cases: Array<{
+    name: string
+    prompt: string
+    dirs: readonly string[]
+    reader: (filePath: string) => string | undefined
+    expectedReason: WorkspaceRuleDedupeReason
+    checkEntry?: (entry: WorkspaceRuleDedupeEntry) => void
+  }> = [
+    {
+      name: "stripped",
+      prompt: `Header\n\nInstructions from: ${repoAgentsPath}\n${repoAgents}\n\nFooter`,
+      dirs: [cwd],
+      reader: () => repoAgents,
+      expectedReason: "stripped",
+    },
+    {
+      name: "no-header-prefix",
+      prompt: "plain system prompt without instructions header",
+      dirs: [cwd],
+      reader: () => repoAgents,
+      expectedReason: "no-header-prefix",
+    },
+    {
+      name: "no-workspace-dir",
+      prompt: `Instructions from: ${repoAgentsPath}\n${repoAgents}`,
+      dirs: ["", ""],
+      reader: () => repoAgents,
+      expectedReason: "no-workspace-dir",
+    },
+    {
+      name: "header-not-found",
+      prompt: "Instructions from: /other/repo/AGENTS.md\n# Other\n",
+      dirs: [cwd],
+      reader: () => repoAgents,
+      expectedReason: "header-not-found",
+    },
+    {
+      name: "unreadable-or-empty (undefined)",
+      prompt: `Instructions from: ${repoAgentsPath}\n${repoAgents}`,
+      dirs: [cwd],
+      reader: () => undefined,
+      expectedReason: "unreadable-or-empty",
+    },
+    {
+      name: "unreadable-or-empty (whitespace only)",
+      prompt: `Instructions from: ${repoAgentsPath}\n${repoAgents}`,
+      dirs: [cwd],
+      reader: () => "   \n\t\n",
+      expectedReason: "unreadable-or-empty",
+    },
+    {
+      name: "content-mismatch",
+      prompt: `Header\n\nInstructions from: ${repoAgentsPath}\n# Repo AGENTS\n- rule X\n\nFooter`,
+      dirs: [cwd],
+      reader: () => repoAgents,
+      expectedReason: "content-mismatch",
+      checkEntry: (entry) => {
+        expect(entry.firstDiffOffset).toBe("# Repo AGENTS\n- rule ".length)
+        expect(entry.diskLength).toBe(repoAgents.trimEnd().length)
+        expect(entry.blockLength).toBe("# Repo AGENTS\n- rule X".length)
+      },
+    },
+    {
+      name: "boundary-rejected",
+      prompt: `Header\n\nInstructions from: ${repoAgentsPath}\n${repoAgents.trimEnd()}\n- trailing line\n\nFooter`,
+      dirs: [cwd],
+      reader: () => repoAgents,
+      expectedReason: "boundary-rejected",
+    },
+  ]
+
+  it.each(cases)("$name", ({ prompt, dirs, reader, expectedReason, checkEntry }) => {
+    const analyzed = analyzeWorkspaceRuleDedupe(prompt, dirs, reader)
+    expect(analyzed.entries).toHaveLength(1)
+    const entry = analyzed.entries[0]!
+    expect(entry.reason).toBe(expectedReason)
+    if (expectedReason === "stripped") {
+      expect(analyzed.result).toBe("Header\n\nFooter")
+    } else {
+      expect(analyzed.result).toBe(prompt)
+    }
+    checkEntry?.(entry)
+  })
+
+  it("strips a block whose header path and/or body were pseudonymized upstream", () => {
+    const s = "\u00a7"
+    const maskedCwd = "/work/repo"
+    const maskedPath = `/work/${s}owner1${s}/AGENTS.md`
+    const rawBody = "# Repo AGENTS\n- owner alice\n- rule B\n"
+    const mask = (text: string): string =>
+      text.replaceAll("/work/repo/AGENTS.md", maskedPath).replaceAll("alice", `${s}user1${s}`)
+
+    const bothMasked = `Header\n\nInstructions from: ${maskedPath}\n${mask(rawBody)}\n\nFooter`
+    const analyzedBoth = analyzeWorkspaceRuleDedupe(bothMasked, [maskedCwd], () => rawBody, mask)
+    expect(analyzedBoth.result).toBe("Header\n\nFooter")
+    expect(analyzedBoth.entries).toEqual([
+      {
+        dir: maskedCwd,
+        candidate: `${maskedCwd}/AGENTS.md`,
+        reason: "stripped",
+        matchedForm: "masked",
+      },
+    ])
+
+    const bodyOnlyMasked = `Header\n\nInstructions from: ${maskedCwd}/AGENTS.md\n${mask(rawBody)}\n\nFooter`
+    const analyzedBodyOnly = analyzeWorkspaceRuleDedupe(
+      bodyOnlyMasked,
+      [maskedCwd],
+      () => rawBody,
+      mask,
+    )
+    expect(analyzedBodyOnly.result).toBe("Header\n\nFooter")
+    expect(analyzedBodyOnly.entries[0]?.matchedForm).toBe("masked")
+
+    // Without maskForMatch, a masked header reports header-not-found and leaves prompt intact.
+    const withoutMask = analyzeWorkspaceRuleDedupe(bothMasked, [maskedCwd], () => rawBody)
+    expect(withoutMask.result).toBe(bothMasked)
+    expect(withoutMask.entries[0]?.reason).toBe("header-not-found")
+  })
+
+  it("fails closed when a masked block differs from masked disk content or fails boundary checks", () => {
+    const s = "\u00a7"
+    const maskedCwd = "/work/repo"
+    const maskedPath = `/work/${s}owner1${s}/AGENTS.md`
+    const rawBody = "# Repo AGENTS\n- owner alice\n"
+    const mask = (text: string): string =>
+      text.replaceAll("/work/repo/AGENTS.md", maskedPath).replaceAll("alice", `${s}user1${s}`)
+
+    const modified = `Header\n\nInstructions from: ${maskedPath}\n# Repo AGENTS\n- owner ${s}other1${s}\n\nFooter`
+    const mismatch = analyzeWorkspaceRuleDedupe(modified, [maskedCwd], () => rawBody, mask)
+    expect(mismatch.result).toBe(modified)
+    expect(mismatch.entries[0]?.reason).toBe("content-mismatch")
+
+    const longer = `Header\n\nInstructions from: ${maskedPath}\n${mask(rawBody).trimEnd()}\n- extra rule\n\nFooter`
+    const boundary = analyzeWorkspaceRuleDedupe(longer, [maskedCwd], () => rawBody, mask)
+    expect(boundary.result).toBe(longer)
+    expect(boundary.entries[0]?.reason).toBe("boundary-rejected")
   })
 })

@@ -24,10 +24,20 @@
 import { mkdirSync } from "node:fs"
 import { join } from "node:path"
 
-import { inspectProfileOwnership, prepareNamedProfileHome, removeProfileHome, updateOwnerMarkerProfileId } from "./home"
+import {
+  builtinProfileHome,
+  ensureBuiltinProfileHome,
+  inspectProfileOwnership,
+  migrateLegacyManagedRoot,
+  prepareNamedProfileHome,
+  removeProfileHome,
+  updateOwnerMarkerProfileId,
+  type ManagedMigrationResult,
+} from "./home"
 import { createSessionProfileStore, RESERVED_LEGACY_PROFILE_ID, type SessionProfileStore } from "./store"
 import type { PluginPaths } from "../paths"
 import type { LoadedConfig } from "../config/loader"
+import { managedGeminiDir, type AntigravityConfig } from "../config/schema"
 import { writeUserConfig, withPluginLock } from "../config/writer"
 import type { ProfileHealthStore } from "./health"
 
@@ -41,6 +51,28 @@ export interface ProfileInfo {
   builtin: boolean
   ownership: "builtin" | "plugin" | "user"
   currentDefault: boolean
+  legacyMode?: boolean
+}
+
+/**
+ * True only when the built-in profile is running in legacy real-HOME mode
+ * (escape hatch or migration fallback) where file-token storage must not be
+ * pinned.
+ */
+export function isDefaultHomeProfile(
+  profile: Pick<ProfileInfo, "builtin" | "legacyMode">,
+): boolean {
+  return profile.builtin && profile.legacyMode === true
+}
+
+/**
+ * True when config allows the built-in profile to use its derived plugin-owned
+ * home root instead of the legacy real-HOME escape hatch.
+ */
+export function usesBuiltinDerivedRoot(
+  config: Pick<AntigravityConfig, "acp_gemini_dir" | "acp_mcp_scope">,
+): boolean {
+  return config.acp_gemini_dir === "" && config.acp_mcp_scope === "managed"
 }
 
 export interface RenameProfileInput {
@@ -66,6 +98,8 @@ export interface ProfileServiceDeps {
   healthStore?: ProfileHealthStore
   disposeProfileStack?: (profileID: string) => Promise<void>
   updateOwnerMarker?: typeof updateOwnerMarkerProfileId
+  managedGeminiRoot?: () => string
+  migrationRename?: Parameters<typeof migrateLegacyManagedRoot>[0]["rename"]
   activity: {
     hasLiveRuntime(profileID: string): boolean
     hasLiveTurn(profileID: string): boolean
@@ -76,6 +110,7 @@ export interface ProfileServiceDeps {
 
 export class ProfileService {
   private readonly lockTarget: string
+  private migrationResult: ManagedMigrationResult | undefined
 
   constructor(readonly deps: ProfileServiceDeps) {
     mkdirSync(deps.paths.stateDir, { recursive: true })
@@ -107,17 +142,70 @@ export class ProfileService {
     return profileID === RESERVED_LEGACY_PROFILE_ID ? this.builtinName(config) : profileID
   }
 
-  private async profileInfo(profileID: string, config: LoadedConfig): Promise<ProfileInfo> {
+  private builtinProfileInfo(config: LoadedConfig): ProfileInfo {
     const { default_profile } = config.config
     const builtin = this.builtinName(config)
-    if (this.isBuiltinProfileID(profileID, config)) {
+    const currentDefault =
+      default_profile === builtin || default_profile === RESERVED_LEGACY_PROFILE_ID
+    if (usesBuiltinDerivedRoot(config.config)) {
+      const builtinHome = builtinProfileHome(this.deps.paths)
+      if (this.migrationResult === undefined) {
+        const legacyRoot = (this.deps.managedGeminiRoot ?? managedGeminiDir)()
+        const migrated = migrateLegacyManagedRoot({
+          builtinHome,
+          legacyRoot,
+          rename: this.deps.migrationRename,
+          onDiagnostic: (_level, message) => this.deps.onDiagnostic?.(message),
+        })
+        this.migrationResult = migrated
+        if (migrated.status === "migrated") {
+          this.deps.onDiagnostic?.(
+            `built-in profile "${builtin}" root migrated from ${migrated.from} to ${migrated.to}; ` +
+              "one-time sign-in required via Profiles -> Login",
+          )
+        } else if (migrated.status === "fallback-legacy") {
+          this.deps.onDiagnostic?.(
+            `built-in profile "${builtin}" migration from ${migrated.from} failed ` +
+              `(${migrated.errorCode ?? "unknown"}: ${migrated.message}); staying in legacy mode`,
+          )
+        }
+      }
+      if (this.migrationResult.status === "fallback-legacy") {
+        return {
+          id: builtin,
+          home: this.deps.realHome,
+          builtin: true,
+          ownership: "builtin",
+          legacyMode: true,
+          currentDefault,
+        }
+      }
+      const prepared = ensureBuiltinProfileHome({
+        paths: this.deps.paths,
+        profileID: builtin,
+      })
       return {
         id: builtin,
-        home: this.deps.realHome,
+        home: prepared.home,
         builtin: true,
         ownership: "builtin",
-        currentDefault: default_profile === builtin || default_profile === RESERVED_LEGACY_PROFILE_ID,
+        currentDefault,
       }
+    }
+    return {
+      id: builtin,
+      home: this.deps.realHome,
+      builtin: true,
+      ownership: "builtin",
+      legacyMode: true,
+      currentDefault,
+    }
+  }
+
+  private async profileInfo(profileID: string, config: LoadedConfig): Promise<ProfileInfo> {
+    const { default_profile } = config.config
+    if (this.isBuiltinProfileID(profileID, config)) {
+      return this.builtinProfileInfo(config)
     }
     const home = config.config.profiles[profileID]?.home
     const ownershipRaw = home === undefined ? "user" : await inspectProfileOwnership(home, profileID)
@@ -132,17 +220,7 @@ export class ProfileService {
 
   async list(): Promise<ProfileInfo[]> {
     const config = this.readConfig()
-    const { default_profile } = config.config
-    const builtin = this.builtinName(config)
-    const infos: ProfileInfo[] = [
-      {
-        id: builtin,
-        home: this.deps.realHome,
-        builtin: true,
-        ownership: "builtin",
-        currentDefault: default_profile === builtin || default_profile === RESERVED_LEGACY_PROFILE_ID,
-      },
-    ]
+    const infos: ProfileInfo[] = [this.builtinProfileInfo(config)]
     for (const [id] of Object.entries(config.config.profiles)) {
       infos.push(await this.profileInfo(id, config))
     }
@@ -433,17 +511,38 @@ export class ProfileService {
       let nextDefaultProfile = config.config.default_profile
 
       if (isBuiltin) {
-        // Built-in rename: write builtin_profile_name: toID
+        // Built-in rename: write builtin_profile_name: toID and keep any
+        // plugin-owned built-in v2 owner marker aligned with rollback on failure.
         const updates: Record<string, unknown> = { builtin_profile_name: toID }
         if (config.config.default_profile === resolvedFromID || config.config.default_profile === RESERVED_LEGACY_PROFILE_ID) {
           updates.default_profile = toID
           nextDefaultProfile = toID
         }
-        await this.deps.writeUserConfig({
-          directory: this.deps.paths.configDir,
-          updates,
-          reason: "settings-save",
-        })
+        const builtinHome = builtinProfileHome(this.deps.paths)
+        const builtinOwnership = await inspectProfileOwnership(builtinHome, resolvedFromID)
+        const updateMarker = this.deps.updateOwnerMarker ?? updateOwnerMarkerProfileId
+        if (builtinOwnership === "plugin") {
+          updateMarker(builtinHome, resolvedFromID, toID)
+        }
+        try {
+          await this.deps.writeUserConfig({
+            directory: this.deps.paths.configDir,
+            updates,
+            reason: "settings-save",
+          })
+        } catch (err) {
+          if (builtinOwnership === "plugin") {
+            try {
+              updateMarker(builtinHome, toID, resolvedFromID)
+            } catch (rollbackErr) {
+              this.deps.onDiagnostic?.(
+                `failed to roll back owner marker for "${resolvedFromID}" after rename config write failure: ` +
+                  `${rollbackErr instanceof Error ? rollbackErr.message : String(rollbackErr)}`,
+              )
+            }
+          }
+          throw err
+        }
       } else {
         // Named profile rename: copy home under toID, delete fromID, same home path
         const profileEntry = config.config.profiles[resolvedFromID]

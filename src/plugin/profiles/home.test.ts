@@ -9,7 +9,12 @@ import { afterEach, describe, expect, it } from "vitest";
 
 import type { PluginPaths } from "../paths";
 import {
+  BUILTIN_STORAGE_ID,
+  MANAGED_MIGRATION_MARKER,
+  builtinProfileHome,
+  ensureBuiltinProfileHome,
   inspectProfileOwnership,
+  migrateLegacyManagedRoot,
   prepareNamedProfileHome,
   removeProfileHome,
   updateOwnerMarkerProfileId,
@@ -292,6 +297,122 @@ describe("prepareNamedProfileHome", () => {
     expect(result.value.created).toBe(true);
     expect(existsSync(customHome)).toBe(true);
     expect(existsSync(join(customHome, ".opencode-antigravity-acp-owner.json"))).toBe(false);
+  });
+});
+
+describe("builtinProfileHome and ensureBuiltinProfileHome", () => {
+  it("returns <profilesDir>/builtin/home", () => {
+    const root = makeRoot();
+    const paths = makePaths(join(root, "state"));
+    expect(builtinProfileHome(paths)).toBe(join(paths.profilesDir, BUILTIN_STORAGE_ID, "home"));
+  });
+
+  it("creates 0700 directories and a 0600 v2 owner marker idempotently", () => {
+    const root = makeRoot();
+    const paths = makePaths(join(root, "state"));
+
+    const first = ensureBuiltinProfileHome({ paths, profileID: "system" });
+    expect(first).toEqual({
+      home: join(paths.profilesDir, BUILTIN_STORAGE_ID, "home"),
+      ownership: "plugin",
+      created: true,
+    });
+    expect(statSync(dirname(first.home)).mode & 0o777).toBe(0o700);
+    expect(statSync(first.home).mode & 0o777).toBe(0o700);
+
+    const markerPath = join(first.home, ".opencode-antigravity-acp-owner.json");
+    expect(statSync(markerPath).mode & 0o777).toBe(0o600);
+    expect(JSON.parse(readFileSync(markerPath, "utf8"))).toEqual({
+      version: 2,
+      storageId: BUILTIN_STORAGE_ID,
+      profileId: "system",
+    });
+
+    updateOwnerMarkerProfileId(first.home, "system", "work-local");
+    const second = ensureBuiltinProfileHome({ paths, profileID: "system" });
+    expect(second.created).toBe(false);
+    expect(second.home).toBe(first.home);
+    expect(JSON.parse(readFileSync(markerPath, "utf8"))).toEqual({
+      version: 2,
+      storageId: BUILTIN_STORAGE_ID,
+      profileId: "work-local",
+    });
+  });
+});
+
+describe("migrateLegacyManagedRoot", () => {
+  it("moves legacyRoot to <builtinHome>/.gemini, preserves symlinks, and writes marker 0600", () => {
+    const root = makeRoot();
+    const paths = makePaths(join(root, "state"));
+    const builtinHome = builtinProfileHome(paths);
+    const legacyRoot = join(root, "legacy-gemini");
+    const sharedDir = join(root, "shared-conversations");
+    mkdirSync(join(legacyRoot, "antigravity-cli"), { recursive: true });
+    mkdirSync(sharedDir, { recursive: true });
+    symlinkSync(sharedDir, join(legacyRoot, "antigravity-cli", "conversations"), "dir");
+    writeFileSync(join(legacyRoot, "sentinel.txt"), "keep", "utf8");
+
+    const result = migrateLegacyManagedRoot({ builtinHome, legacyRoot });
+
+    const targetGemini = join(builtinHome, ".gemini");
+    expect(result).toEqual({ status: "migrated", from: legacyRoot, to: targetGemini });
+    expect(existsSync(legacyRoot)).toBe(false);
+    expect(readFileSync(join(targetGemini, "sentinel.txt"), "utf8")).toBe("keep");
+    expect(lstatSync(join(targetGemini, "antigravity-cli", "conversations")).isSymbolicLink()).toBe(true);
+
+    const markerPath = join(targetGemini, MANAGED_MIGRATION_MARKER);
+    expect(statSync(markerPath).mode & 0o777).toBe(0o600);
+    const marker = JSON.parse(readFileSync(markerPath, "utf8")) as { from: string; migratedAt: string };
+    expect(marker.from).toBe(legacyRoot);
+    expect(typeof marker.migratedAt).toBe("string");
+  });
+
+  it("returns already-present without touching legacyRoot when <builtinHome>/.gemini exists", () => {
+    const root = makeRoot();
+    const builtinHome = join(root, "builtin", "home");
+    const legacyRoot = join(root, "legacy-gemini");
+    mkdirSync(join(builtinHome, ".gemini"), { recursive: true });
+    mkdirSync(legacyRoot, { recursive: true });
+
+    expect(migrateLegacyManagedRoot({ builtinHome, legacyRoot })).toEqual({ status: "already-present" });
+    expect(existsSync(legacyRoot)).toBe(true);
+  });
+
+  it("returns no-legacy-root when legacyRoot does not exist", () => {
+    const root = makeRoot();
+    const builtinHome = join(root, "builtin", "home");
+    expect(migrateLegacyManagedRoot({ builtinHome, legacyRoot: join(root, "missing") })).toEqual({
+      status: "no-legacy-root",
+    });
+  });
+
+  it.each(["EXDEV", "EPERM"])("falls back to legacy mode without deleting data on %s", (code) => {
+    const root = makeRoot();
+    const builtinHome = join(root, "builtin", "home");
+    const legacyRoot = join(root, "legacy-gemini");
+    mkdirSync(legacyRoot, { recursive: true });
+    const diagnostics: Array<{ level: string; message: string }> = [];
+
+    const result = migrateLegacyManagedRoot({
+      builtinHome,
+      legacyRoot,
+      rename: () => {
+        const err = new Error(`rename failed: ${code}`) as NodeJS.ErrnoException;
+        err.code = code;
+        throw err;
+      },
+      onDiagnostic: (level, message) => diagnostics.push({ level, message }),
+    });
+
+    expect(result).toEqual({
+      status: "fallback-legacy",
+      from: legacyRoot,
+      errorCode: code,
+      message: `rename failed: ${code}`,
+    });
+    expect(existsSync(legacyRoot)).toBe(true);
+    expect(existsSync(join(builtinHome, ".gemini", MANAGED_MIGRATION_MARKER))).toBe(false);
+    expect(diagnostics.some((d) => d.level === "warn")).toBe(true);
   });
 });
 

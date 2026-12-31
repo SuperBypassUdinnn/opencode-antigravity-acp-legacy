@@ -26,6 +26,8 @@ import { join } from "node:path"
 
 import type { PluginPaths } from "../paths"
 
+export const BUILTIN_STORAGE_ID = "builtin"
+export const MANAGED_MIGRATION_MARKER = ".migrated-from-managed"
 const OWNER_MARKER_FILENAME = ".opencode-antigravity-acp-owner.json"
 const OWNER_MARKER_VERSION_V1 = 1
 const OWNER_MARKER_VERSION_V2 = 2
@@ -77,6 +79,114 @@ interface OwnerMarker {
   version: number
   storageId?: string
   profileId: string
+}
+
+/**
+ * Return the plugin-managed home directory for the built-in profile.
+ */
+export function builtinProfileHome(paths: PluginPaths): string {
+  return join(paths.profilesDir, BUILTIN_STORAGE_ID, "home")
+}
+
+/**
+ * Ensure the built-in profile home directory exists (mode 0700) with a v2
+ * plugin owner marker (mode 0600) when no marker is present. Existing markers
+ * are left untouched so renames and repeat calls remain idempotent.
+ */
+export function ensureBuiltinProfileHome(input: {
+  paths: PluginPaths
+  profileID: string
+}): PreparedProfileHome {
+  const storageDir = join(input.paths.profilesDir, BUILTIN_STORAGE_ID)
+  const home = builtinProfileHome(input.paths)
+  let created = false
+  if (!existsSync(home)) {
+    mkdirSync(home, { recursive: true, mode: 0o700 })
+    created = true
+  }
+  chmodSync(storageDir, 0o700)
+  chmodSync(home, 0o700)
+  const markerPath = join(home, OWNER_MARKER_FILENAME)
+  if (!existsSync(markerPath)) {
+    writeMarker(home, BUILTIN_STORAGE_ID, input.profileID)
+  }
+  return { home, ownership: "plugin", created }
+}
+
+export type ManagedMigrationResult =
+  | { status: "migrated"; from: string; to: string }
+  | { status: "already-present" }
+  | { status: "no-legacy-root" }
+  | { status: "fallback-legacy"; from: string; errorCode?: string; message: string }
+
+export function errnoCode(err: unknown): string | undefined {
+  if (typeof err === "object" && err !== null && "code" in err && typeof err.code === "string") {
+    return err.code
+  }
+  return undefined
+}
+
+/**
+ * Move the legacy managed gemini root once into `<builtinHome>/.gemini`.
+ * Never copies credentials and never deletes data it did not move. Any rename
+ * failure (such as EXDEV, EACCES, or EPERM) leaves the legacy root untouched
+ * and returns `"fallback-legacy"` so the caller can stay in legacy mode.
+ */
+export function migrateLegacyManagedRoot(input: {
+  builtinHome: string
+  legacyRoot: string
+  rename?: typeof renameSync
+  onDiagnostic?: (level: "warn" | "debug", message: string, fields?: Record<string, unknown>) => void
+}): ManagedMigrationResult {
+  const targetGeminiDir = join(input.builtinHome, ".gemini")
+  if (existsSync(targetGeminiDir)) {
+    return { status: "already-present" }
+  }
+  if (!existsSync(input.legacyRoot)) {
+    return { status: "no-legacy-root" }
+  }
+
+  const rename = input.rename ?? renameSync
+  try {
+    mkdirSync(input.builtinHome, { recursive: true, mode: 0o700 })
+    rename(input.legacyRoot, targetGeminiDir)
+  } catch (err) {
+    const errorCode = errnoCode(err)
+    const message = err instanceof Error ? err.message : String(err)
+    input.onDiagnostic?.("warn", "Failed to migrate legacy managed gemini root; staying in legacy mode", {
+      from: input.legacyRoot,
+      to: targetGeminiDir,
+      ...(errorCode !== undefined ? { errorCode } : {}),
+      error: message,
+    })
+    return {
+      status: "fallback-legacy",
+      from: input.legacyRoot,
+      ...(errorCode !== undefined ? { errorCode } : {}),
+      message,
+    }
+  }
+
+  try {
+    const markerPath = join(targetGeminiDir, MANAGED_MIGRATION_MARKER)
+    writeFileSync(
+      markerPath,
+      JSON.stringify({ from: input.legacyRoot, migratedAt: new Date().toISOString() }),
+      "utf8",
+    )
+    chmodSync(markerPath, 0o600)
+  } catch (err) {
+    input.onDiagnostic?.("warn", "Legacy managed gemini root migrated, but writing migration marker failed", {
+      to: targetGeminiDir,
+      error: err instanceof Error ? err.message : String(err),
+    })
+  }
+
+  input.onDiagnostic?.("debug", "Migrated legacy managed gemini root to built-in profile home", {
+    from: input.legacyRoot,
+    to: targetGeminiDir,
+  })
+  return { status: "migrated", from: input.legacyRoot, to: targetGeminiDir }
 }
 
 /**

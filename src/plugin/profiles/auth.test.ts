@@ -272,21 +272,23 @@ describe("AgyAuthService.login", () => {
     expect(result.manualCommand).toBe(`HOME="${home}" agy login --no-browser`)
   })
 
-  it("applies the profile credential-storage pin for named profiles and not for default", async () => {
+  it("applies the profile credential-storage pin for named and derived built-in profiles, not legacy built-in", async () => {
     const namedHome = makeRoot()
-    const defaultHome = makeRoot()
-    const namedRun = vi.fn(async (): Promise<CommandResult> => ({ code: 1, stdout: "", stderr: "" }))
-    const defaultRun = vi.fn(async (): Promise<CommandResult> => ({ code: 1, stdout: "", stderr: "" }))
-    const { deps: namedDeps, runCalls: namedRunCalls } = makeDeps({ getProfile: async () => profile(namedHome, false), run: namedRun })
-    const { deps: defaultDeps, runCalls: defaultRunCalls } = makeDeps({ getProfile: async () => profile(defaultHome, true), run: defaultRun })
-    const namedService: AgyAuthService = createAgyAuthService(namedDeps)
-    const defaultService: AgyAuthService = createAgyAuthService(defaultDeps)
-    await namedService.login("alpha")
-    await defaultService.login("default")
-    const namedEnv = namedRunCalls[0]!.env
-    const defaultEnv = defaultRunCalls[0]!.env
-    expect(namedEnv.AGY_CLI_FORCE_FILE_TOKEN_STORAGE).toBe("true")
-    expect(defaultEnv.AGY_CLI_FORCE_FILE_TOKEN_STORAGE).toBeUndefined()
+    const derivedBuiltinHome = makeRoot()
+    const legacyBuiltinHome = makeRoot()
+    const runFail = vi.fn(async (): Promise<CommandResult> => ({ code: 1, stdout: "", stderr: "" }))
+    const { deps: namedDeps, runCalls: namedRunCalls } = makeDeps({ getProfile: async () => profile(namedHome, false), run: runFail })
+    const { deps: derivedDeps, runCalls: derivedRunCalls } = makeDeps({ getProfile: async () => profile(derivedBuiltinHome, true), run: runFail })
+    const { deps: legacyDeps, runCalls: legacyRunCalls } = makeDeps({
+      getProfile: async () => ({ ...profile(legacyBuiltinHome, true), legacyMode: true }),
+      run: runFail,
+    })
+    await createAgyAuthService(namedDeps).login("alpha")
+    await createAgyAuthService(derivedDeps).login("default")
+    await createAgyAuthService(legacyDeps).login("default")
+    expect(namedRunCalls[0]!.env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE).toBe("true")
+    expect(derivedRunCalls[0]!.env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE).toBe("true")
+    expect(legacyRunCalls[0]!.env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE).toBeUndefined()
   })
 
   it("invalidates cached status in finally even if a concurrent status check cached signedIn false mid-login", async () => {

@@ -182,6 +182,7 @@ function buildRuntime(
     auxGeminiDir?: string
     auxCliDirName?: string
     deid?: (systemPrompt: string | undefined, contents: GeminiContent[]) => { systemPrompt: string | undefined; contents: GeminiContent[] }
+    deidMaskText?: (text: string) => string
     postTurn?: (sessionId: string, emitUpdate: (update: AcpUpdate) => void) => void
     loadRetryDelayMs?: number
     toolExposure?: {
@@ -219,6 +220,7 @@ function buildRuntime(
     auxGeminiDir: overrides.auxGeminiDir,
     auxCliDirName: overrides.auxCliDirName,
     deid: overrides.deid,
+    deidMaskText: overrides.deidMaskText,
     postTurn: overrides.postTurn,
     loadRetryDelayMs: overrides.loadRetryDelayMs,
     toolExposure: overrides.toolExposure,
@@ -5266,6 +5268,60 @@ describe("AcpRuntime workspace AGENTS.md deduplication", () => {
       ).done
       expect(deid).toHaveBeenCalledTimes(1)
       expect(receivedSystemPrompts[0]).not.toContain("unique-rule-7741")
+      expect(receivedSystemPrompts[0]).toContain("# Global\n- keep-me")
+      expect(receivedSystemPrompts[0]).toContain("Today's date: Wed Dec 30 2026")
+    } finally {
+      await runtime.dispose()
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it("strips a pseudonymized sessionCwd AGENTS.md block using deidMaskText without unmasking", async () => {
+    const { mkdtempSync, writeFileSync, rmSync } = await import("node:fs")
+    const { tmpdir } = await import("node:os")
+    const { join } = await import("node:path")
+    const s = "\u00a7"
+    const dir = mkdtempSync(join(tmpdir(), "acp-dedupe-masked-"))
+    const agentsPath = join(dir, "AGENTS.md")
+    const agentsContent = "# Repo Rules\n- owner secret-user-991\n- unique-masked-4412\n"
+    writeFileSync(agentsPath, agentsContent, "utf8")
+    const maskText = (text: string): string =>
+      text
+        .replaceAll(dir, `/masked/${s}dir1${s}`)
+        .replaceAll("secret-user-991", `${s}user1${s}`)
+    const receivedSystemPrompts: Array<string | undefined> = []
+    const deid = vi.fn((sp: string | undefined, items: GeminiContent[]) => {
+      receivedSystemPrompts.push(sp)
+      return { systemPrompt: sp, contents: items }
+    })
+    const { spawnProcess } = spawnRecorder()
+    const runtime = buildRuntime(createFakeAgy("pong"), {
+      spawnProcess,
+      deid,
+      deidMaskText: maskText,
+      config: { revertCheckpoints: 0 },
+    })
+    try {
+      const systemPrompt = [
+        `Instructions from: /home/${s}home1${s}/.config/opencode/AGENTS.md\n# Global\n- keep-me`,
+        `Instructions from: ${maskText(agentsPath)}\n${maskText(agentsContent)}`,
+        "Today's date: Wed Dec 30 2026",
+      ].join("\n\n")
+      await (
+        await runtime.startTurn(
+          {
+            key: { kind: "primary", openCodeSessionID: "ses_dedupe_masked" },
+            modelId,
+            cwd: dir,
+            systemPrompt,
+            contents: [{ role: "user", parts: [{ text: "hello" }] }],
+          },
+          { onUpdate: () => {} },
+        )
+      ).done
+      expect(deid).toHaveBeenCalledTimes(1)
+      expect(receivedSystemPrompts[0]).not.toContain("unique-masked-4412")
+      expect(receivedSystemPrompts[0]).not.toContain("secret-user-991")
       expect(receivedSystemPrompts[0]).toContain("# Global\n- keep-me")
       expect(receivedSystemPrompts[0]).toContain("Today's date: Wed Dec 30 2026")
     } finally {

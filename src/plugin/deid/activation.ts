@@ -29,6 +29,7 @@ export interface DeidActivation {
     systemPrompt: string | undefined
     contents: GeminiContent[]
   }
+  maskText(text: string): string
   transformInbound(update: AcpUpdate): AcpUpdate
   postTurn(sessionId: string, emitUpdate: (update: AcpUpdate) => void): void
   capabilities(): DeidCapabilities
@@ -104,6 +105,12 @@ export function createDeidActivation(opts: {
       systemPrompt === undefined ? undefined : transformOutboundSystemPrompt(engine, systemPrompt)
     const maskedContents = transformOutboundContents(engine, contents)
     return { systemPrompt: maskedSystem, contents: maskedContents }
+  }
+
+  function maskText(text: string): string {
+    host.mergeShimStates()
+    const engine = host.engine()
+    return transformOutboundSystemPrompt(engine, text)
   }
 
   let scanFailureReported = false
@@ -233,5 +240,5 @@ export function createDeidActivation(opts: {
     }
   }
 
-  return { transformOutbound, transformInbound, postTurn, capabilities }
+  return { transformOutbound, maskText, transformInbound, postTurn, capabilities }
 }

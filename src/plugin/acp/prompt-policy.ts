@@ -1,6 +1,6 @@
-// Purpose: Build a PromptPolicy trimming OpenCode-only keys, deduplicating cwd AGENTS.md, filtering reasoning parts, fingerprinting filtered contents for agy.
-// Data & Logic Flow: trimSystemParts drops keyed instructions; deduplicateWorkspaceRules drops cwd AGENTS.md blocks already auto-loaded by agy; filterReasoningParts drops thought parts; fingerprintContents hashes filtered content.
-// Key Components: ACP_DROPPED_INSTRUCTION_KEYS, trimSystemParts, deduplicateWorkspaceRules, filterReasoningParts, fingerprintContents, createPromptPolicy.
+// Purpose: Build a PromptPolicy trimming OpenCode-only keys, deduplicating cwd AGENTS.md with structured miss diagnostics, filtering reasoning parts, and fingerprinting filtered contents for agy.
+// Data & Logic Flow: trimSystemParts drops keyed instructions; analyzeWorkspaceRuleDedupe/deduplicateWorkspaceRules drop cwd AGENTS.md blocks already auto-loaded by agy and emit miss reasons without leaking prompt text; filterReasoningParts drops thought parts; fingerprintContents hashes filtered content.
+// Key Components: ACP_DROPPED_INSTRUCTION_KEYS, trimSystemParts, analyzeWorkspaceRuleDedupe, deduplicateWorkspaceRules, filterReasoningParts, fingerprintContents, createPromptPolicy.
 
 import { createHash } from "node:crypto"
 import { readFileSync } from "node:fs"
@@ -53,6 +53,231 @@ function readRuleFileFromDisk(filePath: string): string | undefined {
   }
 }
 
+export type WorkspaceRuleDedupeReason =
+  | "stripped"
+  | "no-header-prefix"
+  | "no-workspace-dir"
+  | "header-not-found"
+  | "unreadable-or-empty"
+  | "content-mismatch"
+  | "boundary-rejected"
+
+export interface WorkspaceRuleDedupeEntry {
+  dir: string
+  candidate: string
+  reason: WorkspaceRuleDedupeReason
+  matchedForm?: "exact" | "masked"
+  firstDiffOffset?: number
+  diskLength?: number
+  blockLength?: number
+}
+
+function firstDiffOffset(a: string, b: string): number {
+  const limit = Math.min(a.length, b.length)
+  for (let i = 0; i < limit; i += 1) {
+    if (a[i] !== b[i]) {
+      return i
+    }
+  }
+  return limit
+}
+
+type StripAttemptResult =
+  | { kind: "stripped"; result: string }
+  | { kind: "boundary-rejected" }
+  | {
+      kind: "content-mismatch"
+      firstDiffOffset: number
+      diskLength: number
+      blockLength: number
+    }
+
+function tryStripRuleBlock(
+  text: string,
+  header: string,
+  headerStart: number,
+  trimmedDisk: string,
+): StripAttemptResult {
+  const needle = `${header}${trimmedDisk}`
+  let searchFrom = 0
+  let sawBoundaryRejection = false
+  while (searchFrom <= text.length - needle.length) {
+    const start = text.indexOf(needle, searchFrom)
+    if (start < 0) break
+
+    const afterTrimmed = start + needle.length
+    let end = afterTrimmed
+    // Consume trailing newlines belonging to the file/separator; only match
+    // when followed by EOF or a blank-line boundary (`\n\n`).
+    while (end < text.length && text[end] === "\n") {
+      end++
+    }
+    const isCleanBoundary =
+      afterTrimmed === text.length || end === text.length || end - afterTrimmed >= 2
+    if (!isCleanBoundary) {
+      sawBoundaryRejection = true
+      searchFrom = start + 1
+      continue
+    }
+    const before = text.slice(0, start)
+    const after = text.slice(end)
+    let next: string
+    if (before.length === 0) {
+      next = after
+    } else if (after.length === 0) {
+      next = before.trimEnd()
+    } else {
+      next = `${before.trimEnd()}\n\n${after}`
+    }
+    return { kind: "stripped", result: next }
+  }
+
+  if (sawBoundaryRejection) {
+    return { kind: "boundary-rejected" }
+  }
+  const headerEnd = headerStart + header.length
+  const nextSeparator = text.indexOf("\n\n", headerEnd)
+  const block = nextSeparator >= 0 ? text.slice(headerEnd, nextSeparator) : text.slice(headerEnd)
+  return {
+    kind: "content-mismatch",
+    firstDiffOffset: firstDiffOffset(block, trimmedDisk),
+    diskLength: trimmedDisk.length,
+    blockLength: block.length,
+  }
+}
+
+function toMissEntry(
+  dir: string,
+  candidate: string,
+  attempt: Exclude<StripAttemptResult, { kind: "stripped" }>,
+): WorkspaceRuleDedupeEntry {
+  if (attempt.kind === "boundary-rejected") {
+    return { dir, candidate, reason: "boundary-rejected" }
+  }
+  return {
+    dir,
+    candidate,
+    reason: "content-mismatch",
+    firstDiffOffset: attempt.firstDiffOffset,
+    diskLength: attempt.diskLength,
+    blockLength: attempt.blockLength,
+  }
+}
+
+/**
+ * Analyze and strip an exact `Instructions from: <dir>/AGENTS.md` block from
+ * OpenCode's system prompt when the same file is auto-loaded by agy itself via
+ * `<RULE[...]>`. When an upstream pseudonymizer (such as the host `deid`
+ * plugin) has already masked the header path or body, `maskForMatch` enables a
+ * fail-closed exact comparison in the masked space without ever unmasking the
+ * prompt. Returns both the resulting prompt and structured per-dir outcome/miss
+ * entries without ever embedding prompt contents.
+ */
+export function analyzeWorkspaceRuleDedupe(
+  systemPrompt: string,
+  workspaceDirs: readonly string[],
+  readRuleFile: (filePath: string) => string | undefined = readRuleFileFromDisk,
+  maskForMatch?: (text: string) => string,
+): { result: string; entries: WorkspaceRuleDedupeEntry[] } {
+  if (!systemPrompt.includes(INSTRUCTIONS_HEADER_PREFIX)) {
+    return {
+      result: systemPrompt,
+      entries: [{ dir: "", candidate: "", reason: "no-header-prefix" }],
+    }
+  }
+  const nonEmptyDirs = workspaceDirs.filter((dir) => dir.length > 0)
+  if (nonEmptyDirs.length === 0) {
+    return {
+      result: systemPrompt,
+      entries: [{ dir: "", candidate: "", reason: "no-workspace-dir" }],
+    }
+  }
+
+  const seen = new Set<string>()
+  const entries: WorkspaceRuleDedupeEntry[] = []
+  let result = systemPrompt
+  for (const dir of nonEmptyDirs) {
+    const candidate = resolve(dir, "AGENTS.md")
+    if (seen.has(candidate)) continue
+    seen.add(candidate)
+
+    const exactHeader = `${INSTRUCTIONS_HEADER_PREFIX}${candidate}\n`
+    let matchedHeader = exactHeader
+    let matchedHeaderStart = result.indexOf(exactHeader)
+    let matchedForm: "exact" | "masked" = "exact"
+
+    if (matchedHeaderStart < 0 && maskForMatch !== undefined) {
+      const maskedCandidate = maskForMatch(candidate)
+      if (maskedCandidate !== candidate) {
+        const maskedHeader = `${INSTRUCTIONS_HEADER_PREFIX}${maskedCandidate}\n`
+        const maskedStart = result.indexOf(maskedHeader)
+        if (maskedStart >= 0) {
+          matchedHeader = maskedHeader
+          matchedHeaderStart = maskedStart
+          matchedForm = "masked"
+        }
+      }
+    }
+
+    if (matchedHeaderStart < 0) {
+      entries.push({ dir, candidate, reason: "header-not-found" })
+      continue
+    }
+
+    const diskContent = readRuleFile(candidate)
+    if (diskContent === undefined || diskContent.length === 0) {
+      entries.push({ dir, candidate, reason: "unreadable-or-empty" })
+      continue
+    }
+
+    const trimmed = diskContent.trimEnd()
+    if (!trimmed) {
+      entries.push({ dir, candidate, reason: "unreadable-or-empty" })
+      continue
+    }
+
+    if (matchedForm === "exact") {
+      const exactAttempt = tryStripRuleBlock(result, matchedHeader, matchedHeaderStart, trimmed)
+      if (exactAttempt.kind === "stripped") {
+        result = exactAttempt.result
+        entries.push({ dir, candidate, reason: "stripped", matchedForm: "exact" })
+        continue
+      }
+      if (maskForMatch !== undefined) {
+        const maskedDisk = maskForMatch(trimmed)
+        if (maskedDisk !== trimmed) {
+          const maskedAttempt = tryStripRuleBlock(
+            result,
+            matchedHeader,
+            matchedHeaderStart,
+            maskedDisk,
+          )
+          if (maskedAttempt.kind === "stripped") {
+            result = maskedAttempt.result
+            entries.push({ dir, candidate, reason: "stripped", matchedForm: "masked" })
+            continue
+          }
+          entries.push(toMissEntry(dir, candidate, maskedAttempt))
+          continue
+        }
+      }
+      entries.push(toMissEntry(dir, candidate, exactAttempt))
+      continue
+    }
+
+    // Matched via a masked header: compare against the masked disk content.
+    const maskedDisk = maskForMatch !== undefined ? maskForMatch(trimmed) : trimmed
+    const maskedAttempt = tryStripRuleBlock(result, matchedHeader, matchedHeaderStart, maskedDisk)
+    if (maskedAttempt.kind === "stripped") {
+      result = maskedAttempt.result
+      entries.push({ dir, candidate, reason: "stripped", matchedForm: "masked" })
+    } else {
+      entries.push(toMissEntry(dir, candidate, maskedAttempt))
+    }
+  }
+  return { result, entries }
+}
+
 /**
  * Strip an exact `Instructions from: <dir>/AGENTS.md` block from OpenCode's
  * system prompt when the same file is auto-loaded by agy itself via `<RULE[...]>`.
@@ -65,57 +290,9 @@ export function deduplicateWorkspaceRules(
   systemPrompt: string,
   workspaceDirs: readonly string[],
   readRuleFile: (filePath: string) => string | undefined = readRuleFileFromDisk,
+  maskForMatch?: (text: string) => string,
 ): string {
-  if (!systemPrompt.includes(INSTRUCTIONS_HEADER_PREFIX) || workspaceDirs.length === 0) {
-    return systemPrompt
-  }
-  const seen = new Set<string>()
-  let result = systemPrompt
-  for (const dir of workspaceDirs) {
-    if (!dir) continue
-    const candidate = resolve(dir, "AGENTS.md")
-    if (seen.has(candidate)) continue
-    seen.add(candidate)
-
-    const header = `${INSTRUCTIONS_HEADER_PREFIX}${candidate}\n`
-    if (!result.includes(header)) continue
-    const diskContent = readRuleFile(candidate)
-    if (diskContent === undefined || diskContent.length === 0) continue
-
-    const trimmed = diskContent.trimEnd()
-    if (!trimmed) continue
-    const needle = `${header}${trimmed}`
-    let searchFrom = 0
-    while (searchFrom <= result.length - needle.length) {
-      const start = result.indexOf(needle, searchFrom)
-      if (start < 0) break
-
-      const afterTrimmed = start + needle.length
-      let end = afterTrimmed
-      // Consume trailing newlines belonging to the file/separator; only match
-      // when followed by EOF or a blank-line boundary (`\n\n`).
-      while (end < result.length && result[end] === "\n") {
-        end++
-      }
-      const isCleanBoundary =
-        afterTrimmed === result.length || end === result.length || end - afterTrimmed >= 2
-      if (!isCleanBoundary) {
-        searchFrom = start + 1
-        continue
-      }
-      const before = result.slice(0, start)
-      const after = result.slice(end)
-      if (before.length === 0) {
-        result = after
-      } else if (after.length === 0) {
-        result = before.trimEnd()
-      } else {
-        result = `${before.trimEnd()}\n\n${after}`
-      }
-      break
-    }
-  }
-  return result
+  return analyzeWorkspaceRuleDedupe(systemPrompt, workspaceDirs, readRuleFile, maskForMatch).result
 }
 
 function isNonTextContentPart(part: GeminiPart): boolean {

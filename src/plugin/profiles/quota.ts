@@ -16,7 +16,7 @@
 
 import { buildProfileEnvironment, S1_BLOCKED_ENV_VARIABLES } from "./dotfiles"
 import { runCommand, type CommandResult } from "./command-runner"
-import type { ProfileInfo } from "./service"
+import { isDefaultHomeProfile, type ProfileInfo } from "./service"
 
 const QUOTA_CACHE_TTL_MS = 60_000
 const QUOTA_COMMAND_TIMEOUT_MS = 30_000
@@ -187,7 +187,7 @@ export class QuotaService {
       baseEnv: process.env,
       profileHome: profile.home,
       blockedVariables: S1_BLOCKED_ENV_VARIABLES,
-      isDefaultHome: profile.builtin,
+      isDefaultHome: isDefaultHomeProfile(profile),
     })
 
     let result: CommandResult

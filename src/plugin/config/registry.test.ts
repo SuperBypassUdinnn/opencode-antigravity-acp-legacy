@@ -29,6 +29,7 @@ const REGISTRY_KEYS = [
   "acp_auto_approve",
   "acp_mcp_scope",
   "acp_gemini_dir",
+  "acp_home_mirror",
   "acp_mcp_include",
   "acp_mcp_exclude",
   "acp_max_concurrent_children",
@@ -105,9 +106,9 @@ const schemaPath = new URL("../../../assets/antigravity.schema.json", import.met
 const docsPath = new URL("../../../docs/SETTINGS.md", import.meta.url);
 
 describe("setting registry key count and coverage", () => {
-  it("has exactly 35 verified v2 keys with unique names", () => {
-    expect(SETTINGS).toHaveLength(35);
-    expect(new Set(SETTINGS.map((def) => def.key)).size).toBe(35);
+  it("has exactly 36 verified v2 keys with unique names", () => {
+    expect(SETTINGS).toHaveLength(36);
+    expect(new Set(SETTINGS.map((def) => def.key)).size).toBe(36);
     for (const def of SETTINGS) {
       expect(def.status).toBe("verified");
     }
@@ -141,6 +142,7 @@ describe("setting defaults", () => {
     expect(DEFAULT_CONFIG.acp_auto_approve).toBe(false);
     expect(DEFAULT_CONFIG.acp_mcp_scope).toBe("managed");
     expect(DEFAULT_CONFIG.acp_gemini_dir).toBe("");
+    expect(DEFAULT_CONFIG.acp_home_mirror).toEqual(["config/skills.json", "config/mcp_config.json"]);
     expect(DEFAULT_CONFIG.acp_mcp_include).toEqual([]);
     expect(DEFAULT_CONFIG.acp_mcp_exclude).toEqual([]);
     expect(DEFAULT_CONFIG.acp_max_concurrent_children).toBe(4);
@@ -463,12 +465,20 @@ describe("acp_native_shell_guard settings", () => {
 });
 
 describe("classification metadata", () => {
-  it("classifies profiles, default_profile, builtin_profile_name, max_profiles as user-only", () => {
+  it("classifies profiles, default_profile, builtin_profile_name, max_profiles as user-only dashboard keys", () => {
     for (const key of ["profiles", "default_profile", "builtin_profile_name", "max_profiles"]) {
       expect(settingDefinition(key)?.scope).toBe("user");
       expect(settingDefinition(key)?.channel).toBe("dashboard");
       expect(settingDefinition(key)?.applies).toBe("dashboard");
     }
+  });
+  it("classifies acp_home_mirror as a user-only spawn-flag key", () => {
+    expect(settingDefinition("acp_home_mirror")).toMatchObject({
+      scope: "user",
+      channel: "spawn-flag",
+      applies: "spawn",
+      defaultValue: ["config/skills.json", "config/mcp_config.json"],
+    });
   });
   it("marks risky values with concrete risk metadata", () => {
     const autoApprove = settingDefinition("acp_auto_approve");

@@ -29,6 +29,7 @@ vi.mock("../deid/activation", () => ({
     return {
       transformInbound: vi.fn((u: unknown) => u),
       transformOutbound: vi.fn((sp: unknown, c: unknown) => ({ systemPrompt: sp, contents: c })),
+      maskText: vi.fn((text: string) => text),
       postTurn: vi.fn(),
       capabilities: vi.fn(() => ({ outboundMask: true, inboundDisplay: true, toolArgRestore: true, toolResultMask: true })),
     }
@@ -409,11 +410,12 @@ describe("ProfileRuntimeManager mcp scope for named profiles (P-20261230-02)", (
     await manager.dispose()
   })
 
-  it("keeps the configured managed scope and passes --gemini-dir for the builtin default", async () => {
+  it("derives --gemini-dir <builtinHome>/.gemini and pins file-token storage for the built-in profile under managed scope", async () => {
     const root = mkdtempSync(join(tmpdir(), "ag-scope-managed-"))
     roots.push(root)
     const previous = process.env.XDG_DATA_HOME
     process.env.XDG_DATA_HOME = root
+    const builtinHome = tempProfileHome()
     let manager: ProfileRuntimeManager | undefined
     try {
       const { manager: mgr, getSpawnedArgs, getSpawnedEnvs } = makeScopeManager(
@@ -424,29 +426,52 @@ describe("ProfileRuntimeManager mcp scope for named profiles (P-20261230-02)", (
         { HOME: "/real/home", PATH: "/bin" },
       )
       manager = mgr
-      const stack = manager.getStack(stackInfo("default", "/real/home"))
+      const stack = manager.getStack(stackInfo("default", builtinHome))
       await stack.transport.ensureConnection()
       const args = getSpawnedArgs()[0]!
       expect(args.some((a: string) => a === "--gemini-dir")).toBe(true)
-      expect(args[args.indexOf("--gemini-dir") + 1]).toBe(join(root, "opencode", "antigravity-acp", "gemini"))
-      // The builtin default HOME keeps the OS keyring login: pinning file
-      // token storage would send agy to an empty file store and fail -32000.
+      expect(args[args.indexOf("--gemini-dir") + 1]).toBe(join(builtinHome, ".gemini"))
       expect(getSpawnedEnvs()[0]!.HOME).toBe("/real/home")
-      expect(getSpawnedEnvs()[0]!.AGY_CLI_FORCE_FILE_TOKEN_STORAGE).toBeUndefined()
+      expect(getSpawnedEnvs()[0]!.REAL_HOME).toBe("/real/home")
+      expect(getSpawnedEnvs()[0]!.AGY_CLI_FORCE_FILE_TOKEN_STORAGE).toBe("true")
     } finally {
       restoreXdgDataHome(previous)
       await manager?.dispose()
     }
   })
 
-  it("pins file token storage for named profile spawns but not the builtin default", async () => {
+  it("keeps legacy unpinned behavior without derived root for a built-in profile with legacyMode: true", async () => {
+    const { manager, getSpawnedEnvs, getSpawnedArgs } = makeScopeManager(
+      { mcpScope: "managed", geminiDir: "" },
+      { HOME: "/real/home", PATH: "/bin" },
+    )
+    const builtin = manager.getStack({
+      ...stackInfo("default", "/real/home"),
+      legacyMode: true,
+    })
+    await builtin.transport.ensureConnection()
+    expect(getSpawnedEnvs()[0]!.HOME).toBe("/real/home")
+    expect(getSpawnedEnvs()[0]!.AGY_CLI_FORCE_FILE_TOKEN_STORAGE).toBeUndefined()
+    const args = getSpawnedArgs()[0]!
+    expect(args).toContain("--gemini-dir")
+    expect(args[args.indexOf("--gemini-dir") + 1]).toBe(
+      join(process.env.XDG_DATA_HOME!, "opencode", "antigravity-acp", "gemini"),
+    )
+    expect(manager.usesSharedConversations("default")).toBe(false)
+    await manager.dispose()
+  })
+
+  it("pins file token storage for named and derived built-in spawns, but not legacy built-in", async () => {
     const { manager, getSpawnedEnvs } = makeManager({
       baseEnv: { HOME: "/real/home", PATH: "/bin" },
     })
     const named = manager.getStack(stackInfo("alpha", tempProfileHome()))
-    const builtin = manager.getStack(stackInfo("default", "/real/home"))
+    const legacyBuiltin = manager.getStack({
+      ...stackInfo("default", "/real/home"),
+      legacyMode: true,
+    })
     await named.transport.ensureConnection()
-    await builtin.transport.ensureConnection()
+    await legacyBuiltin.transport.ensureConnection()
     const envs = getSpawnedEnvs()
     expect(envs[0]!.AGY_CLI_FORCE_FILE_TOKEN_STORAGE).toBe("true")
     expect(envs[1]!.AGY_CLI_FORCE_FILE_TOKEN_STORAGE).toBeUndefined()
@@ -900,25 +925,69 @@ describe("ProfileRuntimeManager shared conversations (Batch A Task 2)", () => {
     const xdgData = makeRoot()
     const previous = process.env.XDG_DATA_HOME
     process.env.XDG_DATA_HOME = xdgData
+    const realHome = makeRoot()
+    const builtinHome = tempProfileHome()
     const alphaHome = tempProfileHome()
+    const events: string[] = []
     const { manager, sharedConversationsDir } = makeManager({
+      baseEnv: { HOME: realHome, PATH: "/bin" },
       transportConfig: { mcpScope: "managed", geminiDir: "" },
+      onDiagnostic: (_level, message) => events.push(message),
     })
     try {
-      manager.getStack(profile("default", makeRoot()))
+      manager.getStack(profile("default", builtinHome))
       manager.getStack(profile("alpha", alphaHome))
 
-      const builtinTarget = join(xdgData, "opencode", "antigravity-acp", "gemini", "antigravity-cli", "conversations")
+      const builtinTarget = join(builtinHome, ".gemini", "antigravity-cli", "conversations")
       const alphaTarget = join(alphaHome, ".gemini", "antigravity-cli", "conversations")
 
       expect(lstatSync(builtinTarget).isSymbolicLink()).toBe(true)
       expect(realpathSync(builtinTarget)).toBe(realpathSync(sharedConversationsDir))
       expect(lstatSync(alphaTarget).isSymbolicLink()).toBe(true)
       expect(realpathSync(alphaTarget)).toBe(realpathSync(sharedConversationsDir))
+      expect(lstatSync(join(builtinHome, ".gemini", "config", "skills.json")).isSymbolicLink()).toBe(true)
+      expect(lstatSync(join(alphaHome, ".gemini", "config", "mcp_config.json")).isSymbolicLink()).toBe(true)
+      const firstMirrorIdx = events.indexOf("Mirrored user gemini asset via symlink")
+      const firstShareIdx = events.indexOf("Linked conversations directory to shared store")
+      expect(firstMirrorIdx).toBeGreaterThanOrEqual(0)
+      expect(firstShareIdx).toBeGreaterThan(firstMirrorIdx)
       expect(manager.usesSharedConversations("default", "alpha")).toBe(true)
     } finally {
       restoreXdgDataHome(previous)
       await manager.dispose()
+    }
+  })
+
+  it("skips home mirror when homeMirror is empty, geminiDir is explicit, or legacyMode is true", async () => {
+    const realHome = makeRoot()
+    const explicitDir = makeRoot()
+    const disabledHome = tempProfileHome()
+    const explicitHome = tempProfileHome()
+    const legacyHome = tempProfileHome()
+    const disabled = makeManager({
+      baseEnv: { HOME: realHome, PATH: "/bin" },
+      transportConfig: { mcpScope: "managed", geminiDir: "", homeMirror: [] },
+    })
+    const explicit = makeManager({
+      baseEnv: { HOME: realHome, PATH: "/bin" },
+      transportConfig: { mcpScope: "custom", geminiDir: explicitDir },
+    })
+    const legacy = makeManager({
+      baseEnv: { HOME: realHome, PATH: "/bin" },
+      transportConfig: { mcpScope: "managed", geminiDir: "" },
+    })
+    try {
+      disabled.manager.getStack(profile("alpha", disabledHome))
+      explicit.manager.getStack(profile("alpha", explicitHome))
+      legacy.manager.getStack({ ...profile("default", legacyHome), legacyMode: true })
+
+      expect(existsSync(join(disabledHome, ".gemini", "config", "skills.json"))).toBe(false)
+      expect(existsSync(join(explicitDir, "config", "skills.json"))).toBe(false)
+      expect(existsSync(join(legacyHome, ".gemini", "config", "skills.json"))).toBe(false)
+    } finally {
+      await disabled.manager.dispose()
+      await explicit.manager.dispose()
+      await legacy.manager.dispose()
     }
   })
 

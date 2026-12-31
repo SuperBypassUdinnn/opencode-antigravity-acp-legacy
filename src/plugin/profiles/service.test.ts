@@ -13,7 +13,8 @@ import { DEFAULT_CONFIG, type AntigravityConfig } from "../config/schema";
 import type { PluginPaths } from "../paths";
 import { createSessionProfileStore } from "./store";
 import { createProfileHealthStore, type BenchRecord } from "./health";
-import { ProfileService, type ProfileServiceDeps } from "./service";
+import { builtinProfileHome, ensureBuiltinProfileHome } from "./home";
+import { isDefaultHomeProfile, ProfileService, type ProfileServiceDeps } from "./service";
 
 const roots: string[] = [];
 
@@ -43,7 +44,14 @@ interface Fixture {
     overrides?: Partial<
       Pick<
         ProfileServiceDeps,
-        "parentSessionID" | "healthStore" | "disposeProfileStack" | "activity" | "writeUserConfig" | "updateOwnerMarker"
+        | "parentSessionID"
+        | "healthStore"
+        | "disposeProfileStack"
+        | "activity"
+        | "writeUserConfig"
+        | "updateOwnerMarker"
+        | "managedGeminiRoot"
+        | "migrationRename"
       >
     >,
   ) => ProfileService;
@@ -97,7 +105,14 @@ function createFixture(): Fixture {
     overrides?: Partial<
       Pick<
         ProfileServiceDeps,
-        "parentSessionID" | "healthStore" | "disposeProfileStack" | "activity" | "writeUserConfig" | "updateOwnerMarker"
+        | "parentSessionID"
+        | "healthStore"
+        | "disposeProfileStack"
+        | "activity"
+        | "writeUserConfig"
+        | "updateOwnerMarker"
+        | "managedGeminiRoot"
+        | "migrationRename"
       >
     >,
   ): ProfileService =>
@@ -113,6 +128,7 @@ function createFixture(): Fixture {
           updates: input.updates,
         }),
       sessionBindings,
+      managedGeminiRoot: () => join(stateDir, "legacy-managed-gemini"),
       activity,
       onDiagnostic: (message: string) => {
         diagnostics.push(message);
@@ -128,7 +144,7 @@ function readConfigFile(path: string): AntigravityConfig {
 }
 
 describe("ProfileService.list", () => {
-  it("lists only the builtin system profile when no named profiles exist", async () => {
+  it("lists only the builtin system profile with its derived home when no named profiles exist", async () => {
     const f = createFixture();
     const service = f.newService();
 
@@ -137,12 +153,17 @@ describe("ProfileService.list", () => {
     expect(infos).toEqual([
       {
         id: "system",
-        home: f.realHome,
+        home: builtinProfileHome(f.paths),
         builtin: true,
         ownership: "builtin",
         currentDefault: true,
       },
     ]);
+    expect(statSync(builtinProfileHome(f.paths)).mode & 0o777).toBe(0o700);
+    const marker = JSON.parse(
+      readFileSync(join(builtinProfileHome(f.paths), ".opencode-antigravity-acp-owner.json"), "utf8"),
+    );
+    expect(marker).toEqual({ version: 2, storageId: "builtin", profileId: "system" });
   });
 
   it("lists named profiles with ownership and current default flags", async () => {
@@ -170,10 +191,86 @@ describe("ProfileService.list", () => {
     const infos = await service.list();
 
     expect(infos).toEqual([
-      { id: "system", home: f.realHome, builtin: true, ownership: "builtin", currentDefault: true },
+      { id: "system", home: builtinProfileHome(f.paths), builtin: true, ownership: "builtin", currentDefault: true },
       { id: "alpha", home: alphaHome, builtin: false, ownership: "plugin", currentDefault: false },
       { id: "beta", home: betaHome, builtin: false, ownership: "user", currentDefault: false },
     ]);
+  });
+
+  it.each([
+    { label: "inherit", overrides: { acp_mcp_scope: "inherit" as const, acp_gemini_dir: "" } },
+    { label: "isolated", overrides: { acp_mcp_scope: "isolated" as const, acp_gemini_dir: "" } },
+    { label: "custom", overrides: { acp_mcp_scope: "custom" as const, acp_gemini_dir: "" } },
+    { label: "explicit gemini dir", overrides: { acp_mcp_scope: "managed" as const, acp_gemini_dir: "/tmp/custom-gemini" } },
+  ])("falls back to realHome with legacyMode for escape hatch: $label", async ({ overrides }) => {
+    const f = createFixture();
+    f.writeConfig({ ...DEFAULT_CONFIG, ...overrides });
+    const service = f.newService();
+
+    const infos = await service.list();
+    expect(infos).toEqual([
+      {
+        id: "system",
+        home: f.realHome,
+        builtin: true,
+        ownership: "builtin",
+        legacyMode: true,
+        currentDefault: true,
+      },
+    ]);
+  });
+});
+
+describe("isDefaultHomeProfile", () => {
+  it("returns true only for legacy built-in profiles", () => {
+    expect(isDefaultHomeProfile({ builtin: true, legacyMode: true })).toBe(true);
+    expect(isDefaultHomeProfile({ builtin: true, legacyMode: false })).toBe(false);
+    expect(isDefaultHomeProfile({ builtin: true })).toBe(false);
+    expect(isDefaultHomeProfile({ builtin: false, legacyMode: true })).toBe(false);
+    expect(isDefaultHomeProfile({ builtin: false })).toBe(false);
+  });
+});
+
+describe("ProfileService legacy managed root migration", () => {
+  it("migrates legacy managed root once and emits a re-login diagnostic", async () => {
+    const f = createFixture();
+    const legacyRoot = join(f.root, "legacy-managed");
+    mkdirSync(legacyRoot, { recursive: true });
+    writeFileSync(join(legacyRoot, "data.txt"), "kept", "utf8");
+    const service = f.newService({ managedGeminiRoot: () => legacyRoot });
+
+    const first = await service.list();
+    const second = await service.list();
+
+    expect(first[0]?.home).toBe(builtinProfileHome(f.paths));
+    expect(first[0]?.legacyMode).toBeUndefined();
+    expect(second[0]?.home).toBe(builtinProfileHome(f.paths));
+    expect(existsSync(legacyRoot)).toBe(false);
+    expect(readFileSync(join(builtinProfileHome(f.paths), ".gemini", "data.txt"), "utf8")).toBe("kept");
+    expect(f.diagnostics.some((m) => m.includes("Profiles -> Login"))).toBe(true);
+  });
+
+  it("caches fallback-legacy and resolves built-in to realHome with legacyMode when rename fails", async () => {
+    const f = createFixture();
+    const legacyRoot = join(f.root, "legacy-managed");
+    mkdirSync(legacyRoot, { recursive: true });
+    const rename = vi.fn(() => {
+      const err = new Error("cross-device link") as NodeJS.ErrnoException;
+      err.code = "EXDEV";
+      throw err;
+    });
+    const service = f.newService({
+      managedGeminiRoot: () => legacyRoot,
+      migrationRename: rename,
+    });
+
+    const first = await service.list();
+    const second = await service.resolveForSession("ses-1");
+
+    expect(rename).toHaveBeenCalledTimes(1);
+    expect(first[0]).toMatchObject({ home: f.realHome, legacyMode: true });
+    expect(second).toMatchObject({ home: f.realHome, legacyMode: true });
+    expect(f.diagnostics.some((m) => m.includes("legacy mode"))).toBe(true);
   });
 });
 
@@ -331,7 +428,7 @@ describe("ProfileService.resolveForSession", () => {
 
     expect(info).toEqual({
       id: "system",
-      home: f.realHome,
+      home: builtinProfileHome(f.paths),
       builtin: true,
       ownership: "builtin",
       currentDefault: true,
@@ -369,7 +466,7 @@ describe("ProfileService.resolveForSession", () => {
 
     const info = await service.resolveForSession("session-1");
     expect(info.id).toBe("system");
-    expect(info.home).toBe(f.realHome);
+    expect(info.home).toBe(builtinProfileHome(f.paths));
     expect(await f.sessionBindings.bindings()).toEqual({ "session-1": "system" });
     expect(f.diagnostics).toHaveLength(1);
     expect(f.diagnostics[0]).toContain("session-1");
@@ -969,6 +1066,35 @@ describe("ProfileService.renameProfile", () => {
     expect(await f.sessionBindings.bindings()).toEqual({ "ses-1": "pro-old" });
     expect((await healthStore.getBench("pro-old"))?.message).toBe("old bench");
     expect(await healthStore.getBench("pro")).toBeUndefined();
+  });
+
+  it("updates and rolls back the built-in v2 owner marker on rename and config write failure", async () => {
+    const f = createFixture();
+    const prepared = ensureBuiltinProfileHome({ paths: f.paths, profileID: "system" });
+    const markerPath = join(prepared.home, ".opencode-antigravity-acp-owner.json");
+    f.writeConfig({ ...DEFAULT_CONFIG, default_profile: "system" });
+
+    const okService = f.newService();
+    await okService.renameProfile({ fromID: "system", toID: "work-local" });
+    expect(JSON.parse(readFileSync(markerPath, "utf8"))).toEqual({
+      version: 2,
+      storageId: "builtin",
+      profileId: "work-local",
+    });
+
+    const failingService = f.newService({
+      writeUserConfig: async () => {
+        throw new Error("simulated builtin config write failure");
+      },
+    });
+    await expect(failingService.renameProfile({ fromID: "work-local", toID: "office" })).rejects.toThrow(
+      /simulated builtin config write failure/,
+    );
+    expect(JSON.parse(readFileSync(markerPath, "utf8"))).toEqual({
+      version: 2,
+      storageId: "builtin",
+      profileId: "work-local",
+    });
   });
 
   it("rolls back the owner marker if writeUserConfig fails during named profile rename", async () => {
