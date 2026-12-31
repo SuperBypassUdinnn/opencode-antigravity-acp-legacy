@@ -24,8 +24,13 @@ export const ACP_BASE_WINDOWS: Record<string, AcpModelWindow> = {
   // 1M window with a 65,536 output cap; without this entry the model fell
   // to the 200K fallback window and OpenCode compacted far too early.
   "gemini-helium": { context: 1_048_576, output: 65_536 },
-  "claude-opus-5-5": { context: 200_000, output: 64_000 },
-  "claude-sonnet-5-5": { context: 200_000, output: 64_000 },
+  // Opus 5.5 shares the 1M window of Sonnet 5.5 (owner-directed; no observed
+  // usage_update record yet, so re-verify once one exists).
+  "claude-opus-5-5": { context: 1_000_000, output: 64_000 },
+  // agy usage_update reports size 1,000,000 for Sonnet 5.5 on every profile
+  // (verified-window records); a 200K advertisement made OpenCode compact a
+  // 356K session after a model switch and truncate its newest context.
+  "claude-sonnet-5-5": { context: 1_000_000, output: 64_000 },
 }
 
 /** Fallback window for models without a known ACP base window. */
