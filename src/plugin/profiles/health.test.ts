@@ -1,5 +1,5 @@
 // Purpose: Unit tests for src/plugin/profiles/health.ts covering createProfileHealthStore bench/get/clear behavior, persistence, malformed payload fallback, and write serialization.
-// Data & Logic Flow: vitest suites use an in-memory OpencodeStorage and assert benches are stored under profile/health, cleared on clearBench, survive store recreation, and serialize concurrent writes.
+// Data & Logic Flow: vitest suites use an in-memory OpencodeStorage and assert benches are stored under account/health (with migration from profile/health), cleared on clearBench/removeBench, survive store recreation, and serialize concurrent writes.
 // Key Components: createProfileHealthStore, ProfileHealthStore, BenchRecord, makeStorage, benchRecord
 
 import { afterEach, describe, expect, it, vi } from "vitest"
@@ -10,6 +10,8 @@ import type { OpencodeStorage } from "../acp/host/opencode-session-store"
 import { createSessionProfileStore } from "./store"
 import type { ProfileRuntimeManager } from "./runtime-manager"
 import {
+  HEALTH_KEY,
+  LEGACY_HEALTH_KEY,
   ProfileHealthService,
   createProfileHealthStore,
   type BenchRecord,
@@ -135,16 +137,16 @@ describe("createProfileHealthStore", () => {
     const { storage, raw } = makeStorage()
     const store = createProfileHealthStore(storage)
     await store.bench("alpha", benchRecord({ message: "tos disabled" }))
-    const stored = raw.get("profile/health")
+    const stored = raw.get(HEALTH_KEY)
     const json = JSON.stringify(stored)
     expect(json).not.toContain("prompt")
     expect(json).not.toContain("identity")
-    expect(json).toContain("profile/health".length > 0 ? "tos disabled" : "tos disabled")
+    expect(json).toContain("tos disabled")
   })
 
   it("falls back to an empty store for a malformed payload", async () => {
     const { storage, raw } = makeStorage()
-    raw.set("profile/health", "not-json")
+    raw.set(HEALTH_KEY, "not-json")
     const store = createProfileHealthStore(storage)
     await expect(store.getBench("alpha")).resolves.toBeUndefined()
     await expect(store.bench("alpha", benchRecord())).resolves.toMatchObject({ kind: "tos_disabled" })
@@ -175,7 +177,7 @@ describe("renameBench", () => {
     expect((await store.getBench("pro-new"))?.message).toBe("old bench")
     expect((await store.getBench("pro-old"))).toBeUndefined()
     expect((await store.getBench("pro-other"))?.message).toBe("other bench")
-    const stored = JSON.stringify(raw.get("profile/health"))
+    const stored = JSON.stringify(raw.get(HEALTH_KEY))
     expect(stored).toContain("pro-new")
     expect(stored).not.toContain("pro-old")
   })
@@ -504,5 +506,193 @@ describe("ProfileHealthService legacy default aliasing (builtinName: system)", (
     expect(clearProfileSpy).toHaveBeenCalledWith("work")
     expect(await sessionBindings.get("ses_default")).toBe("default")
     expect(await sessionBindings.get("ses_system")).toBe("system")
+  })
+})
+
+describe("removeBench and legacy storage migration", () => {
+  it("removeBench clears a bench record like clearBench", async () => {
+    const { storage } = makeStorage()
+    const store = createProfileHealthStore(storage)
+    await store.bench("alpha", benchRecord({ kind: "license_required", message: "license" }))
+    await store.removeBench("alpha")
+    await expect(store.getBench("alpha")).resolves.toBeUndefined()
+  })
+
+  it("copies profile/health to account/health before deleting legacy key", async () => {
+    const raw = new Map<string, unknown>()
+    const ops: string[] = []
+    const record: BenchRecord = {
+      kind: "verification_required",
+      message: "verify account",
+      appealUrl: "https://example.com/appeal",
+      recordedAt: "2026-12-20T10:00:00.000Z",
+    }
+    raw.set(LEGACY_HEALTH_KEY, { v: 1, benches: { alpha: record } })
+    raw.set("acp/session/shared/primary:ses-1", { v: 1, agySessionID: "agy-1" })
+
+    const storage: OpencodeStorage = {
+      get: async (key: string) => {
+        ops.push(`get:${key}`)
+        return raw.get(key)
+      },
+      set: async (key: string, value: unknown) => {
+        ops.push(`set:${key}`)
+        raw.set(key, value)
+      },
+      remove: async (key: string) => {
+        ops.push(`remove:${key}`)
+        raw.delete(key)
+      },
+    }
+
+    const store = createProfileHealthStore(storage)
+    const got = await store.getBench("alpha")
+    expect(got).toEqual(record)
+    expect(raw.get(HEALTH_KEY)).toEqual({ v: 1, benches: { alpha: record } })
+    expect(raw.has(LEGACY_HEALTH_KEY)).toBe(false)
+    expect(raw.get("acp/session/shared/primary:ses-1")).toEqual({ v: 1, agySessionID: "agy-1" })
+
+    const setIdx = ops.indexOf(`set:${HEALTH_KEY}`)
+    const removeIdx = ops.indexOf(`remove:${LEGACY_HEALTH_KEY}`)
+    expect(setIdx).toBeGreaterThan(-1)
+    expect(removeIdx).toBeGreaterThan(setIdx)
+  })
+
+  it("keeps legacy profile/health untouched if writing account/health throws and retries next read", async () => {
+    const raw = new Map<string, unknown>()
+    const record = benchRecord({ kind: "tos_disabled", message: "tos", recordedAt: "2026-12-20T00:00:00.000Z" })
+    const legacyPayload = { v: 1, benches: { alpha: record } }
+    raw.set(LEGACY_HEALTH_KEY, legacyPayload)
+    let failWrite = true
+    const removeCalls: string[] = []
+
+    const storage: OpencodeStorage = {
+      get: async (key: string) => raw.get(key),
+      set: async (key: string, value: unknown) => {
+        if (failWrite) {
+          throw new Error("write failed")
+        }
+        raw.set(key, value)
+      },
+      remove: async (key: string) => {
+        removeCalls.push(key)
+        raw.delete(key)
+      },
+    }
+
+    const store = createProfileHealthStore(storage)
+    expect(await store.getBench("alpha")).toEqual(record)
+    expect(raw.has(HEALTH_KEY)).toBe(false)
+    expect(raw.get(LEGACY_HEALTH_KEY)).toEqual(legacyPayload)
+    expect(removeCalls).toEqual([])
+
+    failWrite = false
+    expect(await store.getBench("alpha")).toEqual(record)
+    expect(raw.get(HEALTH_KEY)).toEqual(legacyPayload)
+    expect(raw.has(LEGACY_HEALTH_KEY)).toBe(false)
+    expect(removeCalls).toEqual([LEGACY_HEALTH_KEY])
+  })
+
+  it("prefers account/health when both keys exist", async () => {
+    const { storage, raw } = makeStorage()
+    const newRecord = benchRecord({ message: "new bench" })
+    const oldRecord = benchRecord({ message: "old bench" })
+    raw.set(HEALTH_KEY, { v: 1, benches: { alpha: newRecord } })
+    raw.set(LEGACY_HEALTH_KEY, { v: 1, benches: { alpha: oldRecord } })
+
+    const store = createProfileHealthStore(storage)
+    expect((await store.getBench("alpha"))?.message).toBe("new bench")
+    expect(raw.get(LEGACY_HEALTH_KEY)).toEqual({ v: 1, benches: { alpha: oldRecord } })
+  })
+
+  it("ignores malformed or empty legacy payloads without writing or deleting", async () => {
+    const raw = new Map<string, unknown>()
+    const sets: string[] = []
+    const removes: string[] = []
+    const storage: OpencodeStorage = {
+      get: async (key: string) => raw.get(key),
+      set: async (key: string, value: unknown) => {
+        sets.push(key)
+        raw.set(key, value)
+      },
+      remove: async (key: string) => {
+        removes.push(key)
+        raw.delete(key)
+      },
+    }
+    const store = createProfileHealthStore(storage)
+
+    raw.set(LEGACY_HEALTH_KEY, "corrupt")
+    expect(await store.getBench("alpha")).toBeUndefined()
+    expect(sets).toEqual([])
+    expect(removes).toEqual([])
+
+    raw.set(LEGACY_HEALTH_KEY, { v: 1, benches: {} })
+    expect(await store.getBench("alpha")).toBeUndefined()
+    expect(sets).toEqual([])
+    expect(removes).toEqual([])
+  })
+
+  it("completes migration copy when storage omits remove", async () => {
+    const raw = new Map<string, unknown>()
+    const record = benchRecord({ message: "copied bench" })
+    raw.set(LEGACY_HEALTH_KEY, { v: 1, benches: { alpha: record } })
+    const storage = {
+      get: async (key: string) => raw.get(key),
+      set: async (key: string, value: unknown) => {
+        raw.set(key, value)
+      },
+    } as unknown as OpencodeStorage
+
+    const store = createProfileHealthStore(storage)
+    expect(await store.getBench("alpha")).toEqual(record)
+    expect(raw.get(HEALTH_KEY)).toEqual({ v: 1, benches: { alpha: record } })
+  })
+
+  it("serializes first-read legacy migration against concurrent bench without dropping new writes", async () => {
+    const raw = new Map<string, unknown>()
+    const legacyRecord = benchRecord({ kind: "tos_disabled", message: "legacy bench", recordedAt: "2026-12-20T00:00:00.000Z" })
+    const newRecord = benchRecord({ kind: "license_required", message: "new bench", recordedAt: "2026-12-21T00:00:00.000Z" })
+    raw.set(LEGACY_HEALTH_KEY, { v: 1, benches: { legacy: legacyRecord } })
+
+    let pauseFirstLegacyRead = true
+    let releaseLegacyRead: (() => void) | undefined
+    const firstLegacyReadPaused = new Promise<void>((resolve) => {
+      releaseLegacyRead = resolve
+    })
+    let legacyReadStartedResolve: (() => void) | undefined
+    const legacyReadStarted = new Promise<void>((resolve) => {
+      legacyReadStartedResolve = resolve
+    })
+
+    const storage: OpencodeStorage = {
+      get: async (key: string) => {
+        const value = raw.get(key)
+        if (key === LEGACY_HEALTH_KEY && pauseFirstLegacyRead) {
+          pauseFirstLegacyRead = false
+          legacyReadStartedResolve?.()
+          await firstLegacyReadPaused
+        }
+        return value
+      },
+      set: async (key: string, value: unknown) => {
+        raw.set(key, value)
+      },
+      remove: async (key: string) => {
+        raw.delete(key)
+      },
+    }
+
+    const store = createProfileHealthStore(storage)
+    const getPromise = store.getBench("legacy")
+    await legacyReadStarted
+
+    await store.bench("fresh", newRecord)
+    releaseLegacyRead?.()
+
+    expect(await getPromise).toEqual(legacyRecord)
+    expect(await store.getBench("legacy")).toEqual(legacyRecord)
+    expect(await store.getBench("fresh")).toEqual(newRecord)
+    expect(raw.has(LEGACY_HEALTH_KEY)).toBe(false)
   })
 })

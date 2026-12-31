@@ -1,69 +1,105 @@
-// Purpose: Defines the antigravity.dashboard RPC (status, profiles, single-stage login, quota, settings, doctor) and registers handlers routing to backing services while never leaking tokens, raw stderr, or backup contents.
-// Data & Logic Flow: registerDashboardRpc wires methods to profiles/list/create/delete/rename, router.selectSessionProfile, health, quota, auth (with TTL cache invalidation on mutations), settings, and doctor; login holds one agy login child per profile in pendingLogins and pastes the code into the same child on complete, with force overwrite, timeouts, and no respawn after expiry.
-// Key Components: AntigravityDashboardRpc, registerDashboardRpc, DashboardRpcServices, PendingLogin, pendingLogins, startAgyLogin, loginFailure
+// Purpose: Defines the v3 antigravity.dashboard RPC (status, accounts, staging add-account, re-auth, quota, settings, doctor) and registers handlers routing to backing services while never leaking tokens, raw stderr, or plaintext emails on disk.
+// Data & Logic Flow: registerDashboardRpc routes methods to accounts/list/registerPromotedAccount/deleteProfile, router.selectSessionProfile, health, quota, auth, modelCatalog, emailHashes, settings, and doctor; accountAddStart/Complete isolate sign-in in a .staging-<uuid> home and atomically refresh duplicate tokens without clearing benches; accountReauthStart/Complete reuse one agy login child per account.
+// Key Components: AntigravityDashboardRpc, registerDashboardRpc, DashboardRpcServices, PendingLogin, PendingAddLogin, startAgyLogin, checkStagingAuthStatus, loginFailure
 
 /**
- * Dashboard RPC surface for opencode-antigravity-acp.
+ * Dashboard RPC surface (Config v3) for opencode-antigravity-acp.
  *
  * Every method routes to its backing service with parsed input and returns an
  * error-shaped output that preserves messages without ever including tokens,
- * raw stderr, or backup contents. `accountEmail` is returned only as an
- * ephemeral in-memory field for TUI display and is never logged or persisted.
- * Refusals from the profile router (replay-required / profile-not-found /
- * profile-benched) pass through unchanged; there is no silent fallback.
+ * raw stderr, authorization codes, or backup contents. `accountEmail` is
+ * returned only as an ephemeral in-memory field for TUI display and is never
+ * logged or persisted; only normalized SHA-256 hashes are written to
+ * `account/email-hashes`.
  *
- * `profileLoginStart` / `profileLoginComplete` run the single-stage sign-in
- * flow under the profile's own HOME: `agy login --no-browser` with bounded
- * output capture, sign-in URL extraction, pasted-code completion, and forced
- * `auth.status` verification after invalidating the cache. Passing `force: true`
- * to `profileLoginStart` bypasses the `alreadySignedIn` short-circuit so a new
- * authorization code can overwrite existing credentials without deleting them
- * first. `loginFailure` builds `{ ok: false, message, manualCommand, url? }`
- * without inspecting ownership or removing any home.
+ * `accountAddStart` / `accountAddComplete` create an isolated staging home
+ * under `<profilesDir>/.staging-<uuid>/home`, pin file-token storage, verify
+ * sign-in via `agy login --status`, deduplicate via SHA-256 email hash (with
+ * live `auth.status` fallback and backfill for unhashed legacy accounts), and
+ * either atomically swap token files into the existing account (preserving its
+ * sessions and any health bench) or promote and register the new account.
  *
- * Start keeps the spawned `agy login --no-browser` child alive after
- * capturing the sign-in URL, and complete pastes the authorization code into
- * that same child's stdin. A fresh process can never exchange a code printed
- * by a different process, so one child per profile is held in `pendingLogins`
- * until completion or failure.
+ * `accountReauthStart` / `accountReauthComplete` keep the single-stage
+ * child-reuse flow inside an existing account's own home and dispose the live
+ * runtime stack best-effort on verified success.
  */
 
 import { spawn, type ChildProcess } from "node:child_process"
-import { existsSync } from "node:fs"
+import { existsSync, type renameSync } from "node:fs"
+import { dirname } from "node:path"
 import { z } from "zod"
 import { Rpc } from "@opencode/schema/rpc"
 import type { RpcHandlers } from "@opencode/plugin/promise/rpc"
 
 import type { DoctorReport } from "./doctor"
+import type { PluginPaths } from "./paths"
 import type { BenchRecord, ProfileHealthService } from "./profiles/health"
-import { isDefaultHomeProfile, type ProfileInfo, type RenameProfileResult } from "./profiles/service"
+import {
+  isDefaultHomeProfile,
+  type DeleteProfileResult,
+  type ProfileInfo,
+} from "./profiles/service"
 import type { ProfileRequestRouter } from "./profiles/router"
 import type { QuotaService } from "./profiles/quota"
-import type { AgyAuthService } from "./profiles/auth"
+import { parseSignedInEmail, type AgyAuthService } from "./profiles/auth"
 import type { ProfileModelCatalogService } from "./profiles/model-catalog"
-import type { SettingsService, SaveResult, MigrateResult } from "./settings-service"
+import { runCommand } from "./profiles/command-runner"
+import { hashAccountEmail, type AccountEmailHashStore } from "./profiles/email-hashes"
+import {
+  createStagingAccountHome,
+  promoteStagingAccountHome,
+  removeStagingAccountHome,
+  swapStagingTokensIntoHome,
+} from "./profiles/home"
 import { buildProfileEnvironment, S1_BLOCKED_ENV_VARIABLES } from "./profiles/dotfiles"
+import type { SettingsService, SaveResult, MigrateResult } from "./settings-service"
 
 const LOGIN_OUTPUT_CAP = 64 * 1024
 const LOGIN_START_TIMEOUT_MS = 30_000
 const LOGIN_COMPLETION_TIMEOUT_MS = 120_000
+const LOGIN_ADD_TTL_MS = 5 * 60 * 1000
+const STAGING_STATUS_TIMEOUT_MS = 60_000
 
 // Matches a sign-in URL emitted by `agy login --no-browser` on stdout or stderr.
 const SIGN_IN_URL = /https?:\/\/[^\s]+/
 
-// One live `agy login --no-browser` child per profile, keyed by profileID.
-// Start keeps the child alive after capturing the URL; complete writes the
-// code into that same child's stdin. `exit` resolves when the child exits.
 interface PendingLogin {
   child: ChildProcess
   exit: Promise<number>
 }
+
+interface PendingAddLogin extends PendingLogin {
+  stagingID: string
+  stagingDir: string
+  home: string
+  ttlTimer?: NodeJS.Timeout
+}
+
 const pendingLogins = new Map<string, PendingLogin>()
+const pendingAddLogins = new Map<string, PendingAddLogin>()
 
 function removePendingLogin(key: string, pending: PendingLogin): void {
   if (pendingLogins.get(key) !== pending) return
   pendingLogins.delete(key)
   pending.child.kill()
+}
+
+function cancelPendingAddLogin(key: string, pending?: PendingAddLogin): boolean {
+  const current = pendingAddLogins.get(key)
+  if (current === undefined) return false
+  if (pending !== undefined && current !== pending) return false
+  pendingAddLogins.delete(key)
+  if (current.ttlTimer !== undefined) {
+    clearTimeout(current.ttlTimer)
+    current.ttlTimer = undefined
+  }
+  try {
+    current.child.kill()
+  } catch {
+    // Best effort: child may have already exited.
+  }
+  removeStagingAccountHome(current.stagingDir)
+  return true
 }
 
 const Bench = z.object({
@@ -72,7 +108,7 @@ const Bench = z.object({
   appealUrl: z.string().optional(),
 })
 
-const Profile = z.object({
+const Account = z.object({
   id: z.string(),
   home: z.string(),
   builtin: z.boolean(),
@@ -87,35 +123,100 @@ export const AntigravityDashboardRpc = Rpc.define({
   events: {},
   methods: {
     status: {
-      // An empty session id is meaningless: the schema rejects it (contract
-      // C-17) so callers cannot silently resolve the default profile with "".
       input: z.object({
         sessionID: z.string().min(1).optional(),
         force: z.boolean().optional(),
       }),
       output: z.object({
-        activeProfile: Profile.optional(),
-        defaultProfile: Profile,
-        login: z.object({
-          signedIn: z.boolean(),
-          message: z.string(),
-          accountEmail: z.string().optional(),
-        }),
+        activeAccount: Account.optional(),
+        defaultAccount: Account.optional(),
+        accountCount: z.number(),
+        login: z
+          .object({
+            signedIn: z.boolean(),
+            message: z.string(),
+            accountEmail: z.string().optional(),
+          })
+          .optional(),
         bench: Bench.optional(),
       }),
     },
-    profiles: {
+    accounts: {
       input: z.object({}),
-      output: z.object({ profiles: z.array(Profile) }),
+      output: z.object({ accounts: z.array(Account) }),
     },
-    profileCreate: {
-      input: z.object({ id: z.string(), home: z.string().optional() }),
-      output: z.object({ profile: Profile }),
+    accountAddStart: {
+      input: z.object({}),
+      output: z.object({
+        ok: z.boolean(),
+        pendingID: z.string().optional(),
+        url: z.string().optional(),
+        message: z.string(),
+        manualCommand: z.string().optional(),
+      }),
     },
-    profileSelect: {
-      // A session binding requires a real session id; an empty string would
-      // bind the empty key (contract C-17).
-      input: z.object({ sessionID: z.string().min(1), profileID: z.string() }),
+    accountAddComplete: {
+      input: z.object({
+        pendingID: z.string().min(1),
+        code: z.string().min(1),
+      }),
+      output: z.object({
+        ok: z.boolean(),
+        accountID: z.string().optional(),
+        action: z.enum(["added", "refreshed"]).optional(),
+        accountEmail: z.string().optional(),
+        message: z.string(),
+        manualCommand: z.string().optional(),
+      }),
+    },
+    accountAddCancel: {
+      input: z.object({
+        pendingID: z.string().min(1),
+      }),
+      output: z.object({
+        ok: z.boolean(),
+      }),
+    },
+    accountReauthStart: {
+      input: z.object({
+        accountID: z.string(),
+        force: z.boolean().optional(),
+      }),
+      output: z.object({
+        ok: z.boolean(),
+        message: z.string(),
+        alreadySignedIn: z.boolean().optional(),
+        accountEmail: z.string().optional(),
+        manualCommand: z.string().optional(),
+        url: z.string().optional(),
+      }),
+    },
+    accountReauthComplete: {
+      input: z.object({
+        accountID: z.string(),
+        code: z.string().min(1),
+      }),
+      output: z.object({
+        ok: z.boolean(),
+        message: z.string(),
+        alreadySignedIn: z.boolean().optional(),
+        accountEmail: z.string().optional(),
+        manualCommand: z.string().optional(),
+      }),
+    },
+    accountLoginStatus: {
+      input: z.object({
+        accountID: z.string(),
+        force: z.boolean().optional(),
+      }),
+      output: z.object({
+        signedIn: z.boolean(),
+        message: z.string(),
+        accountEmail: z.string().optional(),
+      }),
+    },
+    accountSelect: {
+      input: z.object({ sessionID: z.string().min(1), accountID: z.string() }),
       output: z.union([
         z.object({
           ok: z.literal(true),
@@ -131,76 +232,33 @@ export const AntigravityDashboardRpc = Rpc.define({
         }),
       ]),
     },
-    profileSetDefault: {
-      input: z.object({ profileID: z.string() }),
+    accountSetDefault: {
+      input: z.object({ accountID: z.string() }),
       output: z.object({ ok: z.boolean() }),
     },
-    profileDelete: {
-      input: z.object({ profileID: z.string(), deleteHome: z.boolean() }),
+    accountDelete: {
+      input: z.object({ accountID: z.string(), deleteHome: z.boolean() }),
       output: z.object({
         deleted: z.boolean(),
         clearedSessions: z.array(z.string()),
         homeStatus: z.enum(["removed", "retained", "not-owned"]),
+        newDefaultAccountID: z.string().optional(),
+        newDefaultEmail: z.string().optional(),
       }),
     },
-    profileRename: {
-      input: z.object({ fromID: z.string().min(1), toID: z.string().min(1) }),
-      output: z.object({
-        ok: z.literal(true),
-        profile: Profile,
-        previousID: z.string(),
-        unchanged: z.boolean(),
-        updatedSessions: z.array(z.string()),
-      }),
-    },
-    profileRetryAfterReview: {
-      input: z.object({ profileID: z.string() }),
+    accountRetryAfterReview: {
+      input: z.object({ accountID: z.string() }),
       output: z.object({ ok: z.boolean() }),
     },
-    profileLoginStart: {
+    accountModels: {
       input: z.object({
-        profileID: z.string(),
-        force: z.boolean().optional(),
-      }),
-      output: z.object({
-        ok: z.boolean(),
-        message: z.string(),
-        alreadySignedIn: z.boolean().optional(),
-        accountEmail: z.string().optional(),
-        manualCommand: z.string().optional(),
-        url: z.string().optional(),
-      }),
-    },
-    profileLoginComplete: {
-      input: z.object({ profileID: z.string(), code: z.string().min(1) }),
-      output: z.object({
-        ok: z.boolean(),
-        message: z.string(),
-        alreadySignedIn: z.boolean().optional(),
-        accountEmail: z.string().optional(),
-        manualCommand: z.string().optional(),
-      }),
-    },
-    profileLoginStatus: {
-      input: z.object({
-        profileID: z.string(),
-        force: z.boolean().optional(),
-      }),
-      output: z.object({
-        signedIn: z.boolean(),
-        message: z.string(),
-        accountEmail: z.string().optional(),
-      }),
-    },
-    profileModels: {
-      input: z.object({
-        profileID: z.string().min(1).optional(),
+        accountID: z.string().min(1).optional(),
         sessionID: z.string().min(1).optional(),
         force: z.boolean().optional(),
       }),
       output: z.object({
         ok: z.boolean(),
-        profileID: z.string(),
+        accountID: z.string(),
         available: z.boolean(),
         models: z.array(
           z.object({
@@ -215,10 +273,10 @@ export const AntigravityDashboardRpc = Rpc.define({
       }),
     },
     quotaGet: {
-      input: z.object({ profileID: z.string(), force: z.boolean().optional() }),
+      input: z.object({ accountID: z.string(), force: z.boolean().optional() }),
       output: z.object({
         ok: z.boolean(),
-        profileID: z.string(),
+        accountID: z.string(),
         buckets: z.array(
           z.object({
             label: z.string(),
@@ -272,47 +330,78 @@ export const AntigravityDashboardRpc = Rpc.define({
 })
 
 export interface DashboardRpcServices {
+  paths: PluginPaths
   profiles: {
     list(): Promise<ProfileInfo[]>
-    create(input: { id: string; home?: string }): Promise<ProfileInfo>
-    setDefault(profileID: string): Promise<void>
-    deleteProfile(profileID: string, options: { deleteHome: boolean }): Promise<{ deleted: true; clearedSessions: string[]; homeStatus: "removed" | "retained" | "not-owned" }>
-    renameProfile(input: { fromID: string; toID: string }): Promise<RenameProfileResult>
+    registerPromotedAccount(
+      accountID: string,
+      home: string,
+    ): Promise<{ profile: ProfileInfo; becameDefault: boolean }>
+    setDefault(accountID: string): Promise<void>
+    deleteProfile(accountID: string, options: { deleteHome: boolean }): Promise<DeleteProfileResult>
     resolveForSession(sessionID: string): Promise<ProfileInfo>
   }
   router: ProfileRequestRouter
   health: ProfileHealthService
   quota: QuotaService
   auth: AgyAuthService
+  emailHashes: AccountEmailHashStore
   modelCatalog?: ProfileModelCatalogService
-  disposeProfileStack?: (profileID: string) => Promise<void>
+  disposeProfileStack?: (accountID: string) => Promise<void>
+  agyPath?: string
+  run?: typeof runCommand
+  tokenRename?: typeof renameSync
   settings: SettingsService
   doctor: () => Promise<DoctorReport>
 }
 
-export function registerDashboardRpc(
+export async function registerDashboardRpc(
   ctx: {
     rpc: {
-      register(definition: typeof AntigravityDashboardRpc, handlers: RpcHandlers<typeof AntigravityDashboardRpc>): Promise<{ dispose(): Promise<void> }>
+      register(
+        definition: typeof AntigravityDashboardRpc,
+        handlers: RpcHandlers<typeof AntigravityDashboardRpc>,
+      ): Promise<{ dispose(): Promise<void> }>
     }
   },
   services: DashboardRpcServices,
 ): Promise<{ dispose(): Promise<void> }> {
-  const { profiles, router, health, quota, auth, modelCatalog, disposeProfileStack, settings, doctor } = services
+  const {
+    paths,
+    profiles,
+    router,
+    health,
+    quota,
+    auth,
+    emailHashes,
+    modelCatalog,
+    disposeProfileStack,
+    agyPath = "agy",
+    run = runCommand,
+    tokenRename,
+    settings,
+    doctor,
+  } = services
 
   const handlers: RpcHandlers<typeof AntigravityDashboardRpc> = {
     status: async (input) => {
       const list = await profiles.list()
-      const defaultProfile = list.find((p) => p.builtin === true)
-      if (defaultProfile === undefined) throw new Error("the built-in profile is not available")
-      const activeProfile = input.sessionID !== undefined ? await profiles.resolveForSession(input.sessionID) : defaultProfile
-      const login = input.force === true
-        ? await auth.status(activeProfile.id, { force: true })
-        : await auth.status(activeProfile.id)
-      const bench = activeProfile.id !== defaultProfile.id ? await health.get(activeProfile.id) : undefined
+      if (list.length === 0) {
+        return { accountCount: 0 }
+      }
+      const defaultAccount =
+        list.find((p) => p.currentDefault) ?? list.find((p) => p.builtin) ?? list[0]!
+      const activeAccount =
+        input.sessionID !== undefined ? await profiles.resolveForSession(input.sessionID) : defaultAccount
+      const login =
+        input.force === true
+          ? await auth.status(activeAccount.id, { force: true })
+          : await auth.status(activeAccount.id)
+      const bench = await health.get(activeAccount.id)
       return {
-        activeProfile: activeProfile.builtin === true ? undefined : pickProfile(activeProfile),
-        defaultProfile: pickProfile(defaultProfile),
+        ...(activeAccount.id === defaultAccount.id ? {} : { activeAccount: pickAccount(activeAccount) }),
+        defaultAccount: pickAccount(defaultAccount),
+        accountCount: list.length,
         login: {
           signedIn: login.signedIn,
           message: login.message,
@@ -322,197 +411,367 @@ export function registerDashboardRpc(
       }
     },
 
-    profiles: async () => {
+    accounts: async () => {
       const list = await profiles.list()
       const enriched = await Promise.all(
-        list.map(async (profile) => {
+        list.map(async (account) => {
           const [bench, authStatus] = await Promise.all([
-            health.get(profile.id),
-            readCachedAuthStatus(auth, profile.id),
+            health.get(account.id),
+            readCachedAuthStatus(auth, account.id),
           ])
-          return pickProfile(profile, bench, authStatus?.accountEmail)
+          return pickAccount(account, bench, authStatus?.accountEmail)
         }),
       )
-      return { profiles: enriched }
+      return { accounts: enriched }
     },
 
-    profileCreate: async (input) => {
-      const created = await profiles.create({ id: input.id, home: input.home })
-      return { profile: pickProfile(created) }
-    },
+    accountAddStart: async () => {
+      for (const key of [...pendingAddLogins.keys()]) {
+        cancelPendingAddLogin(key)
+      }
 
-    profileSelect: async (input) => {
-      const result = await router.selectSessionProfile(input.sessionID, input.profileID)
-      return result
-    },
+      const { stagingID, stagingDir, home } = createStagingAccountHome(paths)
+      const env = buildProfileEnvironment({
+        baseEnv: process.env,
+        profileHome: home,
+        blockedVariables: S1_BLOCKED_ENV_VARIABLES,
+        isDefaultHome: false,
+      })
 
-    profileSetDefault: async (input) => {
-      await profiles.setDefault(input.profileID)
-      return { ok: true }
-    },
-
-    profileDelete: async (input) => {
-      const result = await profiles.deleteProfile(input.profileID, { deleteHome: input.deleteHome })
-      auth.invalidate(input.profileID)
-      modelCatalog?.invalidate(input.profileID)
-      return { deleted: true, clearedSessions: result.clearedSessions, homeStatus: result.homeStatus }
-    },
-
-    profileRename: async (input) => {
-      const result = await profiles.renameProfile({ fromID: input.fromID, toID: input.toID })
-      if (!result.unchanged) {
-        const idsToInvalidate = new Set<string>([input.fromID, result.previousID, result.profile.id])
-        for (const id of idsToInvalidate) {
-          auth.invalidate(id)
-          quota.invalidate(id)
-          modelCatalog?.invalidate(id)
+      let capture: { child: ChildProcess; exit: Promise<number>; url?: string }
+      try {
+        capture = await startAgyLogin(agyPath, home, env)
+      } catch (error) {
+        removeStagingAccountHome(stagingDir)
+        return {
+          ok: false,
+          message: `login process failed: ${error instanceof Error ? error.message : String(error)}`,
         }
       }
+
+      if (capture.url === undefined || capture.url === "") {
+        capture.child.kill()
+        removeStagingAccountHome(stagingDir)
+        return { ok: false, message: "login did not produce a sign-in URL for new account" }
+      }
+
+      const entry: PendingAddLogin = {
+        child: capture.child,
+        exit: capture.exit,
+        stagingID,
+        stagingDir,
+        home,
+      }
+      entry.ttlTimer = setTimeout(() => {
+        cancelPendingAddLogin(stagingID, entry)
+      }, LOGIN_ADD_TTL_MS)
+      entry.ttlTimer.unref?.()
+      pendingAddLogins.set(stagingID, entry)
       return {
-        ok: true as const,
-        profile: pickProfile(result.profile),
-        previousID: result.previousID,
-        unchanged: result.unchanged,
-        updatedSessions: result.updatedSessions,
+        ok: true,
+        pendingID: stagingID,
+        url: capture.url,
+        message: "sign-in URL ready for new account",
       }
     },
 
-    profileRetryAfterReview: async (input) => {
-      await health.retryAfterReview(input.profileID)
-      auth.invalidate(input.profileID)
-      modelCatalog?.invalidate(input.profileID)
-      return { ok: true }
+    accountAddCancel: async (input) => {
+      return { ok: cancelPendingAddLogin(input.pendingID) }
     },
 
-    profileLoginStart: async (input) => {
+    accountAddComplete: async (input) => {
+      const pending = pendingAddLogins.get(input.pendingID)
+      if (pending === undefined) {
+        return { ok: false, message: "login session expired; start again" }
+      }
+      // Claim the entry before writing to stdin or awaiting exit so concurrent
+      // completions cannot race on stdin.write, promotion, or cleanup.
+      pendingAddLogins.delete(input.pendingID)
+      if (pending.ttlTimer !== undefined) {
+        clearTimeout(pending.ttlTimer)
+        pending.ttlTimer = undefined
+      }
+
+      const cleanupStaging = () => removeStagingAccountHome(pending.stagingDir)
+      const stdin = pending.child.stdin
+      if (stdin === null || !stdin.writable) {
+        try {
+          pending.child.kill()
+        } catch {
+          // Best effort: child may have already exited.
+        }
+        cleanupStaging()
+        return { ok: false, message: "login session expired; start again" }
+      }
+
+      stdin.write(`${input.code}\n`)
+      stdin.end()
+
+      const exitCode = await waitForLoginExit(pending)
+
+      if (exitCode === -1) {
+        cleanupStaging()
+        return { ok: false, message: "login session expired; start again" }
+      }
+      if (exitCode !== 0) {
+        cleanupStaging()
+        return { ok: false, message: "login did not complete for new account" }
+      }
+
+      const stagingEnv = buildProfileEnvironment({
+        baseEnv: process.env,
+        profileHome: pending.home,
+        blockedVariables: S1_BLOCKED_ENV_VARIABLES,
+        isDefaultHome: false,
+      })
+      const stagingStatus = await checkStagingAuthStatus({
+        run,
+        agyPath,
+        home: pending.home,
+        env: stagingEnv,
+      })
+      if (!stagingStatus.signedIn) {
+        cleanupStaging()
+        return { ok: false, message: "login did not complete for new account" }
+      }
+
+      const email = stagingStatus.accountEmail
+      const candidateHash = email !== undefined ? hashAccountEmail(email) : undefined
+
+      if (candidateHash !== undefined) {
+        const existingList = await profiles.list()
+        const existingById = new Map(existingList.map((account) => [account.id, account]))
+        let matchedID: string | undefined
+
+        const hashMatch = await emailHashes.findAccountByHash(candidateHash)
+        if (hashMatch !== undefined && existingById.has(hashMatch)) {
+          matchedID = hashMatch
+        }
+
+        if (matchedID === undefined) {
+          const storedHashes = await emailHashes.all()
+          for (const existing of existingList) {
+            if (storedHashes[existing.id] !== undefined) continue
+            const observed = await readCachedAuthStatus(auth, existing.id)
+            if (observed?.accountEmail === undefined) continue
+            const observedHash = hashAccountEmail(observed.accountEmail)
+            try {
+              await emailHashes.set(existing.id, observedHash)
+            } catch {
+              // Best-effort hash backfill: never fail add flow on backfill error.
+            }
+            if (observedHash === candidateHash) {
+              matchedID = existing.id
+              break
+            }
+          }
+        }
+
+        if (matchedID !== undefined) {
+          const target = existingById.get(matchedID)!
+          const swap = swapStagingTokensIntoHome({
+            stagingHome: pending.home,
+            targetHome: target.home,
+            rename: tokenRename,
+          })
+          if (!swap.ok) {
+            cleanupStaging()
+            return { ok: false, message: swap.message }
+          }
+
+          try {
+            await disposeProfileStack?.(matchedID)
+          } catch {
+            // Best-effort: a failed dispose still recycles when the stack goes idle.
+          }
+          auth.invalidate(matchedID)
+          quota.invalidate(matchedID)
+          modelCatalog?.invalidate(matchedID)
+          try {
+            await emailHashes.set(matchedID, candidateHash)
+          } catch {
+            // Best-effort hash upsert: token refresh already succeeded.
+          } finally {
+            cleanupStaging()
+          }
+          return {
+            ok: true,
+            accountID: matchedID,
+            action: "refreshed" as const,
+            ...(email !== undefined ? { accountEmail: email } : {}),
+            message: `refreshed credentials for existing account ${matchedID}`,
+          }
+        }
+      }
+
+      let promoted: { accountID: string; home: string } | undefined
+      try {
+        promoted = promoteStagingAccountHome({ paths, stagingID: pending.stagingID })
+        const registered = await profiles.registerPromotedAccount(promoted.accountID, promoted.home)
+        if (candidateHash !== undefined) {
+          try {
+            await emailHashes.set(registered.profile.id, candidateHash)
+          } catch {
+            // Best-effort hash persistence: account is already registered; auth.status backfills lazily.
+          }
+        }
+        return {
+          ok: true,
+          accountID: registered.profile.id,
+          action: "added" as const,
+          ...(email !== undefined ? { accountEmail: email } : {}),
+          message: `added account ${registered.profile.id}`,
+        }
+      } catch (error) {
+        if (promoted !== undefined) {
+          removeStagingAccountHome(dirname(promoted.home))
+        } else {
+          cleanupStaging()
+        }
+        return {
+          ok: false,
+          message: `failed to register new account: ${error instanceof Error ? error.message : String(error)}`,
+        }
+      }
+    },
+
+    accountReauthStart: async (input) => {
       const list = await profiles.list()
-      const profile = list.find((p) => p.id === input.profileID)
-      if (profile === undefined) {
-        return { ok: false, message: `profile "${input.profileID}" not found` }
+      const account = list.find((p) => p.id === input.accountID)
+      if (account === undefined) {
+        return { ok: false, message: `account "${input.accountID}" not found` }
       }
 
       if (input.force !== true) {
-        const already = await auth.status(input.profileID)
+        const already = await auth.status(input.accountID)
         if (already.signedIn) {
           return {
             ok: true,
-            message: `profile ${input.profileID} is already signed in`,
+            message: `account ${input.accountID} is already signed in`,
             alreadySignedIn: true,
             ...(already.accountEmail !== undefined ? { accountEmail: already.accountEmail } : {}),
           }
         }
       }
 
-      if (!existsSync(profile.home)) {
-        return loginFailure(profile.home, `profile home missing or unreadable for profile ${input.profileID}`)
+      if (!existsSync(account.home)) {
+        return loginFailure(account.home, `account home missing or unreadable for account ${input.accountID}`)
       }
 
-      const existing = pendingLogins.get(input.profileID)
+      const existing = pendingLogins.get(input.accountID)
       if (existing !== undefined) {
-        removePendingLogin(input.profileID, existing)
+        removePendingLogin(input.accountID, existing)
       }
 
       let capture: { child: ChildProcess; exit: Promise<number>; url?: string }
       try {
-        capture = await startAgyLogin(profile.home, buildProfileEnvironment({
-          baseEnv: process.env,
-          profileHome: profile.home,
-          blockedVariables: S1_BLOCKED_ENV_VARIABLES,
-          isDefaultHome: isDefaultHomeProfile(profile),
-        }))
+        capture = await startAgyLogin(
+          agyPath,
+          account.home,
+          buildProfileEnvironment({
+            baseEnv: process.env,
+            profileHome: account.home,
+            blockedVariables: S1_BLOCKED_ENV_VARIABLES,
+            isDefaultHome: isDefaultHomeProfile(account),
+          }),
+        )
       } catch (error) {
-        return loginFailure(profile.home, `login process failed: ${error instanceof Error ? error.message : String(error)}`)
+        return loginFailure(
+          account.home,
+          `login process failed: ${error instanceof Error ? error.message : String(error)}`,
+        )
       }
 
       if (capture.url === undefined || capture.url === "") {
         capture.child.kill()
-        return loginFailure(profile.home, `login did not produce a sign-in URL for profile ${input.profileID}`)
+        return loginFailure(account.home, `login did not produce a sign-in URL for account ${input.accountID}`)
       }
 
-      pendingLogins.set(input.profileID, { child: capture.child, exit: capture.exit })
-      return { ok: true, message: `sign-in URL ready for profile ${input.profileID}`, url: capture.url }
+      pendingLogins.set(input.accountID, { child: capture.child, exit: capture.exit })
+      return { ok: true, message: `sign-in URL ready for account ${input.accountID}`, url: capture.url }
     },
 
-    profileLoginComplete: async (input) => {
+    accountReauthComplete: async (input) => {
       const list = await profiles.list()
-      const profile = list.find((p) => p.id === input.profileID)
-      if (profile === undefined) {
-        return { ok: false, message: `profile "${input.profileID}" not found` }
+      const account = list.find((p) => p.id === input.accountID)
+      if (account === undefined) {
+        return { ok: false, message: `account "${input.accountID}" not found` }
       }
 
-      if (!existsSync(profile.home)) {
-        return loginFailure(profile.home, `profile home missing or unreadable for profile ${input.profileID}`)
+      if (!existsSync(account.home)) {
+        return loginFailure(account.home, `account home missing or unreadable for account ${input.accountID}`)
       }
 
-      const pending = pendingLogins.get(input.profileID)
+      const pending = pendingLogins.get(input.accountID)
       if (pending === undefined) {
-        return loginFailure(profile.home, "login session expired; start again")
+        return loginFailure(account.home, "login session expired; start again")
       }
 
-      const child = pending.child
-      const stdin = child.stdin
+      const stdin = pending.child.stdin
       if (stdin === null || !stdin.writable) {
-        removePendingLogin(input.profileID, pending)
-        return loginFailure(profile.home, "login session expired; start again")
+        removePendingLogin(input.accountID, pending)
+        return loginFailure(account.home, "login session expired; start again")
       }
 
       stdin.write(`${input.code}\n`)
       stdin.end()
 
-      let exitCode: number
-      let completionTimeout: NodeJS.Timeout | undefined = undefined
-      exitCode = await Promise.race([
-        pending.exit,
-        new Promise<number>((resolve) => {
-          completionTimeout = setTimeout(() => {
-            child.kill()
-            resolve(-1)
-          }, LOGIN_COMPLETION_TIMEOUT_MS)
-        }),
-      ])
-      if (completionTimeout !== undefined) {
-        clearTimeout(completionTimeout)
-      }
-
-      removePendingLogin(input.profileID, pending)
+      const exitCode = await waitForLoginExit(pending)
+      removePendingLogin(input.accountID, pending)
 
       if (exitCode === -1) {
-        return loginFailure(profile.home, "login session expired; start again")
+        return loginFailure(account.home, "login session expired; start again")
       }
 
-      auth.invalidate(input.profileID)
-      quota.invalidate(input.profileID)
-      modelCatalog?.invalidate(input.profileID)
+      auth.invalidate(input.accountID)
+      quota.invalidate(input.accountID)
+      modelCatalog?.invalidate(input.accountID)
       if (exitCode !== 0) {
-        return loginFailure(profile.home, `login did not complete for profile ${input.profileID}`)
+        return loginFailure(account.home, `login did not complete for account ${input.accountID}`)
       }
 
-      const verified = await auth.status(input.profileID, { force: true })
+      const verified = await auth.status(input.accountID, { force: true })
       if (!verified.signedIn) {
-        return loginFailure(profile.home, `login did not complete for profile ${input.profileID}`)
+        return loginFailure(account.home, `login did not complete for account ${input.accountID}`)
       }
 
       // A live agy acp child caches the previous account's token and quota
-      // state in memory; dispose the profile stack so the next turn spawns a
-      // child authenticated with the new credentials.
+      // state in memory; dispose the stack so the next turn respawns with the
+      // new credentials.
       try {
-        await disposeProfileStack?.(input.profileID)
+        await disposeProfileStack?.(input.accountID)
       } catch {
         // Best-effort: a failed dispose still recycles when the stack goes idle.
       }
 
+      if (verified.accountEmail !== undefined) {
+        const candidateHash = hashAccountEmail(verified.accountEmail)
+        const existingOwner = await emailHashes.findAccountByHash(candidateHash)
+        const latestList = existingOwner !== undefined ? await profiles.list() : []
+        const ownerStillExists =
+          existingOwner !== undefined && latestList.some((entry) => entry.id === existingOwner)
+        if (existingOwner === undefined || existingOwner === input.accountID || !ownerStillExists) {
+          try {
+            await emailHashes.set(input.accountID, candidateHash)
+          } catch {
+            // Best-effort hash update: sign-in itself already succeeded.
+          }
+        }
+      }
+
       return {
         ok: true,
-        message: `signed in to profile ${input.profileID}`,
+        message: `signed in to account ${input.accountID}`,
         alreadySignedIn: false,
         ...(verified.accountEmail !== undefined ? { accountEmail: verified.accountEmail } : {}),
       }
     },
 
-    profileLoginStatus: async (input) => {
-      const status = input.force === true
-        ? await auth.status(input.profileID, { force: true })
-        : await auth.status(input.profileID)
+    accountLoginStatus: async (input) => {
+      const status =
+        input.force === true
+          ? await auth.status(input.accountID, { force: true })
+          : await auth.status(input.accountID)
       return {
         signedIn: status.signedIn,
         message: status.message,
@@ -520,33 +779,68 @@ export function registerDashboardRpc(
       }
     },
 
-    profileModels: async (input) => {
-      let profileID: string
-      if (input.profileID !== undefined) {
-        profileID = input.profileID
+    accountSelect: async (input) => {
+      return router.selectSessionProfile(input.sessionID, input.accountID)
+    },
+
+    accountSetDefault: async (input) => {
+      await profiles.setDefault(input.accountID)
+      return { ok: true }
+    },
+
+    accountDelete: async (input) => {
+      const result = await profiles.deleteProfile(input.accountID, { deleteHome: input.deleteHome })
+      auth.invalidate(input.accountID)
+      quota.invalidate(input.accountID)
+      modelCatalog?.invalidate(input.accountID)
+      let newDefaultEmail: string | undefined
+      if (result.newDefaultAccountID !== undefined) {
+        const status = await readCachedAuthStatus(auth, result.newDefaultAccountID)
+        newDefaultEmail = status?.accountEmail
+      }
+      return {
+        deleted: true,
+        clearedSessions: result.clearedSessions,
+        homeStatus: result.homeStatus,
+        ...(result.newDefaultAccountID !== undefined ? { newDefaultAccountID: result.newDefaultAccountID } : {}),
+        ...(newDefaultEmail !== undefined ? { newDefaultEmail } : {}),
+      }
+    },
+
+    accountRetryAfterReview: async (input) => {
+      await health.retryAfterReview(input.accountID)
+      auth.invalidate(input.accountID)
+      modelCatalog?.invalidate(input.accountID)
+      return { ok: true }
+    },
+
+    accountModels: async (input) => {
+      let accountID: string
+      if (input.accountID !== undefined) {
+        accountID = input.accountID
       } else if (input.sessionID !== undefined) {
         const resolved = await profiles.resolveForSession(input.sessionID)
-        profileID = resolved.id
+        accountID = resolved.id
       } else {
         const list = await profiles.list()
-        const target = list.find((p) => p.currentDefault) ?? list.find((p) => p.builtin)
+        const target = list.find((p) => p.currentDefault) ?? list.find((p) => p.builtin) ?? list[0]
         if (target === undefined) {
           return {
             ok: false,
-            profileID: "",
+            accountID: "",
             available: false,
             models: [],
             wireModelIds: [],
             fetchedAt: Date.now(),
-            error: "no default profile available",
+            error: "no default account available",
           }
         }
-        profileID = target.id
+        accountID = target.id
       }
       if (modelCatalog === undefined) {
         return {
           ok: false,
-          profileID,
+          accountID,
           available: false,
           models: [],
           wireModelIds: [],
@@ -554,11 +848,11 @@ export function registerDashboardRpc(
           error: "model catalog service unavailable",
         }
       }
-      const result = await modelCatalog.get(profileID, { force: input.force === true })
+      const result = await modelCatalog.get(accountID, { force: input.force === true })
       if (!result.ok) {
         return {
           ok: false,
-          profileID: result.profileID,
+          accountID: result.profileID,
           available: false,
           models: [],
           wireModelIds: [],
@@ -573,7 +867,7 @@ export function registerDashboardRpc(
       }))
       return {
         ok: true,
-        profileID: result.profileID,
+        accountID: result.profileID,
         available: models.length > 0,
         models,
         wireModelIds: result.models.map((model) => model.modelId),
@@ -582,13 +876,19 @@ export function registerDashboardRpc(
     },
 
     quotaGet: async (input) => {
-      const result = await quota.get(input.profileID, { force: input.force === true })
+      const result = await quota.get(input.accountID, { force: input.force === true })
       if (!result.ok) {
-        return { ok: false, profileID: input.profileID, buckets: [], fetchedAt: result.fetchedAt, error: result.error }
+        return {
+          ok: false,
+          accountID: input.accountID,
+          buckets: [],
+          fetchedAt: result.fetchedAt,
+          error: result.error,
+        }
       }
       return {
         ok: true,
-        profileID: input.profileID,
+        accountID: input.accountID,
         buckets: result.quota.buckets.map((b) => ({
           label: b.label,
           group: b.group,
@@ -633,30 +933,88 @@ export function registerDashboardRpc(
     ) => jsonReady(await handler(input, context))) as DashboardHandlerMap[K]
   }
 
-  return ctx.rpc.register(AntigravityDashboardRpc, {
+  const registration = await ctx.rpc.register(AntigravityDashboardRpc, {
     status: wrap("status"),
-    profiles: wrap("profiles"),
-    profileCreate: wrap("profileCreate"),
-    profileSelect: wrap("profileSelect"),
-    profileSetDefault: wrap("profileSetDefault"),
-    profileDelete: wrap("profileDelete"),
-    profileRename: wrap("profileRename"),
-    profileRetryAfterReview: wrap("profileRetryAfterReview"),
-    profileLoginStart: wrap("profileLoginStart"),
-    profileLoginComplete: wrap("profileLoginComplete"),
-    profileLoginStatus: wrap("profileLoginStatus"),
-    profileModels: wrap("profileModels"),
+    accounts: wrap("accounts"),
+    accountAddStart: wrap("accountAddStart"),
+    accountAddComplete: wrap("accountAddComplete"),
+    accountAddCancel: wrap("accountAddCancel"),
+    accountReauthStart: wrap("accountReauthStart"),
+    accountReauthComplete: wrap("accountReauthComplete"),
+    accountLoginStatus: wrap("accountLoginStatus"),
+    accountSelect: wrap("accountSelect"),
+    accountSetDefault: wrap("accountSetDefault"),
+    accountDelete: wrap("accountDelete"),
+    accountRetryAfterReview: wrap("accountRetryAfterReview"),
+    accountModels: wrap("accountModels"),
     quotaGet: wrap("quotaGet"),
     settingsList: wrap("settingsList"),
     settingsSave: wrap("settingsSave"),
     migrate: wrap("migrate"),
     doctor: wrap("doctor"),
   })
+
+  return {
+    dispose: async () => {
+      for (const key of [...pendingAddLogins.keys()]) {
+        cancelPendingAddLogin(key)
+      }
+      for (const [key, pending] of [...pendingLogins.entries()]) {
+        removePendingLogin(key, pending)
+      }
+      await registration.dispose()
+    },
+  }
 }
 
-async function readCachedAuthStatus(auth: AgyAuthService, profileID: string) {
+async function waitForLoginExit(pending: PendingLogin): Promise<number> {
+  let completionTimeout: NodeJS.Timeout | undefined = undefined
+  const exitCode = await Promise.race([
+    pending.exit,
+    new Promise<number>((resolve) => {
+      completionTimeout = setTimeout(() => {
+        pending.child.kill()
+        resolve(-1)
+      }, LOGIN_COMPLETION_TIMEOUT_MS)
+    }),
+  ])
+  if (completionTimeout !== undefined) {
+    clearTimeout(completionTimeout)
+  }
+  return exitCode
+}
+
+async function checkStagingAuthStatus(input: {
+  run: typeof runCommand
+  agyPath: string
+  home: string
+  env: NodeJS.ProcessEnv
+}): Promise<{ signedIn: boolean; accountEmail?: string }> {
   try {
-    return await auth.status(profileID)
+    const result = await input.run({
+      command: input.agyPath,
+      args: ["login", "--status"],
+      cwd: input.home,
+      env: input.env,
+      timeoutMs: STAGING_STATUS_TIMEOUT_MS,
+    })
+    const signedIn = result.code === 0
+    const accountEmail = signedIn
+      ? parseSignedInEmail(`${result.stdout}\n${result.stderr}`)
+      : undefined
+    return {
+      signedIn,
+      ...(accountEmail !== undefined ? { accountEmail } : {}),
+    }
+  } catch {
+    // Treat runner errors as unverified so staging is cleaned up fail-closed.
+    return { signedIn: false }
+  }
+}
+
+async function readCachedAuthStatus(auth: AgyAuthService, accountID: string) {
+  try {
+    return await auth.status(accountID)
   } catch {
     return undefined
   }
@@ -670,13 +1028,13 @@ function shapeBench(bench: BenchRecord) {
   }
 }
 
-function pickProfile(profile: ProfileInfo, bench?: BenchRecord, accountEmail?: string) {
+function pickAccount(account: ProfileInfo, bench?: BenchRecord, accountEmail?: string) {
   return {
-    id: profile.id,
-    home: profile.home,
-    builtin: profile.builtin,
-    ownership: profile.ownership,
-    currentDefault: profile.currentDefault ?? false,
+    id: account.id,
+    home: account.home,
+    builtin: account.builtin,
+    ownership: account.ownership,
+    currentDefault: account.currentDefault ?? false,
     ...(bench !== undefined ? { bench: shapeBench(bench) } : {}),
     ...(accountEmail !== undefined ? { accountEmail } : {}),
   }
@@ -687,7 +1045,12 @@ function loginFailure(
   message: string,
   url?: string,
 ): { ok: false; message: string; manualCommand: string; url?: string } {
-  return { ok: false, message, manualCommand: `HOME="${home}" agy login --no-browser`, ...(url === undefined ? {} : { url }) }
+  return {
+    ok: false,
+    message,
+    manualCommand: `HOME="${home}" agy login --no-browser`,
+    ...(url === undefined ? {} : { url }),
+  }
 }
 
 function shapeSaveResult(result: SaveResult) {
@@ -702,7 +1065,12 @@ function shapeSaveResult(result: SaveResult) {
       config: result.config,
     }
   }
-  return { ok: false, code: result.code, message: result.message, ...(result.keys !== undefined ? { keys: result.keys } : {}) }
+  return {
+    ok: false,
+    code: result.code,
+    message: result.message,
+    ...(result.keys !== undefined ? { keys: result.keys } : {}),
+  }
 }
 
 function shapeMigrateResult(result: MigrateResult) {
@@ -727,10 +1095,15 @@ function shapeMigrateResult(result: MigrateResult) {
  * exposed.
  */
 async function startAgyLogin(
+  agyPath: string,
   profileHome: string,
   env: NodeJS.ProcessEnv,
 ): Promise<{ child: ChildProcess; exit: Promise<number>; url?: string }> {
-  const child = spawn("agy", ["login", "--no-browser"], { cwd: profileHome, env, stdio: ["pipe", "pipe", "pipe"] })
+  const child = spawn(agyPath, ["login", "--no-browser"], {
+    cwd: profileHome,
+    env,
+    stdio: ["pipe", "pipe", "pipe"],
+  })
   if (child.stdout === null || child.stderr === null || child.stdin === null) {
     throw new Error("failed to open agy login streams")
   }
@@ -755,8 +1128,6 @@ async function startAgyLogin(
     child.on("error", () => resolve(1))
   })
 
-  // Arm the start timeout immediately after spawning so a child that hangs
-  // without emitting a URL is killed and cannot stall the start RPC.
   let settled = false
   let startTimeout: NodeJS.Timeout | undefined = undefined
   const url = await new Promise<string | undefined>((resolve) => {

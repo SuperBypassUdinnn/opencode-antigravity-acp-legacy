@@ -10,7 +10,13 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { afterEach, describe, expect, it } from "vitest";
 
-import { backupPrivateFile, writeUserConfig } from "./writer";
+import {
+  backupPrivateFile,
+  migrateUserConfigV2ToV3,
+  migrateV2ConfigObject,
+  OBSOLETE_CONFIG_KEYS,
+  writeUserConfig,
+} from "./writer";
 import { resolvePluginPaths } from "../paths";
 
 const roots: string[] = [];
@@ -66,8 +72,8 @@ function backupFiles(home: string): string[] {
   return existsSync(dir) ? readdirSync(dir) : [];
 }
 
-describe("writeUserConfig normal v2 save", () => {
-  it("writes a new v2 config with mode 0600 and creates no backup", async () => {
+describe("writeUserConfig normal v3 save", () => {
+  it("writes a new v3 config with mode 0600 and creates no backup", async () => {
     const home = makeRoot();
     const dir = join(home, ".config", "opencode");
     const env = injectedEnv(home);
@@ -79,7 +85,7 @@ describe("writeUserConfig normal v2 save", () => {
       env,
     });
 
-    expect(result.config.config_version).toBe(2);
+    expect(result.config.config_version).toBe(3);
     expect(result.config.acp_sandbox).toBe(true);
     expect(result.config.debug).toBe(true);
     expect(result.removedKeys).toEqual([]);
@@ -87,7 +93,7 @@ describe("writeUserConfig normal v2 save", () => {
     expect(result.backup).toBeUndefined();
     expect(fileMode(configPath(dir))).toBe(0o600);
     expect(JSON.parse(readConfigRaw(dir))).toMatchObject({
-      config_version: 2,
+      config_version: 3,
       acp_sandbox: true,
       debug: true,
     });
@@ -107,16 +113,16 @@ describe("writeUserConfig normal v2 save", () => {
     });
 
     expect(fileMode(configPath(dir))).toBe(0o600);
-    expect(JSON.parse(readConfigRaw(dir)).config_version).toBe(2);
+    expect(JSON.parse(readConfigRaw(dir)).config_version).toBe(3);
     const leftovers = readdirSync(dir).filter((name) => name.startsWith(".antigravity.json") && name !== "antigravity.json");
     expect(leftovers).toEqual([]);
   });
 
-  it("preserves unknown keys from updates without a backup on an already clean v2 file", async () => {
+  it("preserves unknown keys from updates without a backup on an already clean v3 file", async () => {
     const home = makeRoot();
     const dir = join(home, ".config", "opencode");
     const env = injectedEnv(home);
-    writeConfig(dir, { config_version: 2, acp_sandbox: true });
+    writeConfig(dir, { config_version: 3, acp_sandbox: true });
 
     const result = await writeUserConfig({
       directory: dir,
@@ -128,28 +134,28 @@ describe("writeUserConfig normal v2 save", () => {
     const content = JSON.parse(readConfigRaw(dir));
     expect(content.custom_tool).toBe("keep-me");
     expect(content.acp_idle_ms).toBe(120000);
-    expect(content.config_version).toBe(2);
+    expect(content.config_version).toBe(3);
     expect(result.removedKeys).toEqual([]);
     expect(result.preservedUnknownKeys).toEqual(["custom_tool"]);
     expect(result.backup).toBeUndefined();
     expect(backupFiles(home)).toEqual([]);
   });
 
-  it("forces config_version to 2 on every write", async () => {
+  it("forces config_version to 3 on every write", async () => {
     const home = makeRoot();
     const dir = join(home, ".config", "opencode");
     const env = injectedEnv(home);
-    writeConfig(dir, { config_version: 2, acp_sandbox: true });
+    writeConfig(dir, { config_version: 3, acp_sandbox: true });
 
     const result = await writeUserConfig({
       directory: dir,
-      updates: { config_version: 1 },
+      updates: { config_version: 2 },
       reason: "explicit-migration",
       env,
     });
 
-    expect(result.config.config_version).toBe(2);
-    expect(JSON.parse(readConfigRaw(dir)).config_version).toBe(2);
+    expect(result.config.config_version).toBe(3);
+    expect(JSON.parse(readConfigRaw(dir)).config_version).toBe(3);
     expect(result.backup).toBeUndefined();
   });
 
@@ -183,7 +189,7 @@ describe("writeUserConfig normal v2 save", () => {
     const home = makeRoot();
     const dir = join(home, ".config", "opencode");
     const env = injectedEnv(home);
-    writeConfig(dir, { config_version: 2, acp_idle_ms: 120000 });
+    writeConfig(dir, { config_version: 3, acp_idle_ms: 120000 });
 
     const result = await writeUserConfig({
       directory: dir,
@@ -218,7 +224,7 @@ describe("writeUserConfig backup before legacy rewrite", () => {
     expect(sha256OfFile(result.backup!.path)).toBe(originalHash);
     expect(fileMode(result.backup!.path)).toBe(0o600);
     expect(fileMode(backupsDirFor(home))).toBe(0o700);
-    expect(JSON.parse(readConfigRaw(dir))).toMatchObject({ config_version: 2, acp_sandbox: false });
+    expect(JSON.parse(readConfigRaw(dir))).toMatchObject({ config_version: 3, acp_sandbox: false });
     expect(result.removedKeys).toEqual([]);
     expect(result.preservedUnknownKeys).toEqual([]);
     expect(backupFiles(home)).toHaveLength(1);
@@ -228,7 +234,7 @@ describe("writeUserConfig backup before legacy rewrite", () => {
     const home = makeRoot();
     const dir = join(home, ".config", "opencode");
     const env = injectedEnv(home);
-    writeConfig(dir, { config_version: 2, log_dir: "/old/log/dir", auto_update: true, acp_sandbox: true });
+    writeConfig(dir, { config_version: 3, log_dir: "/old/log/dir", auto_update: true, acp_sandbox: true });
     const originalHash = sha256OfFile(configPath(dir));
     const originalSize = statSync(configPath(dir)).size;
 
@@ -257,7 +263,7 @@ describe("writeUserConfig backup before legacy rewrite", () => {
     const home = makeRoot();
     const dir = join(home, ".config", "opencode");
     const env = injectedEnv(home);
-    writeConfig(dir, { config_version: 2, totally_unknown_key: 1, acp_sandbox: true });
+    writeConfig(dir, { config_version: 3, totally_unknown_key: 1, acp_sandbox: true });
     const originalHash = sha256OfFile(configPath(dir));
 
     const result = await writeUserConfig({
@@ -278,7 +284,7 @@ describe("writeUserConfig backup before legacy rewrite", () => {
     expect(backupFiles(home)).toHaveLength(1);
   });
 
-  it("makes only one backup and does not back up a subsequent clean v2 save", async () => {
+  it("makes only one backup and does not back up a subsequent clean v3 save", async () => {
     const home = makeRoot();
     const dir = join(home, ".config", "opencode");
     const env = injectedEnv(home);
@@ -370,17 +376,32 @@ describe("writeUserConfig failure preservation", () => {
     expect(backupFiles(home)).toEqual([]);
   });
 
+  it("rejects non-object JSON without overwriting or creating a backup", async () => {
+    const home = makeRoot();
+    const dir = join(home, ".config", "opencode");
+    mkdirSync(dir, { recursive: true });
+    const env = injectedEnv(home);
+    writeFileSync(configPath(dir), '["not","an","object"]', "utf-8");
+
+    await expect(
+      writeUserConfig({ directory: dir, updates: { acp_sandbox: true }, reason: "settings-save", env }),
+    ).rejects.toThrow(/JSON object/);
+
+    expect(readConfigRaw(dir)).toBe('["not","an","object"]');
+    expect(backupFiles(home)).toEqual([]);
+  });
+
   it("leaves the original untouched when final validation fails and creates no backup", async () => {
     const home = makeRoot();
     const dir = join(home, ".config", "opencode");
     const env = injectedEnv(home);
-    writeConfig(dir, { config_version: 2, acp_sandbox: true });
+    writeConfig(dir, { config_version: 3, acp_sandbox: true });
 
     await expect(
-      writeUserConfig({ directory: dir, updates: { max_profiles: "not-a-number" }, reason: "settings-save", env }),
+      writeUserConfig({ directory: dir, updates: { acp_idle_ms: "not-a-number" }, reason: "settings-save", env }),
     ).rejects.toThrow();
 
-    expect(JSON.parse(readConfigRaw(dir))).toEqual({ config_version: 2, acp_sandbox: true });
+    expect(JSON.parse(readConfigRaw(dir))).toEqual({ config_version: 3, acp_sandbox: true });
     expect(backupFiles(home)).toEqual([]);
   });
 });
@@ -390,7 +411,7 @@ describe("writeUserConfig concurrency", () => {
     const home = makeRoot();
     const dir = join(home, ".config", "opencode");
     const env = injectedEnv(home);
-    writeConfig(dir, { config_version: 2, my_unknown_a: 1, acp_sandbox: true });
+    writeConfig(dir, { config_version: 3, my_unknown_a: 1, acp_sandbox: true });
 
     // Distinct `now` values keep the two timestamped backup names distinct
     // regardless of millisecond collision or serialization order.
@@ -407,7 +428,7 @@ describe("writeUserConfig concurrency", () => {
     expect(content.my_unknown_b).toBe(2);
     expect(content.my_unknown_c).toBe(3);
     expect(content.acp_sandbox).toBe(true);
-    expect(content.config_version).toBe(2);
+    expect(content.config_version).toBe(3);
     // Each serialized rewrite of unknown-key content creates its own backup;
     // distinct `now` values make the filenames deterministic.
     const backups = backupFiles(home);
@@ -445,3 +466,142 @@ describe("writeUserConfig output hygiene", () => {
     expect(result.config).not.toHaveProperty("access_token");
   });
 });
+
+describe("OBSOLETE_CONFIG_KEYS v3 additions", () => {
+  it("includes max_profiles, builtin_profile_name, and acp_footer_show_profile", () => {
+    expect(OBSOLETE_CONFIG_KEYS.has("max_profiles")).toBe(true)
+    expect(OBSOLETE_CONFIG_KEYS.has("builtin_profile_name")).toBe(true)
+    expect(OBSOLETE_CONFIG_KEYS.has("acp_footer_show_profile")).toBe(true)
+  })
+})
+
+describe("migrateV2ConfigObject", () => {
+  it("returns migrated: false for already-v3 config without changing keys", () => {
+    const raw = { config_version: 3, accounts: { a: { home: "/a" } }, default_account: "a" }
+    const result = migrateV2ConfigObject(raw)
+    expect(result.migrated).toBe(false)
+    expect(result.removedKeys).toEqual([])
+    expect(result.config).toEqual(raw)
+  })
+
+  it("migrates v2 profiles, aliases default to legacy builtin_profile_name, drops retired keys, and keeps unknown keys", () => {
+    const raw = {
+      config_version: 2,
+      profiles: { work: { home: "/w" } },
+      default_profile: "default",
+      builtin_profile_name: "main",
+      max_profiles: 5,
+      acp_footer_show_profile: false,
+      third_party_key: "keep",
+    }
+    const result = migrateV2ConfigObject(raw, {
+      builtinHome: "/builtin/home",
+      includeBuiltin: true,
+    })
+    expect(result.migrated).toBe(true)
+    expect(result.removedKeys).toEqual([
+      "acp_footer_show_profile",
+      "builtin_profile_name",
+      "max_profiles",
+    ])
+    expect(result.config).toEqual({
+      config_version: 3,
+      accounts: {
+        work: { home: "/w" },
+        main: { home: "/builtin/home" },
+      },
+      default_account: "main",
+      third_party_key: "keep",
+    })
+  })
+
+  it("sets default_account to empty string when accounts is empty after migration", () => {
+    const result = migrateV2ConfigObject({
+      config_version: 2,
+      profiles: {},
+      default_profile: "default",
+    })
+    expect(result.migrated).toBe(true)
+    expect(result.config.accounts).toEqual({})
+    expect(result.config.default_account).toBe("")
+  })
+})
+
+describe("migrateUserConfigV2ToV3", () => {
+  it("returns migrated: false when config file does not exist", async () => {
+    const home = makeRoot()
+    const dir = join(home, ".config", "opencode")
+    const result = await migrateUserConfigV2ToV3({ directory: dir, env: injectedEnv(home) })
+    expect(result).toEqual({ migrated: false, removedKeys: [], path: configPath(dir) })
+    expect(existsSync(configPath(dir))).toBe(false)
+  })
+
+  it("refuses invalid JSON without overwriting or creating an empty config", async () => {
+    const home = makeRoot()
+    const dir = join(home, ".config", "opencode")
+    mkdirSync(dir, { recursive: true })
+    writeFileSync(configPath(dir), "{not-json", "utf-8")
+
+    await expect(
+      migrateUserConfigV2ToV3({ directory: dir, env: injectedEnv(home) }),
+    ).rejects.toThrow(/invalid JSON/i)
+    expect(readConfigRaw(dir)).toBe("{not-json")
+    expect(backupFiles(home)).toEqual([])
+  })
+
+  it("skips already-v3 files idempotently without creating a backup", async () => {
+    const home = makeRoot()
+    const dir = join(home, ".config", "opencode")
+    writeConfig(dir, { config_version: 3, accounts: {}, default_account: "" })
+
+    const result = await migrateUserConfigV2ToV3({ directory: dir, env: injectedEnv(home) })
+    expect(result.migrated).toBe(false)
+    expect(result.backup).toBeUndefined()
+    expect(result.removedKeys).toEqual([])
+    expect(backupFiles(home)).toEqual([])
+  })
+
+  it("creates a mode 0600 backup in a mode 0700 dir, writes v3 atomically, and preserves unknown keys", async () => {
+    const home = makeRoot()
+    const dir = join(home, ".config", "opencode")
+    const env = injectedEnv(home)
+    writeConfig(dir, {
+      config_version: 2,
+      profiles: { "free-tier": { home: "/ft" } },
+      default_profile: "default",
+      builtin_profile_name: "system",
+      max_profiles: 5,
+      acp_footer_show_profile: true,
+      custom_flag: "preserve-me",
+    })
+    const originalHash = sha256OfFile(configPath(dir))
+
+    const result = await migrateUserConfigV2ToV3({
+      directory: dir,
+      env,
+      resolveBuiltinHome: (name) => ({ home: `/derived/${name}`, include: true }),
+    })
+
+    expect(result.migrated).toBe(true)
+    expect(result.backup).toBeDefined()
+    expect(sha256OfFile(result.backup!.path)).toBe(originalHash)
+    expect(fileMode(result.backup!.path)).toBe(0o600)
+    expect(fileMode(backupsDirFor(home))).toBe(0o700)
+    expect(fileMode(configPath(dir))).toBe(0o600)
+    expect(result.removedKeys).toEqual([
+      "acp_footer_show_profile",
+      "builtin_profile_name",
+      "max_profiles",
+    ])
+    const written = JSON.parse(readConfigRaw(dir))
+    expect(written).toEqual({
+      config_version: 3,
+      accounts: {
+        "free-tier": { home: "/ft" },
+        system: { home: "/derived/system" },
+      },
+      default_account: "system",
+      custom_flag: "preserve-me",
+    })
+  })
+})

@@ -140,22 +140,22 @@ describe("SettingsService.list", () => {
     expect(idle.sourcePath).toBe(join(f.directory, ".opencode", "antigravity.json"));
   });
 
-  it("reports a project profiles key as user-only-ignored while other project keys apply", async () => {
+  it("reports a project accounts key as user-only-ignored while other project keys apply", async () => {
     const f = createFixture();
     f.writeConfig({ ...DEFAULT_CONFIG, acp_idle_ms: 90000 });
     mkdirSync(join(f.directory, ".opencode"), { recursive: true });
     writeFileSync(
       join(f.directory, ".opencode", "antigravity.json"),
-      JSON.stringify({ profiles: { x: { home: "/tmp/x" } }, acp_idle_ms: 300000 }),
+      JSON.stringify({ accounts: { x: { home: "/tmp/x" } }, acp_idle_ms: 300000 }),
       "utf-8",
     );
     const service = f.newService();
 
     const { diagnostics, ignoredKeys, settings } = await service.list();
-    const ignored = ignoredKeys.find((i) => i.key === "profiles" && i.source === "project");
+    const ignored = ignoredKeys.find((i) => i.key === "accounts" && i.source === "project");
     expect(ignored).toBeDefined();
     expect(ignored!.reason).toContain("user-only");
-    const diagnostic = diagnostics.find((d) => d.code === "user-only-ignored" && d.key === "profiles");
+    const diagnostic = diagnostics.find((d) => d.code === "user-only-ignored" && d.key === "accounts");
     expect(diagnostic).toBeDefined();
     // acp_idle_ms is not user-only, so the project override applies over the user value.
     const idle = settings.find((s) => s.key === "acp_idle_ms")!;
@@ -271,11 +271,12 @@ describe("SettingsService.save", () => {
     expect(f.readConfig().acp_auto_approve).toBe(true);
   });
 
-  it("preserves profiles and unknown keys when saving an ACP key", async () => {
+  it("preserves accounts and unknown keys when saving an ACP key", async () => {
     const f = createFixture();
     f.writeConfig({
       ...DEFAULT_CONFIG,
-      profiles: { work: { home: "/tmp/work-home" } },
+      accounts: { work: { home: "/tmp/work-home" } },
+      default_account: "work",
       acp_mcp_include: ["some-server"],
       unknown_custom_key: "preserve-me",
     });
@@ -286,7 +287,8 @@ describe("SettingsService.save", () => {
     expect(result.ok).toBe(true);
     if (!result.ok) throw new Error("expected not ok");
     const config = f.readConfig();
-    expect(config.profiles).toEqual({ work: { home: "/tmp/work-home" } });
+    expect(config.accounts).toEqual({ work: { home: "/tmp/work-home" } });
+    expect(config.default_account).toBe("work");
     expect((config as Record<string, unknown>).unknown_custom_key).toBe("preserve-me");
     expect(result.value.preservedUnknownKeys).toContain("unknown_custom_key");
   });
@@ -304,15 +306,17 @@ describe("SettingsService.save", () => {
     expect((f.readConfig() as Record<string, unknown>).acp_auto_compact_override).toBeUndefined();
   });
 
-  it("rejects non-editable keys with not-editable and unknown keys with validation", async () => {
+  it("rejects non-editable lifecycle keys with not-editable and unknown keys with validation", async () => {
     const f = createFixture();
     const service = f.newService();
 
-    const notEditable = await service.save({ updates: { max_profiles: 99 }, confirmRisky: false });
-    expect(notEditable.ok).toBe(false);
-    if (!notEditable.ok) {
-      expect(notEditable.code).toBe("not-editable");
-      expect(notEditable.keys).toContain("max_profiles");
+    for (const key of ["config_version", "accounts", "default_account"]) {
+      const notEditable = await service.save({ updates: { [key]: "x" }, confirmRisky: false });
+      expect(notEditable.ok).toBe(false);
+      if (!notEditable.ok) {
+        expect(notEditable.code).toBe("not-editable");
+        expect(notEditable.keys).toContain(key);
+      }
     }
 
     const unknown = await service.save({ updates: { totally_fake_key: 1 }, confirmRisky: false });
@@ -320,7 +324,7 @@ describe("SettingsService.save", () => {
     if (!unknown.ok) {
       expect(unknown.code).toBe("validation");
     }
-    expect(f.readConfig().max_profiles).toBe(5);
+    expect(f.readConfig().default_account).toBe("");
   });
 
   it("removes obsolete native keys while preserving unknown keys on save", async () => {
@@ -378,12 +382,40 @@ describe("SettingsService.migrate", () => {
     expect(result.value.backup!.sha256).toBeDefined();
     const backupDir = join(f.env.HOME, ".local", "state", "opencode-antigravity-acp", "legacy-backups");
     expect(readdirSync(backupDir).length).toBe(1);
-    // Config is now valid v2.
-    expect(f.readConfig().config_version).toBe(2);
+    // Config is now valid v3.
+    expect(f.readConfig().config_version).toBe(3);
     expect((f.readConfig() as Record<string, unknown>).google_search).toBeUndefined();
     // Migration writes the user config, never the project directory.
     expect(existsSync(join(f.directory, "antigravity.json"))).toBe(false);
   });
+
+  it("migrates v2 config with profiles and retired keys to v3 with a backup", async () => {
+    const f = createFixture()
+    f.writeConfig({
+      config_version: 2,
+      profiles: { work: { home: "/tmp/work" } },
+      default_profile: "work",
+      builtin_profile_name: "system",
+      max_profiles: 5,
+      acp_footer_show_profile: true,
+    })
+    const service = f.newService()
+
+    const result = await service.migrate()
+
+    expect(result.ok).toBe(true)
+    if (!result.ok) throw new Error("expected ok")
+    expect(result.value.backup).toBeDefined()
+    expect(result.value.removedKeys).toEqual([
+      "acp_footer_show_profile",
+      "builtin_profile_name",
+      "max_profiles",
+    ])
+    const saved = f.readConfig()
+    expect(saved.config_version).toBe(3)
+    expect(saved.accounts).toEqual({ work: { home: "/tmp/work" } })
+    expect(saved.default_account).toBe("work")
+  })
 
   it("fails without writing when the user config is invalid JSON", async () => {
     const f = createFixture();
@@ -401,7 +433,7 @@ describe("SettingsService.migrate", () => {
     expect(existsSync(backupDir)).toBe(false);
   });
 
-  it("migrates valid v2 config without a setting change and creates no backup", async () => {
+  it("migrates valid v3 config without a setting change and creates no backup", async () => {
     const f = createFixture();
     f.writeConfig({ ...DEFAULT_CONFIG, acp_idle_ms: 120000 });
     const service = f.newService();
@@ -413,5 +445,62 @@ describe("SettingsService.migrate", () => {
     expect(result.value.removedKeys).toEqual([]);
     expect(result.value.backup).toBeUndefined();
     expect(f.readConfig().acp_idle_ms).toBe(120000);
+  });
+
+  it("does not fail user migration when project .opencode/antigravity.json contains invalid JSON", async () => {
+    const f = createFixture();
+    f.writeConfig({
+      config_version: 2,
+      profiles: { work: { home: "/tmp/work" } },
+      default_profile: "work",
+      max_profiles: 5,
+    });
+    const projectDir = join(f.directory, ".opencode");
+    mkdirSync(projectDir, { recursive: true });
+    writeFileSync(join(projectDir, "antigravity.json"), "{ invalid project json", "utf-8");
+    const service = f.newService();
+
+    const result = await service.migrate();
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) throw new Error("expected ok");
+    expect(result.value.removedKeys).toEqual(["max_profiles"]);
+    expect(f.readConfig().config_version).toBe(3);
+    expect(f.readConfig().accounts).toEqual({ work: { home: "/tmp/work" } });
+    expect(f.readConfig().default_account).toBe("work");
+  });
+
+  it("preserves legacy system account via resolveBuiltinHome during v2-to-v3 migration", async () => {
+    const f = createFixture();
+    f.writeConfig({
+      config_version: 2,
+      profiles: { work: { home: "/tmp/work" } },
+      default_profile: "default",
+      builtin_profile_name: "system",
+      max_profiles: 5,
+      custom_unknown: "keep-me",
+    });
+    const service = new SettingsService({
+      directory: f.directory,
+      configDirectory: f.configDir,
+      env: f.env,
+      resolveBuiltinHome: (name) => ({ home: `/derived/${name}`, include: true }),
+    });
+
+    const result = await service.migrate();
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) throw new Error("expected ok");
+    expect(result.value.backup).toBeDefined();
+    expect(result.value.removedKeys).toEqual(["builtin_profile_name", "max_profiles"]);
+    expect(result.value.preservedUnknownKeys).toEqual(["custom_unknown"]);
+    const saved = f.readConfig() as Record<string, unknown>;
+    expect(saved.config_version).toBe(3);
+    expect(saved.default_account).toBe("system");
+    expect(saved.accounts).toEqual({
+      work: { home: "/tmp/work" },
+      system: { home: "/derived/system" },
+    });
+    expect(saved.custom_unknown).toBe("keep-me");
   });
 });

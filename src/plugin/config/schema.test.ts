@@ -1,6 +1,6 @@
-// Purpose: Unit tests for the v2 config schema and managedGeminiDir covering defaults, transport/MCP compaction/thought/narration config, max_profiles bounds, profiles validation, JSON schema parity, and managed Gemini dir resolution.
+// Purpose: Unit tests for the v3 config schema and managedGeminiDir covering defaults, transport/MCP compaction/thought/narration config, accounts validation, JSON schema parity, and managed Gemini dir resolution.
 // Data & Logic Flow: Vitest suites assert AntigravityConfigSchema.parse({}) equals DEFAULT_CONFIG, validates key bounds and enums, verifies docs and JSON schema parity with the registry, and checks managedGeminiDir against XDG_DATA_HOME and the ~/.local/share fallback.
-// Key Components: AntigravityConfigSchema, DEFAULT_CONFIG, SETTINGS, managedGeminiDir
+// Key Components: AntigravityConfigSchema, DEFAULT_CONFIG, SETTINGS, managedGeminiDir, ACCOUNT_ID_REGEX, isValidAccountId
 
 import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
@@ -8,18 +8,20 @@ import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 
 import {
+  ACCOUNT_ID_REGEX,
   AntigravityConfigSchema,
   DEFAULT_CONFIG,
+  isValidAccountId,
   managedGeminiDir,
   SETTINGS,
 } from "./schema";
 
-describe("v2 schema defaults", () => {
+describe("v3 schema defaults", () => {
   it("parse({}) yields every registry default", () => {
     expect(AntigravityConfigSchema.parse({})).toEqual(DEFAULT_CONFIG);
   });
 
-  it("defaults match the v2 contract", () => {
+  it("defaults match the v3 contract", () => {
     expect(DEFAULT_CONFIG.debug).toBe(false);
     expect(DEFAULT_CONFIG.agy_path).toBe("agy");
     expect(DEFAULT_CONFIG.acp_min_version).toBe("1.5.22");
@@ -38,15 +40,15 @@ describe("v2 schema defaults", () => {
     expect(DEFAULT_CONFIG.acp_compaction_strategy).toBe("in-place");
     expect(DEFAULT_CONFIG.acp_native_shell_guard).toBe(true);
     expect(DEFAULT_CONFIG.acp_native_shell_allowlist).toEqual([]);
-    expect(DEFAULT_CONFIG.acp_footer_show_profile).toBe(true);
     expect(DEFAULT_CONFIG.acp_footer_show_email).toBe(true);
     expect(DEFAULT_CONFIG.acp_footer_show_quota).toBe(true);
     expect(DEFAULT_CONFIG).not.toHaveProperty("acp_auto_compact_override");
-    expect(DEFAULT_CONFIG.profiles).toEqual({});
-    expect(DEFAULT_CONFIG.default_profile).toBe("system");
-    expect(DEFAULT_CONFIG.builtin_profile_name).toBe("system");
-    expect(DEFAULT_CONFIG.max_profiles).toBe(5);
-    expect(DEFAULT_CONFIG.config_version).toBe(2);
+    expect(DEFAULT_CONFIG).not.toHaveProperty("max_profiles");
+    expect(DEFAULT_CONFIG).not.toHaveProperty("builtin_profile_name");
+    expect(DEFAULT_CONFIG).not.toHaveProperty("acp_footer_show_profile");
+    expect(DEFAULT_CONFIG.accounts).toEqual({});
+    expect(DEFAULT_CONFIG.default_account).toBe("");
+    expect(DEFAULT_CONFIG.config_version).toBe(3);
   });
 
   it("builds DEFAULT_CONFIG from the registry defaults", () => {
@@ -193,41 +195,50 @@ describe("acp_native_shell_guard config", () => {
   });
 });
 
-describe("max_profiles bounds", () => {
-  it("accepts max_profiles 1 and 10", () => {
-    expect(() => AntigravityConfigSchema.parse({ max_profiles: 1 })).not.toThrow();
-    expect(() => AntigravityConfigSchema.parse({ max_profiles: 10 })).not.toThrow();
-  });
+describe("accounts validation", () => {
+  const sampleUuid = "550e8400-e29b-41d4-a716-446655440000"
 
-  it("rejects max_profiles 0 and 11", () => {
-    expect(() => AntigravityConfigSchema.parse({ max_profiles: 0 })).toThrow();
-    expect(() => AntigravityConfigSchema.parse({ max_profiles: 11 })).toThrow();
-  });
-});
+  it("re-exports ACCOUNT_ID_REGEX and isValidAccountId from schema.ts", () => {
+    expect(ACCOUNT_ID_REGEX.test(sampleUuid)).toBe(true)
+    expect(isValidAccountId(sampleUuid)).toBe(true)
+    expect(isValidAccountId("free-tier")).toBe(true)
+    expect(isValidAccountId("default")).toBe(false)
+    expect(isValidAccountId("a@b.com")).toBe(false)
+  })
 
-describe("profiles validation", () => {
-  it("rejects the reserved default profile id in profiles", () => {
+  it("rejects the reserved default account id in accounts", () => {
     expect(() =>
-      AntigravityConfigSchema.parse({ profiles: { default: { home: "/x" } } }),
-    ).toThrow();
-  });
+      AntigravityConfigSchema.parse({ accounts: { default: { home: "/x" } } }),
+    ).toThrow()
+  })
 
-  it("accepts valid profile ids", () => {
+  it("accepts valid legacy slug and lowercase UUIDv4 account ids", () => {
     const parsed = AntigravityConfigSchema.parse({
-      profiles: { "my-profile": { home: "/x" }, a: { home: "/y" } },
-    });
-    expect(parsed.profiles).toEqual({ "my-profile": { home: "/x" }, a: { home: "/y" } });
-  });
+      accounts: {
+        "my-profile": { home: "/x" },
+        a: { home: "/y" },
+        [sampleUuid]: { home: "/u" },
+      },
+    })
+    expect(parsed.accounts).toEqual({
+      "my-profile": { home: "/x" },
+      a: { home: "/y" },
+      [sampleUuid]: { home: "/u" },
+    })
+  })
 
-  it("rejects profile ids outside the id regex", () => {
+  it("rejects account ids outside the allowed formats", () => {
     expect(() =>
-      AntigravityConfigSchema.parse({ profiles: { "Bad Id": { home: "/x" } } }),
-    ).toThrow();
+      AntigravityConfigSchema.parse({ accounts: { "Bad Id": { home: "/x" } } }),
+    ).toThrow()
     expect(() =>
-      AntigravityConfigSchema.parse({ profiles: { "PROFILE": { home: "/x" } } }),
-    ).toThrow();
-  });
-});
+      AntigravityConfigSchema.parse({ accounts: { "PROFILE": { home: "/x" } } }),
+    ).toThrow()
+    expect(() =>
+      AntigravityConfigSchema.parse({ accounts: { "a@b.com": { home: "/x" } } }),
+    ).toThrow()
+  })
+})
 
 describe("JSON schema parity", () => {
   it("documents every configuration key in the JSON schema", () => {

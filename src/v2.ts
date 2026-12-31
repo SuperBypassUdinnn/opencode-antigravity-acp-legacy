@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs"
 import { homedir } from "node:os"
 import { join } from "node:path"
 import { z } from "zod"
@@ -38,7 +39,8 @@ import {
 } from "./plugin/expose/host-server"
 import { configureFileSink, createLogger } from "./plugin/logger"
 import { loadConfigState } from "./plugin/config/index"
-import { writeUserConfig } from "./plugin/config/writer"
+import { managedGeminiDir } from "./plugin/config/schema"
+import { migrateUserConfigV2ToV3, writeUserConfig } from "./plugin/config/writer"
 import { resolvePluginPaths } from "./plugin/paths"
 import { runStartup } from "./plugin/startup"
 import { collectDoctorReport, type DoctorReport } from "./plugin/doctor"
@@ -49,6 +51,8 @@ import { ProfileService, type ProfileInfo } from "./plugin/profiles/service"
 import { createSessionProfileStore } from "./plugin/profiles/store"
 import { buildProfileRuntimeEnvironment, S1_BLOCKED_ENV_VARIABLES } from "./plugin/profiles/dotfiles"
 import { createProfileHealthStore, ProfileHealthService } from "./plugin/profiles/health"
+import { createAccountEmailHashStore, hashAccountEmail } from "./plugin/profiles/email-hashes"
+import { builtinProfileHome } from "./plugin/profiles/home"
 import { runCommand } from "./plugin/profiles/command-runner"
 import { QuotaService } from "./plugin/profiles/quota"
 import { createAgyAuthService } from "./plugin/profiles/auth"
@@ -115,6 +119,41 @@ export const AntigravityV2Plugin = Plugin.define({
   id: "opencode-antigravity-acp",
   async setup(ctx) {
     const log = createLogger("v2")
+    const paths = resolvePluginPaths(process.env)
+    // Always-on diagnostics sink: warn and error entries survive even when
+    // console and TUI logging are disabled (incident diagnosability).
+    configureFileSink(join(paths.stateDir, "logs"))
+    const preloaded = loadConfigState(paths.configDir)
+    const userGeminiDir =
+      preloaded.provenance.acp_gemini_dir === "user" ? preloaded.config.acp_gemini_dir : ""
+    const userMcpScope =
+      preloaded.provenance.acp_mcp_scope === "user" ? preloaded.config.acp_mcp_scope : "managed"
+    const preloadedLegacyMode = userGeminiDir !== "" || userMcpScope !== "managed"
+    const resolveBuiltinHome = () => {
+      const derivedHome = builtinProfileHome(paths)
+      return {
+        home: derivedHome,
+        include: existsSync(derivedHome) || existsSync(managedGeminiDir()) || preloadedLegacyMode,
+      }
+    }
+    try {
+      const migration = await migrateUserConfigV2ToV3({
+        directory: paths.configDir,
+        env: process.env,
+        resolveBuiltinHome,
+      })
+      if (migration.migrated) {
+        log.info("migrated user config from v2 to v3", {
+          path: migration.path,
+          removedKeys: migration.removedKeys,
+          ...(migration.backup !== undefined ? { backupPath: migration.backup.path } : {}),
+        })
+      }
+    } catch (error) {
+      log.warn("failed to migrate user config from v2 to v3; continuing with fail-open in-memory view", {
+        error: error instanceof Error ? error.message : String(error),
+      })
+    }
     const loaded = loadConfigState(ctx.location.directory)
     const acpConfig = loaded.config
     // Cap live agy acp children process-global across all host locations.
@@ -140,10 +179,6 @@ export const AntigravityV2Plugin = Plugin.define({
     // config is usable, and start the agy capability probe without awaiting it
     // so startup can never block or fail on agy. Probe errors are reported
     // through the shared doctor report.
-    const paths = resolvePluginPaths(process.env)
-    // Always-on diagnostics sink: warn and error entries survive even when
-    // console and TUI logging are disabled (incident diagnosability).
-    configureFileSink(join(paths.stateDir, "logs"))
     const { legacyAccounts } = await runStartup({
       directory: ctx.location.directory,
       env: process.env,
@@ -169,9 +204,10 @@ export const AntigravityV2Plugin = Plugin.define({
 
     const acpIdentity = createOpencodeSessionIdentity()
     const sessionBindings = createSessionProfileStore(ctx.storage)
-    // Persistent per-profile health: notice benches are stored here and are
-    // checked by the router before a profile stack is spawned or dispatched to.
+    // Persistent per-account health: notice benches are stored here and are
+    // checked by the router before an account stack is spawned or dispatched to.
     const healthStore = createProfileHealthStore(ctx.storage)
+    const emailHashStore = createAccountEmailHashStore(ctx.storage)
     const toolPartAPI = detectToolPartAPI(ctx.session)
     type AcpFormCreateInput = {
       sessionID: string
@@ -487,7 +523,6 @@ export const AntigravityV2Plugin = Plugin.define({
       baseEnv: process.env,
       blockedVariables: S1_BLOCKED_ENV_VARIABLES,
       sharedConversationsDir: paths.sharedConversationsDir,
-      builtinProfileID: () => loadConfigState(ctx.location.directory).config.builtin_profile_name,
       provisionSubagentReporter: subagentShadowEnabled && shadowSessionApi !== undefined,
       policyEnforcer: {
         enabled: bridgeServer !== undefined,
@@ -513,6 +548,7 @@ export const AntigravityV2Plugin = Plugin.define({
       writeUserConfig,
       sessionBindings,
       healthStore,
+      emailHashStore,
       disposeProfileStack: (profileID: string) => activeManager.disposeProfileStack(profileID),
       activity: {
         hasLiveRuntime: (profileID: string) => activeManager.hasLiveRuntime(profileID),
@@ -551,7 +587,6 @@ export const AntigravityV2Plugin = Plugin.define({
       manager: activeManager,
       sessionBindings,
       storage: ctx.storage,
-      builtinName: () => loadConfigState(ctx.location.directory).config.builtin_profile_name,
     })
     const router = new ProfileRequestRouter({
       manager: activeManager,
@@ -582,11 +617,21 @@ export const AntigravityV2Plugin = Plugin.define({
     }
     resolveProfileForCatalog = getProfile
     const quotaService = new QuotaService({ getProfile, run: runCommand, agyPath: acpConfig.agy_path })
-    const authService = createAgyAuthService({ getProfile, run: runCommand, agyPath: acpConfig.agy_path })
+    const authService = createAgyAuthService({
+      getProfile,
+      run: runCommand,
+      agyPath: acpConfig.agy_path,
+      onEmailObserved: async (accountID, email) => {
+        const existing = await emailHashStore.get(accountID)
+        if (existing !== undefined) return
+        await emailHashStore.set(accountID, hashAccountEmail(email))
+      },
+    })
     const settingsService = new SettingsService({
       directory: ctx.location.directory,
       configDirectory: paths.configDir,
       env: process.env,
+      resolveBuiltinHome,
     })
     const emptyDoctorReport = (): DoctorReport => {
       return {
@@ -663,13 +708,17 @@ export const AntigravityV2Plugin = Plugin.define({
       })
     }
     const dashboardRpc = await registerDashboardRpc(ctx, {
+      paths,
       profiles: profileService,
       router,
       health: healthService,
       quota: quotaService,
       auth: authService,
+      emailHashes: emailHashStore,
       modelCatalog: modelCatalogService,
       disposeProfileStack: (profileID: string) => activeManager.disposeProfileStack(profileID),
+      agyPath: acpConfig.agy_path,
+      run: runCommand,
       settings: settingsService,
       doctor: async () => {
         try {
@@ -679,6 +728,10 @@ export const AntigravityV2Plugin = Plugin.define({
         }
       },
     })
+
+    const startupAccounts = await profileService.list()
+    const legacyMode = acpConfig.acp_gemini_dir !== "" || acpConfig.acp_mcp_scope !== "managed"
+    const noAccountsConfigured = startupAccounts.length === 0 && !legacyMode
 
     // Register the antigravity-acp provider with static ACP catalog models.
     registrations.push(await ctx.provider.transform((editor) => {
@@ -711,6 +764,12 @@ export const AntigravityV2Plugin = Plugin.define({
         } else if (acpPresence.reason === "unreadable") {
           log.info(`ACP models hidden: agy version unreadable; cannot serve ACP models`)
         }
+        return
+      }
+      if (noAccountsConfigured) {
+        log.info(
+          "ACP models hidden: no Antigravity account configured. Open /antigravity -> Accounts -> Add account to sign in.",
+        )
         return
       }
       for (const modelInfo of groupAcpModelFamilies(acpModels)) {
@@ -808,13 +867,13 @@ export const AntigravityV2Plugin = Plugin.define({
       ),
     )
 
-    // ACP model.transform: apply enabled/disabled from presence probe only.
+    // ACP model.transform: apply enabled/disabled from presence probe and account state.
     registrations.push(
       await ctx.model.transform((editor) => {
         for (const model of editor.list(ACP_PROVIDER_ID)) {
           const id = String(model.id)
           editor.update(ACP_PROVIDER_ID, id, (target) => {
-            target.enabled = !acpDisabled
+            target.enabled = !acpDisabled && !noAccountsConfigured
           })
         }
       }),

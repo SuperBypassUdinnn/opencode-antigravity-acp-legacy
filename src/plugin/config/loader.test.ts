@@ -152,14 +152,40 @@ describe("user config merge order", () => {
   it("records config_version from the user file as the source version", () => {
     const root = makeRoot();
     const env = injectedEnv(root);
-    writeConfig(getUserConfigPath(env), { config_version: 2 });
+    writeConfig(getUserConfigPath(env), { config_version: 3 });
 
     const loaded = loadConfigState(root, env);
 
     expect(loaded.sources.user.exists).toBe(true);
-    expect(loaded.sources.user.version).toBe(2);
-    expect(loaded.config.config_version).toBe(2);
+    expect(loaded.sources.user.version).toBe(3);
+    expect(loaded.config.config_version).toBe(3);
   });
+
+  it("projects a v2 user config in memory as v3 fail-open with a warning diagnostic", () => {
+    const root = makeRoot()
+    const env = injectedEnv(root)
+    const userPath = getUserConfigPath(env)
+    writeConfig(userPath, {
+      config_version: 2,
+      profiles: { work: { home: "/w" } },
+      default_profile: "work",
+      builtin_profile_name: "system",
+      max_profiles: 5,
+      acp_footer_show_profile: true,
+      acp_sandbox: true,
+    })
+
+    const loaded = loadConfigState(root, env)
+
+    expect(loaded.usable).toBe(true)
+    expect(loaded.sources.user.version).toBe(2)
+    expect(loaded.config.config_version).toBe(3)
+    expect(loaded.config.accounts).toEqual({ work: { home: "/w" } })
+    expect(loaded.config.default_account).toBe("work")
+    expect(loaded.config.acp_sandbox).toBe(true)
+    expect(loaded.diagnostics.some((d) => d.severity === "warning" && d.source === "user")).toBe(true)
+    expect(diagnosticsByCode(loaded, "invalid-profile-reference")).toEqual([])
+  })
 });
 
 describe("project config user-only keys", () => {
@@ -169,14 +195,14 @@ describe("project config user-only keys", () => {
     const env = injectedEnv(home);
     const projectPath = getProjectConfigPath(root);
     writeConfig(getUserConfigPath(env), {});
-    writeConfig(projectPath, { profiles: { "my-profile": { home: "/p" } }, acp_sandbox: true });
+    writeConfig(projectPath, { accounts: { "my-account": { home: "/p" } }, acp_sandbox: true });
 
     const loaded = loadConfigState(root, env);
 
     expect(loaded.usable).toBe(true);
     expect(loaded.config.acp_sandbox).toBe(true);
-    expect(loaded.config.profiles).toEqual({});
-    expect(loaded.provenance.profiles).toBe("default");
+    expect(loaded.config.accounts).toEqual({});
+    expect(loaded.provenance.accounts).toBe("default");
     expect(loaded.provenance.acp_sandbox).toBe("project");
 
     const ignored = diagnosticsByCode(loaded, "user-only-ignored");
@@ -184,13 +210,13 @@ describe("project config user-only keys", () => {
     expect(ignored[0]).toMatchObject({
       severity: "warning",
       code: "user-only-ignored",
-      key: "profiles",
+      key: "accounts",
       source: "project",
       path: projectPath,
     });
     expect(loaded.ignoredKeys).toHaveLength(1);
     expect(loaded.ignoredKeys[0]).toMatchObject({
-      key: "profiles",
+      key: "accounts",
       source: "project",
       path: projectPath,
       reason: expect.stringContaining("user-only"),
@@ -201,7 +227,7 @@ describe("project config user-only keys", () => {
     const root = makeRoot();
     const env = injectedEnv(makeRoot());
     const projectPath = getProjectConfigPath(root);
-    writeConfig(projectPath, { profiles: "not-an-object", acp_sandbox: true });
+    writeConfig(projectPath, { accounts: "not-an-object", acp_sandbox: true });
 
     const loaded = loadConfigState(root, env);
 
@@ -239,18 +265,27 @@ describe("per-key fail-soft validation", () => {
     });
   });
 
-  it("rejects an out-of-range max_profiles but keeps sibling keys", () => {
-    const root = makeRoot();
-    const env = injectedEnv(root);
-    writeConfig(getUserConfigPath(env), { max_profiles: 0, acp_sandbox: true });
+  it("reports retired v2 keys as legacy-key while keeping sibling keys", () => {
+    const root = makeRoot()
+    const env = injectedEnv(root)
+    writeConfig(getUserConfigPath(env), {
+      config_version: 3,
+      max_profiles: 5,
+      builtin_profile_name: "system",
+      acp_footer_show_profile: true,
+      acp_sandbox: true,
+    })
 
-    const loaded = loadConfigState(root, env);
+    const loaded = loadConfigState(root, env)
 
-    expect(loaded.usable).toBe(true);
-    expect(loaded.config.max_profiles).toBe(5);
-    expect(loaded.config.acp_sandbox).toBe(true);
-    expect(diagnosticsByCode(loaded, "invalid-value")[0]?.key).toBe("max_profiles");
-  });
+    expect(loaded.usable).toBe(true)
+    expect(loaded.config.acp_sandbox).toBe(true)
+    expect(diagnosticsByCode(loaded, "legacy-key").map((d) => d.key).sort()).toEqual([
+      "acp_footer_show_profile",
+      "builtin_profile_name",
+      "max_profiles",
+    ])
+  })
 
   it("treats an unreadable existing file as unusable", () => {
     const root = makeRoot();
@@ -372,76 +407,61 @@ describe("unknown and legacy keys", () => {
   });
 });
 
-describe("cross-field profile diagnostics", () => {
-  it("reports invalid-profile-reference when default_profile names a missing profile", () => {
-    const root = makeRoot();
-    const env = injectedEnv(root);
-    const userPath = getUserConfigPath(env);
-    writeConfig(userPath, { default_profile: "ghost", profiles: {} });
+describe("cross-field account diagnostics", () => {
+  it("reports invalid-profile-reference when default_account names a missing account", () => {
+    const root = makeRoot()
+    const env = injectedEnv(root)
+    const userPath = getUserConfigPath(env)
+    writeConfig(userPath, { config_version: 3, default_account: "ghost", accounts: {} })
 
-    const loaded = loadConfigState(root, env);
+    const loaded = loadConfigState(root, env)
 
-    expect(loaded.usable).toBe(true);
-    expect(loaded.config.default_profile).toBe("ghost");
-    const refs = diagnosticsByCode(loaded, "invalid-profile-reference");
-    expect(refs).toHaveLength(1);
+    expect(loaded.usable).toBe(true)
+    expect(loaded.config.default_account).toBe("ghost")
+    const refs = diagnosticsByCode(loaded, "invalid-profile-reference")
+    expect(refs).toHaveLength(1)
     expect(refs[0]).toMatchObject({
       severity: "warning",
       code: "invalid-profile-reference",
-      key: "default_profile",
+      key: "default_account",
       source: "user",
       path: userPath,
       message: expect.stringContaining("ghost"),
-    });
-  });
+    })
+  })
 
-  it("reports profile-limit-exceeded when named profiles exceed max_profiles", () => {
-    const root = makeRoot();
-    const env = injectedEnv(root);
-    const userPath = getUserConfigPath(env);
-    writeConfig(userPath, {
-      max_profiles: 2,
-      profiles: { a: { home: "/a" }, b: { home: "/b" }, c: { home: "/c" } },
-    });
+  it("allows empty default_account when accounts is empty", () => {
+    const root = makeRoot()
+    const env = injectedEnv(root)
+    writeConfig(getUserConfigPath(env), { config_version: 3, default_account: "", accounts: {} })
 
-    const loaded = loadConfigState(root, env);
+    const loaded = loadConfigState(root, env)
 
-    expect(loaded.usable).toBe(true);
-    expect(loaded.config.profiles).toEqual({ a: { home: "/a" }, b: { home: "/b" }, c: { home: "/c" } });
-    const exceeded = diagnosticsByCode(loaded, "profile-limit-exceeded");
-    expect(exceeded).toHaveLength(1);
-    expect(exceeded[0]!.key).toBe("profiles");
-    expect(exceeded[0]!.message).toContain("3");
-    expect(exceeded[0]!.message).toContain("2");
-  });
+    expect(loaded.usable).toBe(true)
+    expect(diagnosticsByCode(loaded, "invalid-profile-reference")).toEqual([])
+  })
 
-  it("produces no cross-field diagnostics for a valid profile setup", () => {
-    const root = makeRoot();
-    const env = injectedEnv(root);
+  it("allows more than 10 accounts with no profile-limit-exceeded diagnostic", () => {
+    const root = makeRoot()
+    const env = injectedEnv(root)
+    const accounts: Record<string, { home: string }> = {}
+    for (let i = 0; i < 12; i++) {
+      accounts[`acct-${i}`] = { home: `/acct-${i}` }
+    }
     writeConfig(getUserConfigPath(env), {
-      default_profile: "p",
-      profiles: { p: { home: "/p" } },
-      max_profiles: 5,
-    });
+      config_version: 3,
+      default_account: "acct-0",
+      accounts,
+    })
 
-    const loaded = loadConfigState(root, env);
+    const loaded = loadConfigState(root, env)
 
-    expect(loaded.usable).toBe(true);
-    expect(diagnosticsByCode(loaded, "invalid-profile-reference")).toEqual([]);
-    expect(diagnosticsByCode(loaded, "profile-limit-exceeded")).toEqual([]);
-  });
-
-  it("does not report invalid-profile-reference when default_profile is the built-in default", () => {
-    const root = makeRoot();
-    const env = injectedEnv(root);
-    writeConfig(getUserConfigPath(env), { default_profile: "default", profiles: {} });
-
-    const loaded = loadConfigState(root, env);
-
-    expect(loaded.usable).toBe(true);
-    expect(diagnosticsByCode(loaded, "invalid-profile-reference")).toEqual([]);
-  });
-});
+    expect(loaded.usable).toBe(true)
+    expect(Object.keys(loaded.config.accounts)).toHaveLength(12)
+    expect(diagnosticsByCode(loaded, "invalid-profile-reference")).toEqual([])
+    expect(loaded.diagnostics).toEqual([])
+  })
+})
 
 describe("provenance per winning key", () => {
   it("records default, user, and project provenance for the winning value of each key", () => {
@@ -460,21 +480,21 @@ describe("provenance per winning key", () => {
     expect(loaded.config.acp_idle_ms).toBe(900000);
     expect(loaded.provenance.acp_idle_ms).toBe("project");
     expect(loaded.provenance.agy_path).toBe("default");
-    expect(loaded.provenance.default_profile).toBe("default");
+    expect(loaded.provenance.default_account).toBe("default");
   });
 
   it("keeps user provenance for a user-only key that the project also sets", () => {
     const root = makeRoot();
     const home = makeRoot();
     const env = injectedEnv(home);
-    writeConfig(getUserConfigPath(env), { max_profiles: 3 });
-    writeConfig(getProjectConfigPath(root), { max_profiles: 9 });
+    writeConfig(getUserConfigPath(env), { config_version: 3, default_account: "a", accounts: { a: { home: "/a" } } });
+    writeConfig(getProjectConfigPath(root), { default_account: "b" });
 
     const loaded = loadConfigState(root, env);
 
-    expect(loaded.config.max_profiles).toBe(3);
-    expect(loaded.provenance.max_profiles).toBe("user");
-    expect(diagnosticsByCode(loaded, "user-only-ignored")[0]?.key).toBe("max_profiles");
+    expect(loaded.config.default_account).toBe("a");
+    expect(loaded.provenance.default_account).toBe("user");
+    expect(diagnosticsByCode(loaded, "user-only-ignored")[0]?.key).toBe("default_account");
   });
 });
 

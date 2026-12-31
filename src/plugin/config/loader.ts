@@ -1,13 +1,13 @@
-// Purpose: Loads and merges v2 configuration from user and project files, parsing each key against the registry schema with per-key diagnostics.
-// Data & Logic Flow: reads user/project config JSON, applies schema parsing in defaults->user->project order, ignores user-only keys from project config, then runs cross-field profile validation and returns config with provenance.
+// Purpose: Loads and merges v3 configuration from user and project files, parsing each key against the registry schema with per-key diagnostics and fail-open in-memory v2-to-v3 projection.
+// Data & Logic Flow: reads user/project config JSON, projects v2 user config in memory via migrateV2ConfigObject with a warning diagnostic, applies schema parsing in defaults->user->project order, ignores user-only keys from project config, then runs cross-field account validation and returns config with provenance.
 // Key Components: loadConfigState, loadConfig, getUserConfigPath, getProjectConfigPath, ConfigDiagnostic, LoadedConfig
 
 /**
- * Provenance-aware v2 configuration loader.
+ * Provenance-aware v3 configuration loader.
  *
  * Loads configuration from the user config file and the project config file,
  * parses every present key against its registry schema, merges valid values
- * in defaults → user → project order, and reports per-key diagnostics without
+ * in defaults -> user -> project order, and reports per-key diagnostics without
  * failing the whole load on a single bad key.
  *
  * Priority (lowest to highest):
@@ -15,9 +15,9 @@
  *   2. User config file (getUserConfigPath)
  *   3. Project config file (getProjectConfigPath)
  *
- * `profiles`, `default_profile` and `max_profiles` are user-only keys: they
- * are accepted from the user file, but ignored from the project file with a
- * `user-only-ignored` diagnostic while other valid project keys still apply.
+ * `accounts`, `default_account`, and `acp_home_mirror` are user-only keys:
+ * they are accepted from the user file, but ignored from the project file with
+ * a `user-only-ignored` diagnostic while other valid project keys still apply.
  *
  * No file is ever written by this module.
  */
@@ -31,7 +31,7 @@ import {
   type SettingKey,
   settingDefinition,
 } from "./schema"
-import { OBSOLETE_CONFIG_KEYS } from "./writer"
+import { migrateV2ConfigObject, OBSOLETE_CONFIG_KEYS } from "./writer"
 import { createLogger } from "../logger"
 
 const log = createLogger("config")
@@ -45,7 +45,6 @@ export interface ConfigDiagnostic {
     | "unknown-key"
     | "user-only-ignored"
     | "invalid-profile-reference"
-    | "profile-limit-exceeded"
   key?: string
   source: "user" | "project"
   path: string
@@ -221,11 +220,11 @@ function applySource(
             "warning",
             source,
             path,
-            `obsolete native key "${key}" is ignored in the v2 config`,
+            `obsolete key "${key}" is ignored in the v3 config`,
             key,
           ),
         )
-        ignoredKeys.push(ignoredEntry(key, source, path, "obsolete native key; ignored in v2 config"))
+        ignoredKeys.push(ignoredEntry(key, source, path, "obsolete key; ignored in v3 config"))
       } else {
         diagnostics.push(
           configDiagnostic(
@@ -233,11 +232,11 @@ function applySource(
             "warning",
             source,
             path,
-            `unknown key "${key}" is not a registered v2 setting and is ignored`,
+            `unknown key "${key}" is not a registered v3 setting and is ignored`,
             key,
           ),
         )
-        ignoredKeys.push(ignoredEntry(key, source, path, "not a registered v2 setting; ignored"))
+        ignoredKeys.push(ignoredEntry(key, source, path, "not a registered v3 setting; ignored"))
       }
       continue
     }
@@ -309,7 +308,43 @@ export function loadConfigState(directory: string, env?: NodeJS.ProcessEnv): Loa
       )
     }
   } else {
-    applySource(userRead.value, "user", userPath, configRecord, provenance, diagnostics, ignoredKeys)
+    let userInput: unknown = userRead.value
+    if (isPlainObject(userRead.value)) {
+      const needsV2Projection =
+        userRead.value.config_version === 2 ||
+        Object.prototype.hasOwnProperty.call(userRead.value, "profiles") ||
+        Object.prototype.hasOwnProperty.call(userRead.value, "default_profile")
+      if (needsV2Projection) {
+        const projected = migrateV2ConfigObject(userRead.value)
+        userInput = projected.config
+        if (projected.migrated) {
+          diagnostics.push(
+            configDiagnostic(
+              "legacy-key",
+              "warning",
+              "user",
+              userPath,
+              "user config uses legacy v2 schema; projected in memory as v3 until migrated",
+              "config_version",
+            ),
+          )
+          for (const removedKey of projected.removedKeys) {
+            diagnostics.push(
+              configDiagnostic(
+                "legacy-key",
+                "warning",
+                "user",
+                userPath,
+                `obsolete key "${removedKey}" is ignored in the v3 config`,
+                removedKey,
+              ),
+            )
+            ignoredKeys.push(ignoredEntry(removedKey, "user", userPath, "obsolete key; ignored in v3 config"))
+          }
+        }
+      }
+    }
+    applySource(userInput, "user", userPath, configRecord, provenance, diagnostics, ignoredKeys)
   }
 
   if (!projectRead.ok) {
@@ -329,19 +364,15 @@ export function loadConfigState(directory: string, env?: NodeJS.ProcessEnv): Loa
     applySource(projectRead.value, "project", projectPath, configRecord, provenance, diagnostics, ignoredKeys)
   }
 
-  // Cross-field profile validation runs after the merge: default_profile must
-  // reference an existing named profile (or the built-in profile identified by
-  // builtin_profile_name, or the legacy "default" alias), and the named
-  // profile count may not exceed max_profiles.
-  const defaultProfile = configRecord.default_profile as string
-  const builtinProfile = configRecord.builtin_profile_name as string
-  const profiles = configRecord.profiles as Record<string, unknown>
-  const maxProfiles = configRecord.max_profiles as number
+  // Cross-field account validation runs after the merge: an empty
+  // default_account is valid when zero accounts are configured; a non-empty
+  // default_account must reference an existing key in accounts.
+  const defaultAccount = configRecord.default_account as string
+  const accounts = configRecord.accounts as Record<string, unknown>
 
   if (
-    defaultProfile !== "default" &&
-    defaultProfile !== builtinProfile &&
-    !Object.prototype.hasOwnProperty.call(profiles, defaultProfile)
+    defaultAccount !== "" &&
+    !Object.prototype.hasOwnProperty.call(accounts, defaultAccount)
   ) {
     diagnostics.push(
       configDiagnostic(
@@ -349,21 +380,8 @@ export function loadConfigState(directory: string, env?: NodeJS.ProcessEnv): Loa
         "warning",
         "user",
         userPath,
-        `default_profile "${defaultProfile}" is not the built-in profile "${builtinProfile}", the legacy alias "default", or a defined named profile`,
-        "default_profile",
-      ),
-    )
-  }
-  const namedProfileCount = Object.keys(profiles).length
-  if (namedProfileCount > maxProfiles) {
-    diagnostics.push(
-      configDiagnostic(
-        "profile-limit-exceeded",
-        "warning",
-        "user",
-        userPath,
-        `named profiles (${namedProfileCount}) exceed max_profiles (${maxProfiles}); profile creation beyond the limit is blocked`,
-        "profiles",
+        `default_account "${defaultAccount}" is not defined in accounts`,
+        "default_account",
       ),
     )
   }

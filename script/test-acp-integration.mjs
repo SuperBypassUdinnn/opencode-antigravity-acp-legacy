@@ -255,13 +255,14 @@ async function startServer(extraConfig, reuseDir = false) {
     acp_permission_fallback: "deny",
     ...(extraConfig ?? {}),
   }
-  // Owner-run live mode: point the default profile at a persistent, owner-
+  // Owner-run live mode: point the default account at a persistent, owner-
   // authenticated HOME (ACP_INTEGRATION_PROFILE_HOME). The owner signs in to
   // agy in that HOME themselves; the harness never copies credentials.
   const profileHome = process.env.ACP_INTEGRATION_PROFILE_HOME
   if (profileHome) {
-    antigravityConfig.profiles = { live: { home: profileHome } }
-    antigravityConfig.default_profile = "live"
+    antigravityConfig.config_version = 3
+    antigravityConfig.accounts = { live: { home: profileHome } }
+    antigravityConfig.default_account = "live"
     // --gemini-dir also redirects credential lookup (live-run finding): align the
     // managed state dir with the profile HOME so the owner's login is visible.
     antigravityConfig.acp_gemini_dir = profileHome + "/.gemini"

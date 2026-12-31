@@ -52,9 +52,20 @@ writeFileSync(
   JSON.stringify({ name: "antigravity-package-runtime-loader", type: "module", main: "index.js" }),
 )
 writeFileSync(logPath, "")
+const builtinHome = join(
+  temporary,
+  "state",
+  "opencode-antigravity-acp",
+  "profiles",
+  "builtin",
+  "home",
+)
 writeFileSync(
   join(config, "antigravity.json"),
   JSON.stringify({
+    config_version: 3,
+    accounts: { system: { home: builtinHome } },
+    default_account: "system",
     agy_path: fakeAgy,
     acp_min_version: "1.5.22",
     acp_mcp_scope: "managed",
@@ -227,7 +238,7 @@ try {
       throw new Error(`ACP child did not receive the isolated HOME: ${String(spawnRecord.home)}`)
     }
     if (spawnRecord.pin !== "true") {
-      throw new Error("Builtin default profile must pin file token storage on derived profile root")
+      throw new Error("Derived account must pin file token storage on plugin-owned account root")
     }
     if (spawnRecord.xdgConfigHome !== null || spawnRecord.xdgDataHome !== null) {
       throw new Error("ACP child inherited blocked XDG credential/state environment variables")

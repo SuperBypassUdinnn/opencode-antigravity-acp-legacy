@@ -5,21 +5,18 @@ setting registry (`src/plugin/config/registry.ts`) is the single source for
 this table, the Zod schema, the defaults, and `assets/antigravity.schema.json`.
 
 Precedence (lowest to highest): schema defaults, user config, project config.
-`profiles`, `default_profile`, `builtin_profile_name`, and `max_profiles` are
-user-config only: if present in a project config they are ignored and reported
-by doctor. Other valid project keys still apply, and project configs are never
-auto-written by the plugin.
+`accounts`, `default_account`, and `acp_home_mirror` are user-config only: if present
+in a project config they are ignored and reported by doctor. Other valid project
+keys still apply, and project configs are never auto-written by the plugin.
 
 Keys marked `risky` change security-sensitive behavior and require explicit
 confirmation before saving in the settings editor.
 
 | Key | Default | Channel | Applies | Status | Since | Scope | Risk | Description |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| `config_version` | `2` | dashboard | dashboard | verified | 1.6.0 | both | - | Config file format version. Literal 2; absence marks legacy input, not an error by itself. Written by explicit save or migration only; not editable as a dashboard setting. |
-| `profiles` | `{}` | dashboard | dashboard | verified | 1.6.0 | user | - | Named profile map of profile id to { home: string }. Profile ids match ^[a-z0-9][a-z0-9_-]{0,31}$; default is reserved. User-config only. |
-| `default_profile` | `"system"` | dashboard | dashboard | verified | 1.6.0 | user | - | Profile id used for new or unmapped sessions. Must be the built-in profile id (builtin_profile_name, `"system"` by default) or an existing named profile id; `"default"` remains a reserved legacy alias. User-config only. |
-| `builtin_profile_name` | `"system"` | dashboard | dashboard | verified | 1.6.0 | user | - | Id of the built-in profile used when default_profile is unset. Matches ^[a-z0-9][a-z0-9_-]{0,31}$; `"default"` is reserved so legacy default_profile values keep aliasing to the built-in profile. User-config only. |
-| `max_profiles` | `5` | dashboard | dashboard | verified | 1.6.0 | user | - | Upper bound on named profiles. Integer from 1 to 10; counts named profiles only, excluding the built-in default. User-config only. |
+| `config_version` | `3` | dashboard | dashboard | verified | 1.6.0 | both | - | Config file format version. Literal 3; v2 inputs are projected in memory on load and migrated explicitly with backup. Written by explicit save or migration only; not editable as a dashboard setting. |
+| `accounts` | `{}` | dashboard | dashboard | verified | 1.6.0 | user | - | Account map of opaque account id to { home: string }. Accepts lowercase UUIDv4 ids and legacy slugs matching ^[a-z0-9][a-z0-9_-]{0,31}$; default is reserved. User-config only. |
+| `default_account` | `""` | dashboard | dashboard | verified | 1.6.0 | user | - | Account id used for new or unmapped sessions. Empty string when no accounts are configured; otherwise references a key in accounts. User-config only. |
 | `acp_aux_requests` | `"agy"` | acp-config | spawn | verified | 1.6.0 | both | - | How auxiliary OpenCode requests (title, compaction, generate) are handled: agy routes them through isolated agy ACP sessions; skip fails them locally without spawning agy. |
 | `acp_compaction_strategy` | `"in-place"` | acp-config | turn | verified | 1.6.4 | both | - | Where eligible compaction requests run: in-place reuses the warm loaded primary agy session with three-layer tool-free gating and automatic aux fallback; aux always uses the isolated auxiliary child. Ignored when acp_aux_requests is skip. |
 | `agy_path` | `"agy"` | spawn-flag | spawn | verified | 1.6.0 | both | - | Executable name or path of the agy binary used for all agy subprocesses. |
@@ -50,15 +47,15 @@ confirmation before saving in the settings editor.
 | `acp_revert_checkpoints` | `5` | acp-config | turn | verified | 1.6.4 | both | - | Maximum frozen user-turn agy session checkpoints retained per primary session via proactive session/fork so reverts keep full context occupancy without replayFresh. Set 0 to disable proactive checkpointing and rely on replayFresh only. |
 | `acp_revert_max_forks_per_process` | `24` | acp-config | turn | verified | 1.6.4 | both | - | Recycle the idle primary agy acp child once this many proactive session/fork calls have been issued on that process, bounding agy 1.6.4 SQLite FD and RSS retention across forks. |
 | `acp_revert_prune_on_recycle` | `false` | acp-config | turn | verified | 1.6.4 | both | - | Opt-in cleanup: after closing or recycling the idle primary agy child, unlink conversation .db/-wal/-shm files for expired or abandoned revert checkpoints. Fail-open; disabled by default to stay strictly inside ACP RPC boundaries. |
-| `acp_footer_show_profile` | `true` | dashboard | dashboard | verified | 1.6.4 | both | - | Show the active or pending profile id in the OpenCode footer badge. Applies live without restarting agy. |
-| `acp_footer_show_email` | `true` | dashboard | dashboard | verified | 1.6.4 | both | - | Show the signed-in account email in the OpenCode footer badge when terminal width is at least 96 columns. Applies live without restarting agy. |
+| `acp_footer_show_email` | `true` | dashboard | dashboard | verified | 1.6.4 | both | - | Show the active account identity in the OpenCode footer badge (full email at 96+ columns, local-part below 96 columns, compact id fallback when unavailable). Applies live without restarting agy. |
 | `acp_footer_show_quota` | `true` | dashboard | dashboard | verified | 1.6.4 | both | - | Show active-model-group quota remaining percentages (5h and 1w) in the OpenCode footer when terminal width is at least 72 columns. Applies live without restarting agy. |
 | `debug` | `false` | dashboard | dashboard | verified | 1.6.0 | both | - | Enable debug logging to plugin-owned state. No secrets are logged. |
 
 ## Obsolete keys
-Every native key removed in v2 is obsolete: account rotation and selection,
-quota thresholds, signature cache, retries, thinking and recovery, payload
-sanitization, native envelopes, automatic updates, and custom log directories.
-They are not silently written back on ordinary v2 saves and are not advertised
-in this table.
+Every native key removed in v2 and every profile-era key retired in v3
+(account rotation and selection, quota thresholds, signature cache, retries,
+thinking and recovery, payload sanitization, native envelopes, automatic
+updates, custom log directories, profile cap, built-in slot name, and the
+separate footer profile toggle) is obsolete. They are not silently written
+back on ordinary v3 saves and are not advertised in this table.
 

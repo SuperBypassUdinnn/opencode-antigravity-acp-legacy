@@ -1,24 +1,22 @@
-// Purpose: Profile lifecycle service for list, create, default selection, session binding/resolution, deletion, and rename of opencode-antigravity-acp profiles.
-// Data & Logic Flow: ProfileService re-reads config per call, wraps mutations in withPluginLock, writes only profiles.<id>.home, default_profile, or builtin_profile_name, and treats the built-in profile as undeletable and exempt from max_profiles. The built-in profile ID is config.builtin_profile_name (default "system"); the legacy id "default" is reserved and transparently aliased to the built-in at read time. renameProfile disposes an idle stack via disposeProfileStack and migrates session bindings + health benches via injected deps.
-// Key Components: ProfileService, ProfileServiceDeps, ProfileInfo, RenameProfileInput, RenameProfileResult, PROFILE_ID_REGEX, RESERVED_LEGACY_PROFILE_ID, list, create, setDefault, resolveForSession, bindSession, deleteProfile, renameProfile
+// Purpose: Account lifecycle service for list, registerPromotedAccount, create, setDefault, resolveForSession, bindSession, and uniform deleteProfile under Config v3.
+// Data & Logic Flow: ProfileService re-reads config per call, wraps mutations in withPluginLock, persists accounts and default_account, treats derived-root accounts uniformly (including migrated system), supports deleting down to zero accounts with default auto-promotion, and cleans up bindings, email hashes, and health benches on delete.
+// Key Components: ProfileService, ProfileServiceDeps, ProfileInfo, DeleteProfileResult, NO_ACCOUNT_ERROR_MESSAGE, isDefaultHomeProfile, usesBuiltinDerivedRoot
 
 /**
- * Profile lifecycle service: list, create, default selection, session binding
- * and resolution, deletion, and rename for opencode-antigravity-acp profiles.
+ * Account lifecycle service under Config v3.
  *
  * The effective configuration is re-read through `loadState` on every call and
  * is never mutated in memory. Mutations are wrapped in `withPluginLock` and
- * write only `profiles.<id>.home` (create/rename), `default_profile` (set
- * default/rename), or `builtin_profile_name` (rename built-in) via
- * `writeUserConfig`. The built-in profile uses `realHome`, is never counted
- * against `max_profiles`, and cannot be deleted. Its user-facing ID is
- * `config.builtin_profile_name` (default `"system"`); the legacy id
- * `"default"` is reserved (users cannot create or rename to it) and is
- * transparently aliased to the built-in at read time.
+ * persist only `accounts` and `default_account` via `writeUserConfig`. There
+ * is no saved-account cap; live process concurrency remains bounded by
+ * `acp_max_concurrent_children`.
  *
- * `renameProfile` is wired with an optional `healthStore` and an optional
- * `disposeProfileStack` hook so profile stacks and health benches are
- * migrated alongside config.
+ * When derived roots are active (`acp_gemini_dir === ""` and
+ * `acp_mcp_scope === "managed"`), migrated `system` is a regular deletable
+ * account (`builtin: false`) and a fresh install starts with zero accounts.
+ * `legacyMode` remains solely as an internal escape hatch when explicit
+ * `acp_gemini_dir` or non-`managed` `acp_mcp_scope` is configured, or when
+ * `migrateLegacyManagedRoot` falls back after a rename error.
  */
 
 import { mkdirSync } from "node:fs"
@@ -30,18 +28,21 @@ import {
   inspectProfileOwnership,
   migrateLegacyManagedRoot,
   prepareNamedProfileHome,
+  pruneStaleStagingHomes,
   removeProfileHome,
-  updateOwnerMarkerProfileId,
   type ManagedMigrationResult,
 } from "./home"
-import { createSessionProfileStore, RESERVED_LEGACY_PROFILE_ID, type SessionProfileStore } from "./store"
+import { RESERVED_LEGACY_PROFILE_ID, type SessionProfileStore } from "./store"
 import type { PluginPaths } from "../paths"
 import type { LoadedConfig } from "../config/loader"
-import { managedGeminiDir, type AntigravityConfig } from "../config/schema"
+import { isValidAccountId, managedGeminiDir, type AntigravityConfig } from "../config/schema"
 import { writeUserConfig, withPluginLock } from "../config/writer"
 import type { ProfileHealthStore } from "./health"
+import type { AccountEmailHashStore } from "./email-hashes"
 
-const PROFILE_ID_REGEX = /^[a-z0-9][a-z0-9_-]{0,31}$/
+export const NO_ACCOUNT_ERROR_MESSAGE =
+  "No Antigravity account configured. Open /antigravity -> Accounts -> Add account to sign in."
+const BUILTIN_LEGACY_NAME = "system"
 const PROFILE_MUTATION_LOCK_FILENAME = "profile-mutations.lock"
 const MAX_PARENT_INHERIT_DEPTH = 8
 
@@ -52,6 +53,13 @@ export interface ProfileInfo {
   ownership: "builtin" | "plugin" | "user"
   currentDefault: boolean
   legacyMode?: boolean
+}
+
+export interface DeleteProfileResult {
+  deleted: true
+  clearedSessions: string[]
+  homeStatus: "removed" | "retained" | "not-owned"
+  newDefaultAccountID?: string
 }
 
 /**
@@ -66,25 +74,13 @@ export function isDefaultHomeProfile(
 }
 
 /**
- * True when config allows the built-in profile to use its derived plugin-owned
- * home root instead of the legacy real-HOME escape hatch.
+ * True when config allows derived plugin-owned home roots instead of the
+ * legacy real-HOME escape hatch.
  */
 export function usesBuiltinDerivedRoot(
   config: Pick<AntigravityConfig, "acp_gemini_dir" | "acp_mcp_scope">,
 ): boolean {
   return config.acp_gemini_dir === "" && config.acp_mcp_scope === "managed"
-}
-
-export interface RenameProfileInput {
-  fromID: string
-  toID: string
-}
-
-export interface RenameProfileResult {
-  profile: ProfileInfo
-  previousID: string
-  unchanged: boolean
-  updatedSessions: string[]
 }
 
 export interface ProfileServiceDeps {
@@ -96,8 +92,8 @@ export interface ProfileServiceDeps {
   ) => Promise<Awaited<ReturnType<typeof writeUserConfig>>>
   sessionBindings: SessionProfileStore
   healthStore?: ProfileHealthStore
+  emailHashStore?: AccountEmailHashStore
   disposeProfileStack?: (profileID: string) => Promise<void>
-  updateOwnerMarker?: typeof updateOwnerMarkerProfileId
   managedGeminiRoot?: () => string
   migrationRename?: Parameters<typeof migrateLegacyManagedRoot>[0]["rename"]
   activity: {
@@ -115,64 +111,90 @@ export class ProfileService {
   constructor(readonly deps: ProfileServiceDeps) {
     mkdirSync(deps.paths.stateDir, { recursive: true })
     this.lockTarget = join(deps.paths.stateDir, PROFILE_MUTATION_LOCK_FILENAME)
+    try {
+      pruneStaleStagingHomes(deps.paths)
+    } catch (err) {
+      deps.onDiagnostic?.(
+        `failed to prune stale staging homes: ${err instanceof Error ? err.message : String(err)}`,
+      )
+    }
   }
 
   private readConfig(): LoadedConfig {
     return this.deps.loadState(this.deps.paths.configDir)
   }
 
-  private validateProfileId(profileID: string): void {
-    if (profileID === RESERVED_LEGACY_PROFILE_ID) {
-      throw new Error(`"${RESERVED_LEGACY_PROFILE_ID}" is a reserved profile id`)
-    }
-    if (!PROFILE_ID_REGEX.test(profileID)) {
-      throw new Error(`invalid profile id: "${profileID}"`)
+  private validateAccountId(accountID: string): void {
+    if (!isValidAccountId(accountID)) {
+      throw new Error(`invalid account id: "${accountID}"`)
     }
   }
 
-  private builtinName(config: LoadedConfig): string {
-    return config.config.builtin_profile_name
+  private isLegacyEscapeHatch(config: LoadedConfig): boolean {
+    return !usesBuiltinDerivedRoot(config.config)
   }
 
-  private isBuiltinProfileID(profileID: string, config: LoadedConfig): boolean {
-    return profileID === this.builtinName(config) || profileID === RESERVED_LEGACY_PROFILE_ID
-  }
-
-  private resolveProfileID(profileID: string, config: LoadedConfig): string {
-    return profileID === RESERVED_LEGACY_PROFILE_ID ? this.builtinName(config) : profileID
-  }
-
-  private builtinProfileInfo(config: LoadedConfig): ProfileInfo {
-    const { default_profile } = config.config
-    const builtin = this.builtinName(config)
+  private legacyBuiltinProfileInfo(config: LoadedConfig): ProfileInfo {
+    const { default_account, accounts } = config.config
     const currentDefault =
-      default_profile === builtin || default_profile === RESERVED_LEGACY_PROFILE_ID
-    if (usesBuiltinDerivedRoot(config.config)) {
+      default_account === "" ||
+      default_account === BUILTIN_LEGACY_NAME ||
+      default_account === RESERVED_LEGACY_PROFILE_ID ||
+      !Object.prototype.hasOwnProperty.call(accounts, default_account)
+    return {
+      id: BUILTIN_LEGACY_NAME,
+      home: this.deps.realHome,
+      builtin: true,
+      ownership: "builtin",
+      legacyMode: true,
+      currentDefault,
+    }
+  }
+
+  private ensureLegacyMigrationChecked(): ManagedMigrationResult {
+    if (this.migrationResult === undefined) {
       const builtinHome = builtinProfileHome(this.deps.paths)
-      if (this.migrationResult === undefined) {
-        const legacyRoot = (this.deps.managedGeminiRoot ?? managedGeminiDir)()
-        const migrated = migrateLegacyManagedRoot({
-          builtinHome,
-          legacyRoot,
-          rename: this.deps.migrationRename,
-          onDiagnostic: (_level, message) => this.deps.onDiagnostic?.(message),
-        })
-        this.migrationResult = migrated
-        if (migrated.status === "migrated") {
-          this.deps.onDiagnostic?.(
-            `built-in profile "${builtin}" root migrated from ${migrated.from} to ${migrated.to}; ` +
-              "one-time sign-in required via Profiles -> Login",
-          )
-        } else if (migrated.status === "fallback-legacy") {
-          this.deps.onDiagnostic?.(
-            `built-in profile "${builtin}" migration from ${migrated.from} failed ` +
-              `(${migrated.errorCode ?? "unknown"}: ${migrated.message}); staying in legacy mode`,
-          )
-        }
+      const legacyRoot = (this.deps.managedGeminiRoot ?? managedGeminiDir)()
+      const migrated = migrateLegacyManagedRoot({
+        builtinHome,
+        legacyRoot,
+        rename: this.deps.migrationRename,
+        onDiagnostic: (_level, message) => this.deps.onDiagnostic?.(message),
+      })
+      this.migrationResult = migrated
+      if (migrated.status === "migrated") {
+        this.deps.onDiagnostic?.(
+          `account "${BUILTIN_LEGACY_NAME}" root migrated from ${migrated.from} to ${migrated.to}; ` +
+            "one-time sign-in required via Accounts -> Re-auth",
+        )
+      } else if (migrated.status === "fallback-legacy") {
+        this.deps.onDiagnostic?.(
+          `account "${BUILTIN_LEGACY_NAME}" migration from ${migrated.from} failed ` +
+            `(${migrated.errorCode ?? "unknown"}: ${migrated.message}); staying in legacy mode`,
+        )
       }
-      if (this.migrationResult.status === "fallback-legacy") {
+    }
+    return this.migrationResult
+  }
+
+  private async accountInfo(accountID: string, config: LoadedConfig): Promise<ProfileInfo> {
+    const { default_account, accounts } = config.config
+    const escapeHatch = this.isLegacyEscapeHatch(config)
+
+    if (escapeHatch && (accountID === BUILTIN_LEGACY_NAME || accountID === RESERVED_LEGACY_PROFILE_ID)) {
+      return this.legacyBuiltinProfileInfo(config)
+    }
+
+    const entry = accounts[accountID]
+    const currentDefault =
+      default_account === accountID ||
+      (accountID === BUILTIN_LEGACY_NAME && default_account === RESERVED_LEGACY_PROFILE_ID)
+
+    if (!escapeHatch && accountID === BUILTIN_LEGACY_NAME && entry?.home === builtinProfileHome(this.deps.paths)) {
+      const migration = this.ensureLegacyMigrationChecked()
+      if (migration.status === "fallback-legacy") {
         return {
-          id: builtin,
+          id: BUILTIN_LEGACY_NAME,
           home: this.deps.realHome,
           builtin: true,
           ownership: "builtin",
@@ -182,84 +204,150 @@ export class ProfileService {
       }
       const prepared = ensureBuiltinProfileHome({
         paths: this.deps.paths,
-        profileID: builtin,
+        profileID: BUILTIN_LEGACY_NAME,
       })
       return {
-        id: builtin,
+        id: BUILTIN_LEGACY_NAME,
         home: prepared.home,
-        builtin: true,
-        ownership: "builtin",
+        builtin: false,
+        ownership: "plugin",
         currentDefault,
       }
     }
+
+    const home = entry?.home
+    const ownershipRaw = home === undefined ? "user" : await inspectProfileOwnership(home, accountID)
     return {
-      id: builtin,
-      home: this.deps.realHome,
-      builtin: true,
-      ownership: "builtin",
-      legacyMode: true,
+      id: accountID,
+      home: home ?? this.deps.realHome,
+      builtin: false,
+      ownership: ownershipRaw === "plugin" ? "plugin" : "user",
       currentDefault,
     }
   }
 
-  private async profileInfo(profileID: string, config: LoadedConfig): Promise<ProfileInfo> {
-    const { default_profile } = config.config
-    if (this.isBuiltinProfileID(profileID, config)) {
-      return this.builtinProfileInfo(config)
+  private resolveTargetDefault(config: LoadedConfig): string | undefined {
+    const { default_account, accounts } = config.config
+    const escapeHatch = this.isLegacyEscapeHatch(config)
+    if (escapeHatch) {
+      if (default_account === "" || default_account === RESERVED_LEGACY_PROFILE_ID) {
+        return BUILTIN_LEGACY_NAME
+      }
+      if (default_account === BUILTIN_LEGACY_NAME || Object.prototype.hasOwnProperty.call(accounts, default_account)) {
+        return default_account
+      }
+      return BUILTIN_LEGACY_NAME
     }
-    const home = config.config.profiles[profileID]?.home
-    const ownershipRaw = home === undefined ? "user" : await inspectProfileOwnership(home, profileID)
-    return {
-      id: profileID,
-      home: home ?? this.deps.realHome,
-      builtin: false,
-      ownership: ownershipRaw === "plugin" ? "plugin" : "user",
-      currentDefault: default_profile === profileID,
+    if (default_account === RESERVED_LEGACY_PROFILE_ID && Object.prototype.hasOwnProperty.call(accounts, BUILTIN_LEGACY_NAME)) {
+      return BUILTIN_LEGACY_NAME
     }
+    if (default_account !== "" && Object.prototype.hasOwnProperty.call(accounts, default_account)) {
+      return default_account
+    }
+    return Object.keys(accounts)[0]
+  }
+
+  private isValidAccount(accountID: string, config: LoadedConfig): boolean {
+    if (this.isLegacyEscapeHatch(config) && (accountID === BUILTIN_LEGACY_NAME || accountID === RESERVED_LEGACY_PROFILE_ID)) {
+      return true
+    }
+    if (accountID === RESERVED_LEGACY_PROFILE_ID) {
+      return Object.prototype.hasOwnProperty.call(config.config.accounts, BUILTIN_LEGACY_NAME)
+    }
+    return Object.prototype.hasOwnProperty.call(config.config.accounts, accountID)
   }
 
   async list(): Promise<ProfileInfo[]> {
     const config = this.readConfig()
-    const infos: ProfileInfo[] = [this.builtinProfileInfo(config)]
-    for (const [id] of Object.entries(config.config.profiles)) {
-      infos.push(await this.profileInfo(id, config))
+    const infos: ProfileInfo[] = []
+    if (this.isLegacyEscapeHatch(config)) {
+      infos.push(this.legacyBuiltinProfileInfo(config))
+    }
+    for (const [id] of Object.entries(config.config.accounts)) {
+      if (this.isLegacyEscapeHatch(config) && id === BUILTIN_LEGACY_NAME) {
+        continue
+      }
+      infos.push(await this.accountInfo(id, config))
     }
     return infos
+  }
+
+  /**
+   * Register a promoted staging account home under `config.accounts`.
+   * Automatically sets `default_account` when none is currently set.
+   */
+  async registerPromotedAccount(
+    accountID: string,
+    home: string,
+  ): Promise<{ profile: ProfileInfo; becameDefault: boolean }> {
+    this.validateAccountId(accountID)
+    return withPluginLock(this.lockTarget, async () => {
+      const config = this.readConfig()
+      const accounts = config.config.accounts
+      if (Object.prototype.hasOwnProperty.call(accounts, accountID)) {
+        throw new Error(`account "${accountID}" already exists`)
+      }
+      const nextAccounts = { ...accounts, [accountID]: { home } }
+      const becameDefault = Object.keys(accounts).length === 0 || config.config.default_account === ""
+      const updates: Record<string, unknown> = { accounts: nextAccounts }
+      if (becameDefault) {
+        updates.default_account = accountID
+      }
+
+      await this.deps.writeUserConfig({
+        directory: this.deps.paths.configDir,
+        updates,
+        reason: "settings-save",
+      })
+
+      const ownershipRaw = await inspectProfileOwnership(home, accountID)
+      return {
+        profile: {
+          id: accountID,
+          home,
+          builtin: false,
+          ownership: ownershipRaw === "plugin" ? "plugin" : "user",
+          currentDefault: becameDefault,
+        },
+        becameDefault,
+      }
+    })
   }
 
   async create(input: { id: string; home?: string }): Promise<ProfileInfo> {
     const { id, home: configuredHome } = input
     return withPluginLock(this.lockTarget, async () => {
       const config = this.readConfig()
-      const builtin = this.builtinName(config)
-      if (id === RESERVED_LEGACY_PROFILE_ID || id === builtin) {
-        throw new Error(`profile "${id}" is reserved`)
+      this.validateAccountId(id)
+      const accounts = config.config.accounts
+      if (this.isLegacyEscapeHatch(config) && id === BUILTIN_LEGACY_NAME) {
+        throw new Error(`account "${id}" is reserved`)
       }
-      this.validateProfileId(id)
-      const profiles = config.config.profiles
-      if (Object.prototype.hasOwnProperty.call(profiles, id)) {
-        throw new Error(`profile "${id}" already exists`)
-      }
-      if (Object.keys(profiles).length >= config.config.max_profiles) {
-        throw new Error(
-          `profile limit reached: ${config.config.max_profiles} named profiles maximum (${builtin} is not counted)`,
-        )
+      if (Object.prototype.hasOwnProperty.call(accounts, id)) {
+        throw new Error(`account "${id}" already exists`)
       }
       const prepared = await prepareNamedProfileHome({
         profileID: id,
         configuredHome,
         paths: this.deps.paths,
         realHome: this.deps.realHome,
-        existingProfiles: profiles,
+        existingProfiles: accounts,
       })
       if (!prepared.ok) {
         throw new Error(prepared.message)
       }
       const { home } = prepared.value
+      const becameDefault = config.config.default_account === ""
+      const updates: Record<string, unknown> = {
+        accounts: { ...accounts, [id]: { home } },
+      }
+      if (becameDefault) {
+        updates.default_account = id
+      }
 
       await this.deps.writeUserConfig({
         directory: this.deps.paths.configDir,
-        updates: { profiles: { ...profiles, [id]: { home } } },
+        updates,
         reason: "settings-save",
       })
 
@@ -268,32 +356,33 @@ export class ProfileService {
         home,
         builtin: false,
         ownership: prepared.value.ownership,
-        currentDefault: config.config.default_profile === id,
+        currentDefault: becameDefault || config.config.default_account === id,
       }
     })
   }
 
-  async setDefault(profileID: string): Promise<void> {
+  async setDefault(accountID: string): Promise<void> {
     const config = this.readConfig()
-    const builtin = this.builtinName(config)
-    const isBuiltin = profileID === builtin || profileID === RESERVED_LEGACY_PROFILE_ID
-    if (!isBuiltin) {
-      this.validateProfileId(profileID)
-      if (!Object.prototype.hasOwnProperty.call(config.config.profiles, profileID)) {
-        throw new Error(`profile "${profileID}" not found`)
+    const isLegacyBuiltin =
+      this.isLegacyEscapeHatch(config) &&
+      (accountID === BUILTIN_LEGACY_NAME || accountID === RESERVED_LEGACY_PROFILE_ID)
+    if (!isLegacyBuiltin) {
+      this.validateAccountId(accountID)
+      if (!Object.prototype.hasOwnProperty.call(config.config.accounts, accountID)) {
+        throw new Error(`account "${accountID}" not found`)
       }
     }
 
     return withPluginLock(this.lockTarget, async () => {
-      const config = this.readConfig()
-      const profiles = config.config.profiles
-      if (!isBuiltin && !Object.prototype.hasOwnProperty.call(profiles, profileID)) {
-        throw new Error(`profile "${profileID}" not found`)
+      const latest = this.readConfig()
+      const accounts = latest.config.accounts
+      if (!isLegacyBuiltin && !Object.prototype.hasOwnProperty.call(accounts, accountID)) {
+        throw new Error(`account "${accountID}" not found`)
       }
 
       await this.deps.writeUserConfig({
         directory: this.deps.paths.configDir,
-        updates: { default_profile: profileID },
+        updates: { default_account: accountID },
         reason: "settings-save",
       })
     })
@@ -301,47 +390,45 @@ export class ProfileService {
 
   async resolveForSession(sessionID: string): Promise<ProfileInfo> {
     const config = this.readConfig()
-    const { default_profile } = config.config
-    const builtin = this.builtinName(config)
+    const defaultTarget = this.resolveTargetDefault(config)
+    if (defaultTarget === undefined) {
+      throw new Error(NO_ACCOUNT_ERROR_MESSAGE)
+    }
+
     const bindings = await this.deps.sessionBindings.bindings()
     const bound = bindings[sessionID]
 
-    const resolveDefault = (candidate: string): string =>
-      candidate === RESERVED_LEGACY_PROFILE_ID ? builtin : candidate
-
-    if (bound !== undefined) {
-      const resolved = resolveDefault(bound)
-      if (this.isValidProfile(resolved, config)) {
-        return this.profileInfo(resolved, config)
+    const resolveAlias = (candidate: string): string => {
+      if (candidate === RESERVED_LEGACY_PROFILE_ID) {
+        if (this.isLegacyEscapeHatch(config) || Object.prototype.hasOwnProperty.call(config.config.accounts, BUILTIN_LEGACY_NAME)) {
+          return BUILTIN_LEGACY_NAME
+        }
       }
-
-      // Stale binding: the bound profile no longer exists. Remove it, bind the
-      // current default, and surface the change through onDiagnostic.
-      await this.deps.sessionBindings.remove(sessionID)
-      const target = resolveDefault(default_profile)
-      await this.deps.sessionBindings.set(sessionID, target)
-      this.deps.onDiagnostic?.(
-        `session "${sessionID}" was bound to profile "${bound}" which no longer exists; ` +
-          `rebound to the current default profile "${target}"`,
-      )
-      return this.profileInfo(target, config)
+      return candidate
     }
 
-    const inherited = await this.findInheritedProfile(sessionID, bindings, config)
-    const target = resolveDefault(inherited ?? default_profile)
+    if (bound !== undefined) {
+      const resolved = resolveAlias(bound)
+      if (this.isValidAccount(resolved, config)) {
+        return this.accountInfo(resolved, config)
+      }
+
+      await this.deps.sessionBindings.remove(sessionID)
+      await this.deps.sessionBindings.set(sessionID, defaultTarget)
+      this.deps.onDiagnostic?.(
+        `session "${sessionID}" was bound to account "${bound}" which no longer exists; ` +
+          `rebound to the current default account "${defaultTarget}"`,
+      )
+      return this.accountInfo(defaultTarget, config)
+    }
+
+    const inherited = await this.findInheritedAccount(sessionID, bindings, config)
+    const target = resolveAlias(inherited ?? defaultTarget)
     await this.deps.sessionBindings.set(sessionID, target)
-    return this.profileInfo(target, config)
+    return this.accountInfo(target, config)
   }
 
-  private isValidProfile(profileID: string, config: LoadedConfig): boolean {
-    return (
-      profileID === RESERVED_LEGACY_PROFILE_ID ||
-      profileID === this.builtinName(config) ||
-      Object.prototype.hasOwnProperty.call(config.config.profiles, profileID)
-    )
-  }
-
-  private async findInheritedProfile(
+  private async findInheritedAccount(
     sessionID: string,
     bindings: Record<string, string>,
     config: LoadedConfig,
@@ -357,7 +444,7 @@ export class ProfileService {
         parentID = await resolveParent(current)
       } catch (err) {
         this.deps.onDiagnostic?.(
-          `failed to resolve parent session for "${current}"; falling back to default_profile: ` +
+          `failed to resolve parent session for "${current}"; falling back to default_account: ` +
             `${err instanceof Error ? err.message : String(err)}`,
         )
         return undefined
@@ -368,252 +455,129 @@ export class ProfileService {
       visited.add(parentID)
       const parentBound = bindings[parentID]
       if (parentBound !== undefined) {
-        return this.isValidProfile(parentBound, config) ? parentBound : undefined
+        return this.isValidAccount(parentBound, config) ? parentBound : undefined
       }
       current = parentID
     }
     return undefined
   }
 
-  async bindSession(sessionID: string, profileID: string): Promise<{ previous?: string }> {
+  async bindSession(sessionID: string, accountID: string): Promise<{ previous?: string }> {
     const config = this.readConfig()
-    const builtin = this.builtinName(config)
-    const isBuiltin = profileID === builtin || profileID === RESERVED_LEGACY_PROFILE_ID
-    if (!isBuiltin) {
-      this.validateProfileId(profileID)
-      if (!Object.prototype.hasOwnProperty.call(config.config.profiles, profileID)) {
-        throw new Error(`profile "${profileID}" not found`)
+    const isLegacyBuiltin =
+      this.isLegacyEscapeHatch(config) &&
+      (accountID === BUILTIN_LEGACY_NAME || accountID === RESERVED_LEGACY_PROFILE_ID)
+    if (!isLegacyBuiltin) {
+      this.validateAccountId(accountID)
+      if (!Object.prototype.hasOwnProperty.call(config.config.accounts, accountID)) {
+        throw new Error(`account "${accountID}" not found`)
       }
     }
 
     const previous = await this.deps.sessionBindings.get(sessionID)
-    await this.deps.sessionBindings.set(sessionID, profileID)
+    await this.deps.sessionBindings.set(sessionID, accountID)
     return previous === undefined ? {} : { previous }
   }
 
   async deleteProfile(
-    profileID: string,
+    accountID: string,
     options: { deleteHome: boolean },
-  ): Promise<{ deleted: true; clearedSessions: string[]; homeStatus: "removed" | "retained" | "not-owned" }> {
+  ): Promise<DeleteProfileResult> {
     const config = this.readConfig()
-    const builtin = this.builtinName(config)
-    if (profileID === builtin || profileID === RESERVED_LEGACY_PROFILE_ID) {
-      throw new Error(`the built-in "${builtin}" profile cannot be deleted`)
+    if (
+      this.isLegacyEscapeHatch(config) &&
+      (accountID === BUILTIN_LEGACY_NAME || accountID === RESERVED_LEGACY_PROFILE_ID)
+    ) {
+      throw new Error(`the built-in "${BUILTIN_LEGACY_NAME}" profile cannot be deleted`)
     }
-    this.validateProfileId(profileID)
+    this.validateAccountId(accountID)
 
     return withPluginLock(this.lockTarget, async () => {
-      const config = this.readConfig()
-      const profiles = config.config.profiles
-      if (!Object.prototype.hasOwnProperty.call(profiles, profileID)) {
-        throw new Error(`profile "${profileID}" not found`)
+      const latest = this.readConfig()
+      if (
+        this.isLegacyEscapeHatch(latest) &&
+        (accountID === BUILTIN_LEGACY_NAME || accountID === RESERVED_LEGACY_PROFILE_ID)
+      ) {
+        throw new Error(`the built-in "${BUILTIN_LEGACY_NAME}" profile cannot be deleted`)
       }
-      const profileEntry = profiles[profileID]
-      if (profileEntry === undefined) {
-        throw new Error(`profile "${profileID}" not found`)
+      const accounts = latest.config.accounts
+      if (!Object.prototype.hasOwnProperty.call(accounts, accountID)) {
+        throw new Error(`account "${accountID}" not found`)
       }
-      if (config.config.default_profile === profileID) {
-        throw new Error(
-          `profile "${profileID}" is the current default_profile; switch the default with setDefault before deleting`,
-        )
+      const accountEntry = accounts[accountID]
+      if (accountEntry === undefined) {
+        throw new Error(`account "${accountID}" not found`)
       }
-      if (this.deps.activity.hasLiveRuntime(profileID) || this.deps.activity.hasLiveTurn(profileID)) {
-        throw new Error(`profile "${profileID}" has a live runtime or turn; deletion is blocked`)
+      if (
+        !this.isLegacyEscapeHatch(latest) &&
+        accountID === BUILTIN_LEGACY_NAME &&
+        accountEntry.home === builtinProfileHome(this.deps.paths)
+      ) {
+        const migration = this.ensureLegacyMigrationChecked()
+        if (migration.status === "fallback-legacy") {
+          throw new Error(`the built-in "${BUILTIN_LEGACY_NAME}" profile cannot be deleted`)
+        }
+      }
+      if (this.deps.activity.hasLiveTurn(accountID)) {
+        throw new Error(`account "${accountID}" has a live turn; deletion is blocked`)
       }
 
-      const home = profileEntry.home
-      const nextProfiles = { ...profiles }
-      delete nextProfiles[profileID]
+      const home = accountEntry.home
+      const nextAccounts = { ...accounts }
+      delete nextAccounts[accountID]
+      const remainingIDs = Object.keys(nextAccounts)
+      const wasDefault =
+        latest.config.default_account === accountID ||
+        (accountID === BUILTIN_LEGACY_NAME && latest.config.default_account === RESERVED_LEGACY_PROFILE_ID)
+
+      let newDefaultAccountID: string | undefined
+      const updates: Record<string, unknown> = { accounts: nextAccounts }
+      if (wasDefault) {
+        newDefaultAccountID = remainingIDs[0]
+        updates.default_account = newDefaultAccountID ?? ""
+      } else if (remainingIDs.length === 0) {
+        updates.default_account = ""
+      }
 
       await this.deps.writeUserConfig({
         directory: this.deps.paths.configDir,
-        updates: { profiles: nextProfiles },
+        updates,
         reason: "settings-save",
       })
 
-      // Dormant session bindings are cleared only after the profile has been
-      // deleted from the config.
-      const clearedSessions = await this.deps.sessionBindings.removeProfileBindings(profileID)
+      if (this.deps.disposeProfileStack !== undefined) {
+        try {
+          await this.deps.disposeProfileStack(accountID)
+        } catch (err) {
+          this.deps.onDiagnostic?.(
+            `failed to dispose runtime stack for deleted account "${accountID}": ` +
+              `${err instanceof Error ? err.message : String(err)}`,
+          )
+        }
+      }
 
-      const ownership = await inspectProfileOwnership(home, profileID)
+      // Clear bindings, email hash, and health bench only after config deletion.
+      // acp/session/* records are keyed by OpenCode session ID and stay untouched.
+      const clearedSessions = await this.deps.sessionBindings.removeProfileBindings(accountID)
+      await this.deps.emailHashStore?.remove(accountID)
+      await this.deps.healthStore?.removeBench(accountID)
+
+      const ownership = await inspectProfileOwnership(home, accountID)
       let homeStatus: "removed" | "retained" | "not-owned"
       if (ownership === "plugin" && options.deleteHome) {
-        homeStatus = (await removeProfileHome(home, profileID)) === "removed" ? "removed" : "retained"
+        homeStatus = (await removeProfileHome(home, accountID)) === "removed" ? "removed" : "retained"
       } else if (ownership === "plugin") {
         homeStatus = "retained"
       } else {
         homeStatus = "not-owned"
       }
 
-      return { deleted: true, clearedSessions, homeStatus }
-    })
-  }
-
-  async renameProfile(input: RenameProfileInput): Promise<RenameProfileResult> {
-    const { fromID: rawFromID, toID: rawToID } = input
-    const fromID = rawFromID.trim()
-    const toID = rawToID.trim()
-
-    return withPluginLock(this.lockTarget, async () => {
-      const config = this.readConfig()
-      const builtin = this.builtinName(config)
-      const resolvedFromID = this.resolveProfileID(fromID, config)
-      const isBuiltin = resolvedFromID === builtin
-
-      // Validate toID: regex + not reserved "default"
-      this.validateProfileId(toID)
-
-      // Verify fromID exists (built-in or named)
-      const fromExists = isBuiltin || Object.prototype.hasOwnProperty.call(config.config.profiles, resolvedFromID)
-      if (!fromExists) {
-        throw new Error(`profile "${resolvedFromID}" not found`)
+      return {
+        deleted: true,
+        clearedSessions,
+        homeStatus,
+        ...(newDefaultAccountID !== undefined ? { newDefaultAccountID } : {}),
       }
-
-      // No-op when renaming to the same ID
-      if (resolvedFromID === toID) {
-        const profile = await this.profileInfo(resolvedFromID, config)
-        return { profile, previousID: resolvedFromID, unchanged: true, updatedSessions: [] }
-      }
-
-      // Reject if toID collides with builtin or any named profile
-      if (toID === builtin) {
-        throw new Error(`profile "${builtin}" already exists`)
-      }
-      if (Object.prototype.hasOwnProperty.call(config.config.profiles, toID)) {
-        throw new Error(`profile "${toID}" already exists`)
-      }
-
-      // Reject if there is a live turn on fromID (built-in also checks "default")
-      const hasTurn =
-        this.deps.activity.hasLiveTurn(resolvedFromID) ||
-        (isBuiltin && this.deps.activity.hasLiveTurn(RESERVED_LEGACY_PROFILE_ID))
-      if (hasTurn) {
-        throw new Error(
-          `profile "${resolvedFromID}" has an active turn; wait for the turn to finish before renaming`,
-        )
-      }
-
-      // Dispose any idle runtime stacks before mutating config (built-in also
-      // disposes a stack still keyed under legacy "default").
-      if (this.deps.activity.hasLiveRuntime(resolvedFromID)) {
-        await this.deps.disposeProfileStack?.(resolvedFromID)
-      }
-      if (
-        isBuiltin &&
-        resolvedFromID !== RESERVED_LEGACY_PROFILE_ID &&
-        this.deps.activity.hasLiveRuntime(RESERVED_LEGACY_PROFILE_ID)
-      ) {
-        await this.deps.disposeProfileStack?.(RESERVED_LEGACY_PROFILE_ID)
-      }
-
-      let updatedSessions: string[] = []
-      let nextProfiles: Record<string, { home: string }> = { ...config.config.profiles }
-      let nextDefaultProfile = config.config.default_profile
-
-      if (isBuiltin) {
-        // Built-in rename: write builtin_profile_name: toID and keep any
-        // plugin-owned built-in v2 owner marker aligned with rollback on failure.
-        const updates: Record<string, unknown> = { builtin_profile_name: toID }
-        if (config.config.default_profile === resolvedFromID || config.config.default_profile === RESERVED_LEGACY_PROFILE_ID) {
-          updates.default_profile = toID
-          nextDefaultProfile = toID
-        }
-        const builtinHome = builtinProfileHome(this.deps.paths)
-        const builtinOwnership = await inspectProfileOwnership(builtinHome, resolvedFromID)
-        const updateMarker = this.deps.updateOwnerMarker ?? updateOwnerMarkerProfileId
-        if (builtinOwnership === "plugin") {
-          updateMarker(builtinHome, resolvedFromID, toID)
-        }
-        try {
-          await this.deps.writeUserConfig({
-            directory: this.deps.paths.configDir,
-            updates,
-            reason: "settings-save",
-          })
-        } catch (err) {
-          if (builtinOwnership === "plugin") {
-            try {
-              updateMarker(builtinHome, toID, resolvedFromID)
-            } catch (rollbackErr) {
-              this.deps.onDiagnostic?.(
-                `failed to roll back owner marker for "${resolvedFromID}" after rename config write failure: ` +
-                  `${rollbackErr instanceof Error ? rollbackErr.message : String(rollbackErr)}`,
-              )
-            }
-          }
-          throw err
-        }
-      } else {
-        // Named profile rename: copy home under toID, delete fromID, same home path
-        const profileEntry = config.config.profiles[resolvedFromID]
-        if (profileEntry === undefined) {
-          throw new Error(`profile "${resolvedFromID}" not found`)
-        }
-        const home = profileEntry.home
-        const ownership = await inspectProfileOwnership(home, resolvedFromID)
-        const rebuilt: Record<string, { home: string }> = {}
-        for (const [id, entry] of Object.entries(config.config.profiles)) {
-          if (id === resolvedFromID) {
-            rebuilt[toID] = entry
-          } else {
-            rebuilt[id] = entry
-          }
-        }
-        nextProfiles = rebuilt
-        const updates: Record<string, unknown> = { profiles: rebuilt }
-        if (config.config.default_profile === resolvedFromID) {
-          updates.default_profile = toID
-          nextDefaultProfile = toID
-        }
-
-        // Update owner marker before writing config so a marker failure never
-        // leaves config renamed; roll back the marker if the config write fails.
-        const updateMarker = this.deps.updateOwnerMarker ?? updateOwnerMarkerProfileId
-        if (ownership === "plugin") {
-          updateMarker(home, resolvedFromID, toID)
-        }
-        try {
-          await this.deps.writeUserConfig({
-            directory: this.deps.paths.configDir,
-            updates,
-            reason: "settings-save",
-          })
-        } catch (err) {
-          if (ownership === "plugin") {
-            try {
-              updateMarker(home, toID, resolvedFromID)
-            } catch (rollbackErr) {
-              this.deps.onDiagnostic?.(
-                `failed to roll back owner marker for "${resolvedFromID}" after rename config write failure: ` +
-                  `${rollbackErr instanceof Error ? rollbackErr.message : String(rollbackErr)}`,
-              )
-            }
-          }
-          throw err
-        }
-      }
-
-      // Migrate session bindings and health benches (built-in also migrates legacy "default")
-      const extraFromAliases = isBuiltin ? [RESERVED_LEGACY_PROFILE_ID] : undefined
-      updatedSessions = await this.deps.sessionBindings.renameProfileBindings(
-        resolvedFromID,
-        toID,
-        extraFromAliases,
-      )
-      await this.deps.healthStore?.renameBench(resolvedFromID, toID, extraFromAliases)
-
-      // Return the updated profile info reflecting the renamed config
-      const updatedConfig: LoadedConfig = {
-        ...config,
-        config: {
-          ...config.config,
-          builtin_profile_name: isBuiltin ? toID : config.config.builtin_profile_name,
-          default_profile: nextDefaultProfile,
-          profiles: isBuiltin ? config.config.profiles : nextProfiles,
-        },
-      }
-      const profile = await this.profileInfo(toID, updatedConfig)
-      return { profile, previousID: resolvedFromID, unchanged: false, updatedSessions }
     })
   }
 }

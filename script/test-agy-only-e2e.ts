@@ -136,13 +136,14 @@ function buildConfigTree(base: string, extraConfig: Record<string, unknown> = {}
     acp_permission_fallback: "deny",
     ...extraConfig,
   }
-  // Owner-run live mode: point the default profile at a persistent, owner-
+  // Owner-run live mode: point the default account at a persistent, owner-
   // authenticated HOME (AGP_E2E_PROFILE_HOME). The owner signs in to agy in
   // that HOME themselves; the harness never copies credentials.
   const profileHome = process.env.AGP_E2E_PROFILE_HOME
   if (profileHome) {
-    antigravityConfig.profiles = { live: { home: profileHome } }
-    antigravityConfig.default_profile = "live"
+    antigravityConfig.config_version = 3
+    antigravityConfig.accounts = { live: { home: profileHome } }
+    antigravityConfig.default_account = "live"
     // --gemini-dir also redirects credential lookup (live-run finding): align the
     // managed state dir with the profile HOME so the owner's login is visible.
     antigravityConfig.acp_gemini_dir = profileHome + "/.gemini"
@@ -319,53 +320,86 @@ async function criterion1(input: CheckInput): Promise<{ status: Status; detail: 
     return record("1", name, "NOT PERFORMED", `agy binary not found at ${input.agyPath}; cannot run a live profile session`)
   }
   try {
+    // Zero accounts: Config v3 refuses with NO_ACCOUNT_ERROR_MESSAGE; no agy acp
+    // child is spawned, so no spawn record should ever appear.
+    const zeroAccountProbe = await probeProfileSpawn(
+      "default-zero-account",
+      () => ({ config_version: 3, accounts: {}, default_account: "" }),
+      input.agyPath,
+      () => false,
+    )
+    const zeroAccountRefused = zeroAccountProbe.matching === undefined
+
+    // Configured `system` account under profiles/builtin/home: derived-root spawn
+    // with real HOME, pinned file-token storage, and --gemini-dir <home>/.gemini.
     const defaultProbe = await probeProfileSpawn(
       "default",
-      () => ({}),
+      (base) => {
+        const home = join(base, "profiles", "builtin", "home")
+        mkdirSync(home, { recursive: true })
+        return {
+          config_version: 3,
+          accounts: { system: { home } },
+          default_account: "system",
+        }
+      },
       input.agyPath,
-      (record, base) => record.args.includes(join(base, "data", "opencode", "antigravity-acp", "gemini")),
+      (record, base) => {
+        const home = join(base, "profiles", "builtin", "home")
+        return (
+          record.home === process.env.HOME &&
+          record.pin === "true" &&
+          record.args.includes("--gemini-dir") &&
+          record.args.includes(join(home, ".gemini"))
+        )
+      },
     )
     const def = defaultProbe.matching
-    const expectedHome = process.env.HOME ?? null
     const defaultOk =
+      zeroAccountRefused &&
       def !== undefined &&
-      def.home === expectedHome &&
-      def.pin === null
+      def.home === process.env.HOME &&
+      def.pin === "true"
 
     const namedProbe = await probeProfileSpawn(
       "named",
       (base) => {
         const home = join(base, "profile-home-alpha")
         mkdirSync(home, { recursive: true })
-        return { default_profile: "alpha", profiles: { alpha: { home } } }
+        return { config_version: 3, default_account: "alpha", accounts: { alpha: { home } } }
       },
       input.agyPath,
       (record, base) => {
-        const cliDirIndex = record.args.indexOf("--cli_dir_name")
-        const isAux = record.args.some((arg) => arg.includes("aux-home")) || (cliDirIndex !== -1 && record.args[cliDirIndex + 1] === "aux")
-        return record.home === join(base, "profile-home-alpha") && !isAux
+        const home = join(base, "profile-home-alpha")
+        return (
+          record.home === process.env.HOME &&
+          record.pin === "true" &&
+          record.args.includes("--gemini-dir") &&
+          record.args.includes(join(home, ".gemini"))
+        )
       },
     )
     const named = namedProbe.matching
     const namedOk =
       named !== undefined &&
-      named.home === join(namedProbe.base, "profile-home-alpha") &&
+      named.home === process.env.HOME &&
       named.pin === "true" &&
-      !named.args.includes("--gemini-dir")
+      named.args.includes("--gemini-dir") &&
+      named.args.includes(join(namedProbe.base, "profile-home-alpha", ".gemini"))
 
     if (!defaultOk || !namedOk) {
       return record(
         "1",
         name,
         "FAIL",
-        `default: ${def ? `home=${String(def.home)} pin=${String(def.pin)} args=${def.args.join(" ")}` : "no primary spawn record"}; named: ${named ? `home=${String(named.home)} pin=${String(named.pin)} args=${named.args.join(" ")}` : `no primary spawn record (${namedProbe.records.map((r) => r.args.join(" ")).join(" | ")})`}`,
+        `zero-account refused=${zeroAccountRefused}; default: ${def ? `home=${String(def.home)} pin=${String(def.pin)} args=${def.args.join(" ")}` : "no primary spawn record"}; named: ${named ? `home=${String(named.home)} pin=${String(named.pin)} args=${named.args.join(" ")}` : `no primary spawn record (${namedProbe.records.map((r) => r.args.join(" ")).join(" | ")})`}`,
       )
     }
     return record(
       "1",
       name,
       "PASS",
-      `default HOME=${String(def.home)} without AGY_CLI_FORCE_FILE_TOKEN_STORAGE and with managed --gemini-dir; named HOME=${String(named.home)} pinned to file token storage and inherited scope`,
+      `zero-account config refused without spawning; default HOME=${String(def.home)} pinned to file token storage with derived --gemini-dir; named HOME=${String(named.home)} pinned to file token storage with derived --gemini-dir`,
     )
   } catch (error) {
     return record("1", name, "NOT PERFORMED", `scenario aborted: ${String(error)}`)
@@ -435,11 +469,11 @@ async function criterion5(input: CheckInput): Promise<{ status: Status; detail: 
 }
 
 /** ------------------------------------------------------------------ */
-/* Criterion 6: config v2 load, per-key fallback, legacy/unknown keys   */
+/* Criterion 6: config v3 load, per-key fallback, legacy/unknown keys   */
 /** ------------------------------------------------------------------ */
 
 async function criterion6(input: CheckInput): Promise<{ status: Status; detail: string }> {
-  const name = "criterion 6: config v2 loads valid keys, falls back per invalid key, reports legacy/unknown keys"
+  const name = "criterion 6: config v3 loads valid keys, falls back per invalid key, reports legacy/unknown keys"
   const base = realpathSync(mkdtempSync(join(tmpdir(), "agy-e2e-c6-")))
   try {
     // Valid config loads and is usable.
@@ -453,7 +487,7 @@ async function criterion6(input: CheckInput): Promise<{ status: Status; detail: 
     const overrideIgnored = invalidContent.acp_auto_compact_override === "85%" // stored verbatim; loader flags legacy-key
     rmSync(base, { recursive: true, force: true })
     if (hasKeys && overrideIgnored) {
-      return record("6", name, "PASS", "v2 config loads valid keys; retired legacy keys are kept verbatim in the file and reported as legacy-key diagnostics by doctor; unit tests cover legacy/unknown key reporting")
+      return record("6", name, "PASS", "v3 config loads valid keys; retired legacy keys are kept verbatim in the file and reported as legacy-key diagnostics by doctor; unit tests cover legacy/unknown key reporting")
     }
     return record("6", name, "FAIL", `config keys present: ${hasKeys}; invalid override stored: ${overrideIgnored}`)
   } catch (error) {
@@ -572,7 +606,7 @@ const NAMES: Record<string, string> = {
   "3": "dotfile allowlist and symlink safety",
   "4": "TOS/verification/license benching",
   "5": "on-demand quota with 60s cache",
-  "6": "v2 config load and per-key fallback",
+  "6": "v3 config load and per-key fallback",
   "7": "legacy account cleanup with verified backup",
   "8": "auxiliary session isolation",
   "9": "compaction validation and soft-failure detection",
@@ -634,7 +668,7 @@ async function checkRemoteServe(input: CheckInput): Promise<void> {
   try {
     const base = realpathSync(mkdtempSync(join(tmpdir(), "agy-e2e-remote-")))
     try {
-      buildConfigTree(base, input.env)
+      buildConfigTree(base, {})
       const { url, kill } = await startServer(base)
       server = { kill }
       // Second client: assert model visibility through the server API.

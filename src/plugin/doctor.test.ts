@@ -1,5 +1,4 @@
 // Purpose: Unit tests for collectDoctorReport and listLegacyArtifacts: artifacts, diagnostics, and probe reporting.
-// Key Components: listLegacyArtifacts and collectDoctorReport suites over temp-dir inputs with mocked probes.
 // Data & Logic Flow: Vitest suites build temp-dir inputs with mocked probeAgy/session bindings/health store/host, call collectDoctorReport, and assert report fields (agy, acp, activeProfile, benches, config, migrationBackups, legacyArtifacts, staleSessionMappings, incidents) and that no files are written during collection.
 // Key Components: collectDoctorReport, listLegacyArtifacts, baseInput, makeSessionBindings, makeHealthStore, baseProbeAgy
 
@@ -124,8 +123,9 @@ describe("collectDoctorReport coverage", () => {
   it("covers every Section 5.3 item and labels agy state as server-host state", async () => {
     const home = makeRoot()
     const directory = makeRoot()
+    const systemHome = join(home, "profiles", "system", "home")
     const input = baseInput(home, directory, {
-      sessionBindings: { s1: "missing-profile", s2: "default" },
+      sessionBindings: { s1: "missing-profile", s2: "system" },
       healthStore: {
         benched: { kind: "tos_disabled", message: "Terms of service not accepted", appealUrl: "https://example.com/appeal" },
       },
@@ -133,10 +133,14 @@ describe("collectDoctorReport coverage", () => {
     const configDir = input.paths.configDir
     mkdirSync(configDir, { recursive: true })
     writeJson(join(configDir, "antigravity.json"), {
+      config_version: 3,
       debug: true,
-      default_profile: "default",
+      default_account: "system",
       acp_tool_narration: "full",
-      profiles: { benched: { home: join(home, "profiles", "benched", "home") } },
+      accounts: {
+        system: { home: systemHome },
+        benched: { home: join(home, "profiles", "benched", "home") },
+      },
     })
     mkdirSync(input.paths.backupsDir, { recursive: true })
     writeJson(join(input.paths.backupsDir, "antigravity-accounts-2026-01-01T00-00-00-000Z.bak"), {})
@@ -152,7 +156,7 @@ describe("collectDoctorReport coverage", () => {
       error: undefined,
     })
     expect(report.acp).toEqual({ available: true, capabilities: ["tools", "mcp"], error: undefined })
-    expect(report.activeProfile).toEqual({ id: "system", home: home, ownership: "builtin" })
+    expect(report.activeProfile).toEqual({ id: "system", home: systemHome, ownership: "user" })
     expect(report.benches).toEqual([
       { profileID: "benched", record: { kind: "tos_disabled", message: "Terms of service not accepted", appealUrl: "https://example.com/appeal", recordedAt: "2026-12-20T00:00:00Z" } },
     ])
@@ -177,8 +181,9 @@ describe("collectDoctorReport coverage", () => {
     const configDir = join(home, ".config", "opencode")
     mkdirSync(configDir, { recursive: true })
     writeJson(join(configDir, "antigravity.json"), {
-      default_profile: "work",
-      profiles: { work: { home: join(home, "profiles", "work", "home") } },
+      config_version: 3,
+      default_account: "work",
+      accounts: { work: { home: join(home, "profiles", "work", "home") } },
     })
 
     const report = await collectDoctorReport(baseInput(home, directory))
@@ -188,6 +193,26 @@ describe("collectDoctorReport coverage", () => {
       home: join(home, "profiles", "work", "home"),
       ownership: "user",
     })
+  })
+
+  it("reports activeProfile undefined and no phantom hooks when zero accounts exist", async () => {
+    const home = makeRoot()
+    const directory = makeRoot()
+    const configDir = join(home, ".config", "opencode")
+    mkdirSync(configDir, { recursive: true })
+    writeJson(join(configDir, "antigravity.json"), {
+      config_version: 3,
+      default_account: "",
+      accounts: {},
+    })
+
+    const report = await collectDoctorReport(
+      baseInput(home, directory, { sessionBindings: { s1: "old-account" } }),
+    )
+
+    expect(report.activeProfile).toBeUndefined()
+    expect(report.deid.hooks).toEqual([])
+    expect(report.staleSessionMappings).toEqual([{ sessionID: "s1", profileID: "old-account" }])
   })
 
   it("reports legacy acp_auto_compact_override as a legacy-key diagnostic without failing load", async () => {
@@ -218,15 +243,15 @@ describe("collectDoctorReport coverage", () => {
     mkdirSync(configDir, { recursive: true })
     mkdirSync(projectDir, { recursive: true })
     writeJson(join(configDir, "antigravity.json"), {})
-    writeJson(join(projectDir, "antigravity.json"), { profiles: { x: { home: "/" } }, google_search: true })
+    writeJson(join(projectDir, "antigravity.json"), { accounts: { x: { home: "/" } }, google_search: true })
 
     const report = await collectDoctorReport(baseInput(home, directory))
 
     expect(report.config.usable).toBe(true)
     const codes = report.config.diagnostics.map((d) => `${d.code}:${d.key ?? "-"}`)
-    expect(codes).toContain("user-only-ignored:profiles")
+    expect(codes).toContain("user-only-ignored:accounts")
     expect(codes).toContain("legacy-key:google_search")
-    expect(report.config.provenance.profiles).toBe("default")
+    expect(report.config.provenance.accounts).toBe("default")
   })
 
   it("detects native tool-part mode when the host exposes the tool-part API", async () => {
@@ -468,6 +493,13 @@ describe("collectDoctorReport deid", () => {
     process.env.XDG_DATA_HOME = xdgRoot
 
     const input = baseInput(home, directory)
+    const configDir = input.paths.configDir
+    mkdirSync(configDir, { recursive: true })
+    writeJson(join(configDir, "antigravity.json"), {
+      config_version: 3,
+      default_account: "system",
+      accounts: { system: { home: builtinProfileHome(input.paths) } },
+    })
     const report = await collectDoctorReport(input)
 
     expect(report.deid).toMatchObject({
@@ -500,11 +532,12 @@ describe("collectDoctorReport deid", () => {
     writeFileSync(
       join(configDir, "antigravity.json"),
       JSON.stringify({
+        config_version: 3,
         acp_deid_integration: true,
         acp_deid_mode: "partial",
         acp_mcp_scope: "custom",
         acp_gemini_dir: geminiRoot,
-        profiles: { work: { home: join(home, "profiles", "work") } },
+        accounts: { work: { home: join(home, "profiles", "work") } },
       }),
       "utf-8",
     )
@@ -550,16 +583,22 @@ describe("collectDoctorReport deid", () => {
     process.env.DEID_VAULT_PATH = join(home, "no-vault-here.json")
     process.env.XDG_DATA_HOME = xdgRoot
 
+    const input = baseInput(home, directory)
     const configDir = join(home, ".config", "opencode")
     mkdirSync(configDir, { recursive: true })
     writeFileSync(
       join(configDir, "antigravity.json"),
-      JSON.stringify({ acp_deid_mode: "strict" }),
+      JSON.stringify({
+        config_version: 3,
+        acp_deid_mode: "strict",
+        default_account: "system",
+        accounts: { system: { home: builtinProfileHome(input.paths) } },
+      }),
       "utf-8",
     )
 
     // A rejection here is a throw: the test fails if collection throws.
-    const report = await collectDoctorReport(baseInput(home, directory))
+    const report = await collectDoctorReport(input)
 
     expect(report.deid).toMatchObject({
       integration: true,
@@ -616,15 +655,21 @@ describe("collectDoctorReport deid", () => {
     const xdgRoot = makeRoot()
     process.env.XDG_DATA_HOME = xdgRoot
 
+    const input = baseInput(home, directory)
     const configDir = join(home, ".config", "opencode")
     mkdirSync(configDir, { recursive: true })
     writeFileSync(
       join(configDir, "antigravity.json"),
-      JSON.stringify({ acp_deid_mode: "strict" }),
+      JSON.stringify({
+        config_version: 3,
+        acp_deid_mode: "strict",
+        default_account: "system",
+        accounts: { system: { home: builtinProfileHome(input.paths) } },
+      }),
       "utf-8",
     )
 
-    const report = await collectDoctorReport(baseInput(home, directory))
+    const report = await collectDoctorReport(input)
 
     expect(report.deid).toMatchObject({
       integration: true,
@@ -806,17 +851,22 @@ describe("collectDoctorReport deid", () => {
     process.env.DEID_VAULT_PATH = vaultFile
     process.env.XDG_DATA_HOME = makeRoot()
 
+    const input = baseInput(home, directory)
     const namedHome = join(home, "profiles", "work", "home")
     const configDir = join(home, ".config", "opencode")
     mkdirSync(configDir, { recursive: true })
     writeJson(join(configDir, "antigravity.json"), {
+      config_version: 3,
       acp_deid_integration: true,
       acp_deid_mode: "partial",
       acp_mcp_scope: "managed",
-      profiles: { work: { home: namedHome } },
+      default_account: "system",
+      accounts: {
+        system: { home: builtinProfileHome(input.paths) },
+        work: { home: namedHome },
+      },
     })
 
-    const input = baseInput(home, directory)
     const report = await collectDoctorReport(input)
 
     expect(report.deid.diagnostics).toEqual([])
@@ -833,9 +883,17 @@ describe("collectDoctorReport deid", () => {
     writeFileSync(vaultFile, JSON.stringify({ version: 1, values: [] }), "utf-8")
     process.env.DEID_VAULT_PATH = vaultFile
     process.env.XDG_DATA_HOME = makeRoot()
+    const input = baseInput(home, directory)
+    const configDir = input.paths.configDir
+    mkdirSync(configDir, { recursive: true })
+    writeJson(join(configDir, "antigravity.json"), {
+      config_version: 3,
+      default_account: "system",
+      accounts: { system: { home: builtinProfileHome(input.paths) } },
+    })
     mkdirSync(managedGeminiDir(), { recursive: true })
 
-    const report = await collectDoctorReport(baseInput(home, directory))
+    const report = await collectDoctorReport(input)
 
     expect(report.deid.diagnostics).toEqual([])
     expect(report.deid.hooks[0]!.geminiRoot).toBe(managedGeminiDir())

@@ -31,6 +31,7 @@ function makeDeps(overrides: {
   getProfile?: (profileID: string) => Promise<ProfileInfo>
   now?: () => number
   statusCacheTtlMs?: number
+  onEmailObserved?: (accountID: string, email: string) => void | Promise<void>
 } = {}): { deps: Parameters<typeof createAgyAuthService>[0]; runCalls: Array<{ command: string; args: string[]; env: NodeJS.ProcessEnv }> } {
   const runCalls: Array<{ command: string; args: string[]; env: NodeJS.ProcessEnv }> = []
   const defaultRun: Parameters<typeof createAgyAuthService>[0]["run"] = async (input: CommandRunInput): Promise<CommandResult> => {
@@ -46,6 +47,7 @@ function makeDeps(overrides: {
     agyPath: "agy",
     ...(overrides.now ? { now: overrides.now } : {}),
     ...(overrides.statusCacheTtlMs !== undefined ? { statusCacheTtlMs: overrides.statusCacheTtlMs } : {}),
+    ...(overrides.onEmailObserved ? { onEmailObserved: overrides.onEmailObserved } : {}),
   }
   return { deps, runCalls }
 }
@@ -208,6 +210,114 @@ describe("AgyAuthService.status", () => {
     service.invalidate()
     expect((await service.status("alpha")).accountEmail).toBe("user5@example.com")
     expect(runCalls).toHaveLength(5)
+  })
+
+  it("invokes onEmailObserved when status parses an email on a signed-in result and skips cache hits", async () => {
+    const home = makeRoot()
+    const observed: Array<[string, string]> = []
+    const run = vi.fn(async (): Promise<CommandResult> => ({
+      code: 0,
+      stdout: "Signed in as observed@example.com (Google OAuth).",
+      stderr: "",
+    }))
+    const { deps } = makeDeps({
+      getProfile: async () => profile(home),
+      run,
+      onEmailObserved: (accountID, email) => {
+        observed.push([accountID, email])
+      },
+    })
+    const service = createAgyAuthService(deps)
+
+    expect(await service.status("alpha")).toEqual({
+      signedIn: true,
+      message: "signed in",
+      accountEmail: "observed@example.com",
+    })
+    expect(observed).toEqual([["alpha", "observed@example.com"]])
+
+    // Cache hit should not re-invoke onEmailObserved.
+    await service.status("alpha")
+    expect(observed).toHaveLength(1)
+
+    // Forced refresh parses again and invokes onEmailObserved.
+    await service.status("alpha", { force: true })
+    expect(observed).toHaveLength(2)
+  })
+
+  it("does not invoke onEmailObserved when signed out or email is unreadable", async () => {
+    const home = makeRoot()
+    const observed: Array<[string, string]> = []
+    const onEmailObserved = (accountID: string, email: string) => {
+      observed.push([accountID, email])
+    }
+    const signedOut = createAgyAuthService(
+      makeDeps({
+        getProfile: async () => profile(home),
+        run: async () => ({ code: 1, stdout: "Signed in as out@example.com", stderr: "" }),
+        onEmailObserved,
+      }).deps,
+    )
+    const unreadable = createAgyAuthService(
+      makeDeps({
+        getProfile: async () => profile(home),
+        run: async () => ({ code: 0, stdout: "authenticated ok", stderr: "" }),
+        onEmailObserved,
+      }).deps,
+    )
+
+    await signedOut.status("alpha")
+    await unreadable.status("alpha")
+    expect(observed).toEqual([])
+  })
+
+  it("swallows synchronous throws and async rejections from onEmailObserved without failing status or logging email", async () => {
+    const home = makeRoot()
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => undefined)
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => undefined)
+    try {
+      const run = vi.fn(async (): Promise<CommandResult> => ({
+        code: 0,
+        stdout: "Signed in as resilient@example.com (Google OAuth).",
+        stderr: "",
+      }))
+      const syncThrow = createAgyAuthService(
+        makeDeps({
+          getProfile: async () => profile(home),
+          run,
+          onEmailObserved: () => {
+            throw new Error("sync boom")
+          },
+        }).deps,
+      )
+      const asyncReject = createAgyAuthService(
+        makeDeps({
+          getProfile: async () => profile(home),
+          run,
+          onEmailObserved: async () => {
+            throw new Error("async boom")
+          },
+        }).deps,
+      )
+
+      await expect(syncThrow.status("alpha")).resolves.toEqual({
+        signedIn: true,
+        message: "signed in",
+        accountEmail: "resilient@example.com",
+      })
+      await expect(asyncReject.status("alpha")).resolves.toEqual({
+        signedIn: true,
+        message: "signed in",
+        accountEmail: "resilient@example.com",
+      })
+      for (const spy of [warnSpy, errorSpy]) {
+        const flattened = spy.mock.calls.flat().map(String).join(" ")
+        expect(flattened).not.toContain("resilient@example.com")
+      }
+    } finally {
+      warnSpy.mockRestore()
+      errorSpy.mockRestore()
+    }
   })
 })
 

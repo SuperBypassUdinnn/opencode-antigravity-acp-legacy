@@ -60,23 +60,24 @@ including the `gemini-helium-*` family, and retains the orchestrator models
 compactionPlan)` advertises `plan.advertisedWindow` from ACP-owned base context
 windows.
 
-## Configuration schema v2
+## Configuration schema v3
 
 All settings live in `antigravity.json` (user or project config). Precedence:
-schema defaults, user config, project config. `profiles`, `default_profile`,
-`builtin_profile_name`, and `max_profiles` are user-config only; present in a
-project config they are ignored with a doctor diagnostic while other valid
-project keys still apply.
+schema defaults, user config, project config. `accounts` and `default_account`
+are user-config only; present in a project config they are ignored with a doctor
+diagnostic while other valid project keys still apply. There is no saved-account
+cap; `acp_max_concurrent_children` bounds concurrent `agy acp` children instead.
+
+Retired keys: `max_profiles`, `builtin_profile_name`, `acp_footer_show_profile`,
+and `acp_auto_compact_override` (reported as legacy-key diagnostics on load,
+dropped on save/migrate).
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
-| `config_version` | number | `2` | Config format version. |
-| `profiles` | object | `{}` | Named profile map; user-config only. |
-| `default_profile` | string | `"system"` | Profile for new or unmapped sessions (legacy `"default"` resolves to the built-in profile); user-config only. |
-| `builtin_profile_name` | string | `"system"` | Display ID for the built-in profile (`"default"` stays reserved as a legacy alias); user-config only. |
-| `max_profiles` | integer 1-10 | `5` | Upper bound on named profiles; user-config only. |
+| `config_version` | number | `3` | Config format version. Literal 3; v2 inputs are projected in memory on load and migrated explicitly with backup. |
+| `accounts` | object | `{}` | Named account map of opaque account id to { home: string }; user-config only. |
+| `default_account` | string | `""` | Account id for new or unmapped sessions; empty when zero accounts exist; user-config only. |
 | `acp_aux_requests` | `"agy" \| "skip"` | `"agy"` | Auxiliary request handling. |
-| `acp_auto_compact_override` | string | `"85%"` | `50%`-`95%` or >=128K tokens; validated against model window. |
 | `agy_path` | string | `"agy"` | agy binary path. |
 | `acp_min_version` | string | `"1.5.22"` | Minimum accepted agy version. |
 | `acp_sandbox` | boolean | `false` | Run with `--sandbox`. |

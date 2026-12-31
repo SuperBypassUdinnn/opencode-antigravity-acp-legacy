@@ -18,7 +18,7 @@ lines.push("setting registry (`src/plugin/config/registry.ts`) is the single sou
 lines.push("this table, the Zod schema, the defaults, and `assets/antigravity.schema.json`.");
 lines.push("");
 lines.push("Precedence (lowest to highest): schema defaults, user config, project config.");
-lines.push("`profiles`, `default_profile`, and `max_profiles` are user-config only: if present");
+lines.push("`accounts`, `default_account`, and `acp_home_mirror` are user-config only: if present");
 lines.push("in a project config they are ignored and reported by doctor. Other valid project");
 lines.push("keys still apply, and project configs are never auto-written by the plugin.");
 lines.push("");
@@ -34,11 +34,12 @@ for (const def of SETTINGS) {
 }
 lines.push("");
 lines.push("## Obsolete keys");
-lines.push("Every native key removed in v2 is obsolete: account rotation and selection,");
-lines.push("quota thresholds, signature cache, retries, thinking and recovery, payload");
-lines.push("sanitization, native envelopes, automatic updates, and custom log directories.");
-lines.push("They are not silently written back on ordinary v2 saves and are not advertised");
-lines.push("in this table.");
+lines.push("Every native key removed in v2 and every profile-era key retired in v3");
+lines.push("(account rotation and selection, quota thresholds, signature cache, retries,");
+lines.push("thinking and recovery, payload sanitization, native envelopes, automatic");
+lines.push("updates, custom log directories, profile cap, built-in slot name, and the");
+lines.push("separate footer profile toggle) is obsolete. They are not silently written");
+lines.push("back on ordinary v3 saves and are not advertised in this table.");
 lines.push("");
 writeFileSync(outputPath, lines.join("\n") + "\n");
 

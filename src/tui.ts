@@ -1,6 +1,6 @@
-// Purpose: /antigravity (alias /ag) TUI plugin registering dashboard/picker commands, reactive footer badges, pre-Turn-1 pending profile binding, fork /auth and /models hooks, and stock session.created fallback.
-// Data & Logic Flow: AntigravityTuiPlugin.setup builds a shared pending-profile store and BadgeSnapshot signal, binds footer slot claims guarded by active route and ACP provider, wires experimental.providerUi when available (falling back to ctx.data.on("session.created")), and dispatches dashboard/picker flows in src/tui/panels.ts.
-// Key Components: AntigravityTuiPlugin, BadgeSnapshot, FooterDisplayPrefs, FooterQuotaBucket, FooterQuotaSnapshot, selectFooterQuotaGroup, formatFooterQuota, formatProfileBadge, resolveBadgeColor, formatAuthEntryStatus, shouldRenderBadgeSlot
+// Purpose: /antigravity (alias /ag) TUI plugin registering dashboard/picker commands, email-first reactive footer badges, zero-account empty state and filterModel hiding, pre-Turn-1 pending account binding, fork /auth and /models hooks, and stock session.created fallback.
+// Data & Logic Flow: AntigravityTuiPlugin.setup builds a shared pending-account store and BadgeSnapshot signal, binds footer slot claims guarded by active route and ACP provider, wires experimental.providerUi when available (falling back to ctx.data.on("session.created")), and dispatches dashboard/picker flows in src/tui/panels.ts.
+// Key Components: AntigravityTuiPlugin, BadgeSnapshot, FooterDisplayPrefs, FooterQuotaBucket, FooterQuotaSnapshot, selectFooterQuotaGroup, formatFooterQuota, formatAccountFooterLabel, formatProfileBadge, resolveBadgeColor, formatAuthEntryStatus, shouldRenderBadgeSlot
 
 import type { Plugin } from "@opencode/plugin/tui"
 import type { RpcClient } from "@opencode/client"
@@ -8,9 +8,10 @@ import type { JSX } from "@opentui/solid"
 import { createComponent, createMemo, createSignal, Show } from "solid-js"
 import { AntigravityDashboardRpc } from "./plugin/dashboard-rpc"
 import {
+  formatAccountShortID,
+  showAccounts,
   showDashboard,
-  showProfiles,
-  showQuickProfilePicker,
+  showQuickAccountPicker,
   showQuota,
   type DashboardContext,
   type FooterQuotaBucket,
@@ -20,18 +21,7 @@ import {
 export type { FooterQuotaBucket, FooterQuotaSnapshot }
 
 /**
- * `/antigravity` (alias `/ag`) TUI plugin: the agy-only profile dashboard.
- *
- * Plugin id is `opencode-antigravity-acp`. Registers:
- * - `/antigravity` (alias `/ag`, launches dashboard immediately from autocomplete)
- * - `/ag-profile` (alias `/antigravity-profile`)
- * - route-guarded `home.footer.status` and `prompt.footer.status` badges
- *   visible only when `antigravity-acp` is the active model provider
- * - fork `ctx.experimental.providerUi` registration (`/auth`, `/models`, and
- *   deterministic pre-Turn-1 `onSessionCreated` binding) via structural
- *   feature detection so the plugin compiles against older `@opencode/plugin`
- *   definitions without casts
- * - stock OpenCode fallback via `ctx.data.on("session.created")`
+ * `/antigravity` (alias `/ag`) TUI plugin: the agy-only account dashboard (Config v3).
  *
  * `accountEmail` stays strictly in memory for TUI display and is never logged
  * or persisted.
@@ -48,13 +38,11 @@ export const QUOTA_WARN_PERCENT = 25
 export const QUOTA_ERROR_PERCENT = 10
 
 export interface FooterDisplayPrefs {
-  readonly showProfile: boolean
   readonly showEmail: boolean
   readonly showQuota: boolean
 }
 
 export const DEFAULT_FOOTER_DISPLAY_PREFS: FooterDisplayPrefs = {
-  showProfile: true,
   showEmail: true,
   showQuota: true,
 }
@@ -65,7 +53,8 @@ export interface FormattedFooterQuota {
 }
 
 export interface BadgeSnapshot {
-  readonly profileID: string
+  readonly accountCount: number
+  readonly accountID?: string
   readonly accountEmail?: string
   readonly pending: boolean
   readonly signedIn: boolean
@@ -120,6 +109,23 @@ interface ExperimentalProviderUi {
 
 interface PendingProfileStore {
   pendingProfileID?: string
+}
+
+/** Formats the footer account label: full email at >= 96 cols, local-part
+ * before "@" at < 96 cols (falling back to full email when empty), or short
+ * UUID / legacy slug when no email is available. */
+export function formatAccountFooterLabel(input: {
+  accountID: string
+  accountEmail?: string
+  width: number
+}): string {
+  const email = input.accountEmail
+  if (email !== undefined && email !== "" && email.includes("@")) {
+    if (input.width >= BADGE_EMAIL_MIN_WIDTH) return email
+    const localPart = email.slice(0, email.indexOf("@"))
+    return localPart !== "" ? localPart : email
+  }
+  return formatAccountShortID(input.accountID)
 }
 
 /** Selects quota buckets matching the active model group, falling back to
@@ -185,43 +191,29 @@ export function formatFooterQuota(
   return { text: parts.join(" · "), tone }
 }
 
-/** Formats the active/pending profile badge text and semantic tone. Omits
- * `accountEmail` below 96 columns so surrounding footer controls never clip. */
+/** Formats the active/pending account badge text and semantic tone. */
 export function formatProfileBadge(
   snapshot: BadgeSnapshot,
   width: number,
   prefs: FooterDisplayPrefs = DEFAULT_FOOTER_DISPLAY_PREFS,
 ): FormattedProfileBadge | undefined {
-  const showEmail =
-    prefs.showEmail &&
-    width >= BADGE_EMAIL_MIN_WIDTH &&
-    snapshot.accountEmail !== undefined &&
-    snapshot.accountEmail !== ""
-  if (!prefs.showProfile && !showEmail) return undefined
+  if (!prefs.showEmail) return undefined
+  if (snapshot.accountCount === 0 || snapshot.accountID === undefined) {
+    return { text: "ag: no account", tone: "muted" }
+  }
+  const label = formatAccountFooterLabel({
+    accountID: snapshot.accountID,
+    accountEmail: snapshot.accountEmail,
+    width,
+  })
   if (snapshot.benched) {
-    const id = prefs.showProfile ? snapshot.profileID : snapshot.accountEmail
-    return {
-      text: `ag: ${id} (benched)`,
-      tone: "error",
-    }
+    return { text: `ag: ${label} (benched)`, tone: "error" }
   }
   if (!snapshot.signedIn) {
-    const id = prefs.showProfile ? snapshot.profileID : snapshot.accountEmail
-    return {
-      text: `ag: ${id} (signed out)`,
-      tone: "warning",
-    }
-  }
-  let label: string
-  if (prefs.showProfile && showEmail) {
-    label = `${snapshot.profileID} (${snapshot.accountEmail}${snapshot.pending ? ", next" : ""})`
-  } else if (prefs.showProfile) {
-    label = `${snapshot.profileID}${snapshot.pending ? " (next)" : ""}`
-  } else {
-    label = `${snapshot.accountEmail}${snapshot.pending ? " (next)" : ""}`
+    return { text: `ag: ${label} (signed out)`, tone: "warning" }
   }
   return {
-    text: `ag: ${label}`,
+    text: `ag: ${label}${snapshot.pending ? " (next)" : ""}`,
     tone: snapshot.pending ? "base" : "muted",
   }
 }
@@ -250,27 +242,30 @@ export function formatAuthEntryStatus(
   if (snapshot === undefined) {
     return { connected: false, summary: "loading..." }
   }
+  if (snapshot.accountCount === 0 || snapshot.accountID === undefined) {
+    return { connected: false, summary: "no account" }
+  }
+  const label =
+    snapshot.accountEmail !== undefined && snapshot.accountEmail !== ""
+      ? snapshot.accountEmail
+      : formatAccountShortID(snapshot.accountID)
   if (snapshot.benched) {
     return {
       connected: false,
-      summary: `${snapshot.profileID} · benched`,
+      summary: `${label} · benched`,
       attention: "error",
     }
   }
   if (!snapshot.signedIn) {
     return {
       connected: false,
-      summary: `${snapshot.profileID} · signed out`,
+      summary: `${label} · signed out`,
       attention: "warning",
     }
   }
-  const detail =
-    snapshot.accountEmail !== undefined && snapshot.accountEmail !== ""
-      ? snapshot.accountEmail
-      : "signed in"
   return {
     connected: true,
-    summary: `${snapshot.profileID} · ${detail}`,
+    summary: label,
   }
 }
 
@@ -284,8 +279,6 @@ export function shouldRenderBadgeSlot(
   return routeType === expectedRoute && providerID === ACP_PROVIDER_ID
 }
 
-/** Feature-detects `ctx.experimental?.providerUi` without widening types via
- * unsafe casts so older published `@opencode/plugin` definitions compile cleanly. */
 function getExperimentalProviderUi(ctx: Plugin.Context): ExperimentalProviderUi | undefined {
   if (!("experimental" in ctx)) return undefined
   const experimental = ctx.experimental
@@ -314,12 +307,12 @@ function getExperimentalProviderUi(ctx: Plugin.Context): ExperimentalProviderUi 
 }
 
 function toFooterQuotaSnapshot(
-  profileID: string,
+  accountID: string,
   buckets: readonly FooterQuotaBucket[],
   fetchedAt: number,
 ): FooterQuotaSnapshot {
   return {
-    profileID,
+    accountID,
     buckets: buckets.map((bucket) => ({
       window: bucket.window,
       group: bucket.group,
@@ -333,17 +326,15 @@ function toFooterQuotaSnapshot(
 function readFooterDisplayPrefs(
   settings: ReadonlyArray<{ readonly key?: unknown; readonly effective?: unknown }> | undefined,
 ): FooterDisplayPrefs {
-  let showProfile = DEFAULT_FOOTER_DISPLAY_PREFS.showProfile
   let showEmail = DEFAULT_FOOTER_DISPLAY_PREFS.showEmail
   let showQuota = DEFAULT_FOOTER_DISPLAY_PREFS.showQuota
   if (settings === undefined) return DEFAULT_FOOTER_DISPLAY_PREFS
   for (const entry of settings) {
     if (typeof entry.effective !== "boolean") continue
-    if (entry.key === "acp_footer_show_profile") showProfile = entry.effective
-    else if (entry.key === "acp_footer_show_email") showEmail = entry.effective
+    if (entry.key === "acp_footer_show_email") showEmail = entry.effective
     else if (entry.key === "acp_footer_show_quota") showQuota = entry.effective
   }
-  return { showProfile, showEmail, showQuota }
+  return { showEmail, showQuota }
 }
 
 function createPendingProfileAccessor(ctx: Plugin.Context): {
@@ -398,10 +389,10 @@ export const AntigravityTuiPlugin = {
 
     const [badge, setBadge] = createSignal<BadgeSnapshot | undefined>(undefined)
     const [footerPrefs, setFooterPrefs] = createSignal<FooterDisplayPrefs>(DEFAULT_FOOTER_DISPLAY_PREFS)
-    const [quotaByProfile, setQuotaByProfile] = createSignal<
+    const [quotaByAccount, setQuotaByAccount] = createSignal<
       Readonly<Record<string, FooterQuotaSnapshot>>
     >({})
-    const [allowedModelIdsByProfile, setAllowedModelIdsByProfile] = createSignal<
+    const [allowedModelIdsByAccount, setAllowedModelIdsByAccount] = createSignal<
       Readonly<Record<string, ReadonlySet<string>>>
     >({})
     const modelFetchInFlight = new Set<string>()
@@ -436,59 +427,59 @@ export const AntigravityTuiPlugin = {
     }
 
     const applyQuotaSnapshot = (snapshot: FooterQuotaSnapshot): void => {
-      setQuotaByProfile((prev) => {
-        const existing = prev[snapshot.profileID]
+      setQuotaByAccount((prev) => {
+        const existing = prev[snapshot.accountID]
         if (existing !== undefined && existing.fetchedAt > snapshot.fetchedAt) return prev
-        return { ...prev, [snapshot.profileID]: snapshot }
+        return { ...prev, [snapshot.accountID]: snapshot }
       })
     }
 
-    const fetchFooterQuota = async (profileID: string): Promise<void> => {
+    const fetchFooterQuota = async (accountID: string): Promise<void> => {
       if (typeof rpc.quotaGet !== "function") return
       if (!footerPrefs().showQuota) return
-      const existing = quotaByProfile()[profileID]
+      const existing = quotaByAccount()[accountID]
       if (existing !== undefined) {
         const ageMs = Date.now() - existing.fetchedAt
         if (ageMs >= 0 && ageMs < FOOTER_QUOTA_TTL_MS) return
       }
       const force = existing !== undefined
       const generation = quotaGeneration
-      if (quotaFetchInFlight.get(profileID) === generation) return
-      quotaFetchInFlight.set(profileID, generation)
-      quotaFetchAttempted.set(profileID, generation)
+      if (quotaFetchInFlight.get(accountID) === generation) return
+      quotaFetchInFlight.set(accountID, generation)
+      quotaFetchAttempted.set(accountID, generation)
       try {
-        const res = await rpc.quotaGet({ profileID, force })
+        const res = await rpc.quotaGet({ accountID, force })
         if (generation !== quotaGeneration) return
         if (res?.ok && Array.isArray(res.buckets)) {
-          applyQuotaSnapshot(toFooterQuotaSnapshot(profileID, res.buckets, res.fetchedAt))
+          applyQuotaSnapshot(toFooterQuotaSnapshot(accountID, res.buckets, res.fetchedAt))
         }
       } catch (error) {
         // Fail open silently: keep any previous valid snapshot or omit quota segment.
         void error
       } finally {
-        if (quotaFetchInFlight.get(profileID) === generation) {
-          quotaFetchInFlight.delete(profileID)
+        if (quotaFetchInFlight.get(accountID) === generation) {
+          quotaFetchInFlight.delete(accountID)
         }
       }
     }
 
-    const fetchProfileModels = async (profileID: string, opts: { force?: boolean } = {}): Promise<void> => {
-      if (typeof rpc.profileModels !== "function") return
-      if (!opts.force && (modelFetchInFlight.has(profileID) || modelFetchAttempted.has(profileID))) return
-      modelFetchInFlight.add(profileID)
-      modelFetchAttempted.add(profileID)
+    const fetchAccountModels = async (accountID: string, opts: { force?: boolean } = {}): Promise<void> => {
+      if (typeof rpc.accountModels !== "function") return
+      if (!opts.force && (modelFetchInFlight.has(accountID) || modelFetchAttempted.has(accountID))) return
+      modelFetchInFlight.add(accountID)
+      modelFetchAttempted.add(accountID)
       try {
         const res = opts.force
-          ? await rpc.profileModels({ profileID, force: true })
-          : await rpc.profileModels({ profileID })
+          ? await rpc.accountModels({ accountID, force: true })
+          : await rpc.accountModels({ accountID })
         if (res?.ok && res.available && res.models.length > 0) {
           const allowed = new Set(res.models.map((model) => model.modelId))
-          setAllowedModelIdsByProfile((prev) => ({ ...prev, [profileID]: allowed }))
+          setAllowedModelIdsByAccount((prev) => ({ ...prev, [accountID]: allowed }))
         } else {
-          setAllowedModelIdsByProfile((prev) => {
-            if (!(profileID in prev)) return prev
+          setAllowedModelIdsByAccount((prev) => {
+            if (!(accountID in prev)) return prev
             const next = { ...prev }
-            delete next[profileID]
+            delete next[accountID]
             return next
           })
         }
@@ -496,7 +487,7 @@ export const AntigravityTuiPlugin = {
         // Fail open on transient RPC errors; never block startup or hide models.
         void error
       } finally {
-        modelFetchInFlight.delete(profileID)
+        modelFetchInFlight.delete(accountID)
       }
     }
 
@@ -511,45 +502,64 @@ export const AntigravityTuiPlugin = {
 
       try {
         if (pendingID !== undefined) {
-          const [profilesRes, loginRes] = await Promise.all([
-            rpc.profiles({}),
+          const [accountsRes, loginRes] = await Promise.all([
+            rpc.accounts({}),
             force
-              ? rpc.profileLoginStatus({ profileID: pendingID, force: true })
-              : rpc.profileLoginStatus({ profileID: pendingID }),
+              ? rpc.accountLoginStatus({ accountID: pendingID, force: true })
+              : rpc.accountLoginStatus({ accountID: pendingID }),
           ])
           if (seq !== refreshSeq) return
-          const entry = profilesRes.profiles.find((p) => p.id === pendingID)
+          const entry = accountsRes.accounts.find((a) => a.id === pendingID)
           if (entry !== undefined) {
             badgeForSessionID = undefined
             setBadge({
-              profileID: entry.id,
-              ...(loginRes.accountEmail !== undefined ? { accountEmail: loginRes.accountEmail } : {}),
+              accountCount: accountsRes.accounts.length,
+              accountID: entry.id,
+              ...(loginRes.accountEmail !== undefined
+                ? { accountEmail: loginRes.accountEmail }
+                : entry.accountEmail !== undefined
+                  ? { accountEmail: entry.accountEmail }
+                  : {}),
               pending: true,
               signedIn: loginRes.signedIn,
               benched: entry.bench !== undefined,
             })
-            void fetchProfileModels(entry.id)
+            void fetchAccountModels(entry.id)
             void fetchFooterQuota(entry.id)
             return
           }
           pendingProfile.set(undefined)
+          if (accountsRes.accounts.length === 0) {
+            badgeForSessionID = sessionID
+            setQuotaByAccount({})
+            setBadge({ accountCount: 0, pending: false, signedIn: false, benched: false })
+            return
+          }
         }
 
         const status = force
           ? await rpc.status({ sessionID, force: true })
           : await rpc.status({ sessionID })
         if (seq !== refreshSeq) return
-        const profile = status.activeProfile ?? status.defaultProfile
+        const account = status.activeAccount ?? status.defaultAccount
+        if (status.accountCount === 0 || account === undefined) {
+          badgeForSessionID = sessionID
+          setQuotaByAccount({})
+          setBadge({ accountCount: 0, pending: false, signedIn: false, benched: false })
+          return
+        }
         badgeForSessionID = sessionID
+        const email = status.login?.accountEmail ?? account.accountEmail
         setBadge({
-          profileID: profile.id,
-          ...(status.login.accountEmail !== undefined ? { accountEmail: status.login.accountEmail } : {}),
+          accountCount: status.accountCount,
+          accountID: account.id,
+          ...(email !== undefined ? { accountEmail: email } : {}),
           pending: false,
-          signedIn: status.login.signedIn,
+          signedIn: status.login?.signedIn ?? false,
           benched: status.bench !== undefined,
         })
-        void fetchProfileModels(profile.id)
-        void fetchFooterQuota(profile.id)
+        void fetchAccountModels(account.id)
+        void fetchFooterQuota(account.id)
       } catch (error) {
         // Keep the previous snapshot on transient RPC failure; never log accountEmail.
         if (seq !== refreshSeq) return
@@ -581,27 +591,30 @@ export const AntigravityTuiPlugin = {
         set: (id) => {
           pendingProfile.set(id)
           if (id !== undefined) {
-            void fetchProfileModels(id)
+            void fetchAccountModels(id)
             void fetchFooterQuota(id)
           }
           void refreshBadge({ allowNonAcp: true })
         },
       },
-      onStateChanged: () => {
+      onStateChanged: (info) => {
         modelFetchAttempted.clear()
         quotaGeneration += 1
         quotaFetchAttempted.clear()
-        setQuotaByProfile({})
+        setQuotaByAccount({})
+        if (info?.accountCount === 0) {
+          setBadge({ accountCount: 0, pending: false, signedIn: false, benched: false })
+        }
         void refreshFooterPrefs().then((prefs) => {
-          const currentProfileID = badge()?.profileID
-          if (prefs.showQuota && currentProfileID !== undefined) {
-            void fetchFooterQuota(currentProfileID)
+          const currentAccountID = badge()?.accountID
+          if (prefs.showQuota && currentAccountID !== undefined) {
+            void fetchFooterQuota(currentAccountID)
           }
         })
         void refreshBadge({ allowNonAcp: true })
       },
       onQuotaUpdated: (snapshot) => {
-        applyQuotaSnapshot(toFooterQuotaSnapshot(snapshot.profileID, snapshot.buckets, snapshot.fetchedAt))
+        applyQuotaSnapshot(toFooterQuotaSnapshot(snapshot.accountID, snapshot.buckets, snapshot.fetchedAt))
       },
     })
 
@@ -621,16 +634,17 @@ export const AntigravityTuiPlugin = {
       const prefs = footerPrefs()
       const width = terminalWidth()
       const formatted = formatProfileBadge(snapshot, width, prefs)
-      const quotaSnapshot = quotaByProfile()[snapshot.profileID]
+      const accountID = snapshot.accountCount > 0 ? snapshot.accountID : undefined
+      const quotaSnapshot = accountID !== undefined ? quotaByAccount()[accountID] : undefined
       if (
         prefs.showQuota &&
+        accountID !== undefined &&
         quotaSnapshot === undefined &&
-        quotaFetchInFlight.get(snapshot.profileID) !== quotaGeneration &&
-        quotaFetchAttempted.get(snapshot.profileID) !== quotaGeneration
+        quotaFetchInFlight.get(accountID) !== quotaGeneration &&
+        quotaFetchAttempted.get(accountID) !== quotaGeneration
       ) {
-        const profileID = snapshot.profileID
         queueMicrotask(() => {
-          void fetchFooterQuota(profileID)
+          void fetchFooterQuota(accountID)
         })
       }
       const modelID = ctx.ui.model?.current?.()?.modelID
@@ -701,7 +715,11 @@ export const AntigravityTuiPlugin = {
             quotaColor: item.quotaColor,
             separatorColor: item.separatorColor,
             onClick: () => {
-              void showQuickProfilePicker(makeDashboardContext())
+              if ((badge()?.accountCount ?? 0) === 0) {
+                void showAccounts(makeDashboardContext())
+                return
+              }
+              void showQuickAccountPicker(makeDashboardContext())
             },
             onQuotaClick: () => {
               void showQuota(makeDashboardContext())
@@ -744,9 +762,9 @@ export const AntigravityTuiPlugin = {
       const refreshBadgeAndFooterQuota = (sessionID: string) => {
         if (sessionID !== currentSessionID()) return
         scheduleRefresh()
-        const currentProfileID = badge()?.profileID
-        if (currentProfileID !== undefined && footerPrefs().showQuota) {
-          void fetchFooterQuota(currentProfileID)
+        const currentAccountID = badge()?.accountID
+        if (currentAccountID !== undefined && footerPrefs().showQuota) {
+          void fetchFooterQuota(currentAccountID)
         }
       }
       ctx.data.on("session.model.selected", (event) => {
@@ -774,7 +792,7 @@ export const AntigravityTuiPlugin = {
           id: ACP_PROVIDER_ID,
           name: "Antigravity (ACP)",
           category: "Popular",
-          searchText: "antigravity agy gemini google acp profile",
+          searchText: "antigravity agy gemini google acp account",
           status: () => {
             const snapshot = badge()
             if (snapshot === undefined && !inFlight) {
@@ -783,39 +801,39 @@ export const AntigravityTuiPlugin = {
             return formatAuthEntryStatus(snapshot)
           },
           run: async () => {
-            await showProfiles(makeDashboardContext())
+            await showAccounts(makeDashboardContext())
           },
         },
         modelPickerAction: {
-          title: "switch profile",
+          title: "switch account",
           run: async () => {
-            await showQuickProfilePicker(makeDashboardContext())
+            await showQuickAccountPicker(makeDashboardContext())
           },
         },
         filterModel: ({ providerID, modelID, sessionID }) => {
           if (providerID !== ACP_PROVIDER_ID) return true
           const snapshot = badge()
-          let targetProfileID: string | undefined
+          if (snapshot?.accountCount === 0) return false
+          let targetAccountID: string | undefined
           if (sessionID !== undefined) {
-            // Never leak another session's or Home pending profile's filter.
             if (badgeForSessionID !== sessionID) return true
-            targetProfileID = snapshot?.profileID
+            targetAccountID = snapshot?.accountID
           } else {
             const route = ctx.ui.router.current()
             if (route.type === "home") {
-              targetProfileID = pendingProfile.get() ?? snapshot?.profileID
+              targetAccountID = pendingProfile.get() ?? snapshot?.accountID
             } else if (route.type === "session") {
               if (badgeForSessionID !== route.sessionID) return true
-              targetProfileID = snapshot?.profileID
+              targetAccountID = snapshot?.accountID
             } else {
-              targetProfileID = snapshot?.profileID
+              targetAccountID = snapshot?.accountID
             }
           }
-          if (targetProfileID === undefined) return true
-          const allowed = allowedModelIdsByProfile()[targetProfileID]
+          if (targetAccountID === undefined) return true
+          const allowed = allowedModelIdsByAccount()[targetAccountID]
           if (allowed === undefined) {
-            if (!modelFetchAttempted.has(targetProfileID) && !modelFetchInFlight.has(targetProfileID)) {
-              void fetchProfileModels(targetProfileID)
+            if (!modelFetchAttempted.has(targetAccountID) && !modelFetchInFlight.has(targetAccountID)) {
+              void fetchAccountModels(targetAccountID)
             }
             return true
           }
@@ -825,7 +843,7 @@ export const AntigravityTuiPlugin = {
           const pending = pendingProfile.get()
           if (pending === undefined) return
           if (input.model.providerID !== ACP_PROVIDER_ID) return
-          const res = await rpc.profileSelect({ sessionID: input.sessionID, profileID: pending })
+          const res = await rpc.accountSelect({ sessionID: input.sessionID, accountID: pending })
           if (res.ok) {
             pendingProfile.set(undefined)
             void refreshBadge({ allowNonAcp: true })
@@ -848,14 +866,14 @@ export const AntigravityTuiPlugin = {
         const sessionID = event.data.sessionID
         void (async () => {
           try {
-            const res = await rpc.profileSelect({ sessionID, profileID: pending })
+            const res = await rpc.accountSelect({ sessionID, accountID: pending })
             if (res.ok) {
               pendingProfile.set(undefined)
               void refreshBadge({ allowNonAcp: true })
               if (res.hadStoredSession === true) {
                 ctx.ui.toast.show({
-                  title: "Profile binding delayed",
-                  message: `Turn 1 started before profile ${pending} finished binding; the next turn will run on profile ${pending}.`,
+                  title: "Account binding delayed",
+                  message: `Turn 1 started before account ${formatAccountShortID(pending)} finished binding; the next turn will run on that account.`,
                   variant: "info",
                 })
               }
@@ -866,13 +884,13 @@ export const AntigravityTuiPlugin = {
               void refreshBadge({ allowNonAcp: true })
             }
             ctx.ui.toast.show({
-              title: "Profile binding failed",
+              title: "Account binding failed",
               message: res.message,
               variant: "error",
             })
           } catch (error) {
             ctx.ui.toast.show({
-              title: "Profile binding failed",
+              title: "Account binding failed",
               message: error instanceof Error ? error.message : String(error),
               variant: "error",
             })
@@ -886,13 +904,14 @@ export const AntigravityTuiPlugin = {
       commands: [
         {
           id: "antigravity.dashboard",
-          title: "Antigravity profile dashboard",
+          title: "Antigravity account dashboard",
           group: "Antigravity",
           palette: true,
           slash: { name: "antigravity", aliases: ["ag"] },
           run: async (input) => {
-            if (input?.trim().toLowerCase() === "profile") {
-              await showQuickProfilePicker(makeDashboardContext())
+            const normalized = input?.trim().toLowerCase()
+            if (normalized === "account" || normalized === "profile") {
+              await showQuickAccountPicker(makeDashboardContext())
               return
             }
             await showDashboard(makeDashboardContext())
@@ -900,12 +919,12 @@ export const AntigravityTuiPlugin = {
         },
         {
           id: "antigravity.profile.switch",
-          title: "Switch Antigravity profile",
+          title: "Switch Antigravity account",
           group: "Antigravity",
           palette: true,
           slash: { name: "ag-profile", aliases: ["antigravity-profile"] },
           run: async () => {
-            await showQuickProfilePicker(makeDashboardContext())
+            await showQuickAccountPicker(makeDashboardContext())
           },
         },
       ],

@@ -18,7 +18,7 @@ import { buildProfileRuntimeEnvironment, S1_BLOCKED_ENV_VARIABLES } from "./dotf
 import { createSessionProfileStore } from "./store"
 import { ProfileService } from "./service"
 import { ProfileRuntimeManager } from "./runtime-manager"
-import { ProfileRequestRouter } from "./router"
+import { ProfileRequestRouter, NO_ACCOUNT_ERROR_MESSAGE } from "./router"
 import { createProfileHealthStore, type ProfileHealthStore } from "./health"
 import { ProfileHealthService } from "./health"
 
@@ -50,8 +50,20 @@ const baseConfig = {
   acpDeidIntegration: false,
 }
 
-function profile(id: string, home: string) {
-  return { id, home, builtin: id === "system", ownership: id === "system" ? "builtin" : "plugin", currentDefault: id === "system" } as { id: string; home: string; builtin: boolean; ownership: "builtin" | "plugin" | "user"; currentDefault: boolean }
+function profile(id: string, home: string, builtin = false, currentDefault = false) {
+  return {
+    id,
+    home,
+    builtin,
+    ownership: builtin ? "builtin" : "plugin",
+    currentDefault,
+  } as {
+    id: string
+    home: string
+    builtin: boolean
+    ownership: "builtin" | "plugin" | "user"
+    currentDefault: boolean
+  }
 }
 
 function makeFixture(overrides: {
@@ -143,12 +155,28 @@ function makeFixture(overrides: {
       diagnostics.push({ level, message, ...(fields !== undefined ? { fields } : {}) })
     },
   })
-  const defaultInfo = profile("system", realHome)
+  const systemHome = join(stateDir, "profiles", "builtin", "home")
+  mkdirSync(systemHome, { recursive: true })
+  writeFileSync(
+    join(systemHome, ".opencode-antigravity-acp-owner.json"),
+    JSON.stringify({ version: 2, storageId: "builtin", profileId: "system" }),
+    "utf8",
+  )
+  const isSharedFixture = (overrides.mcpScope ?? "inherit") === "managed" && (overrides.geminiDir ?? "") === ""
+  const defaultInfo = profile("system", systemHome, !isSharedFixture, true)
   const alphaHome = join(stateDir, "profiles", "alpha", "home")
   mkdirSync(alphaHome, { recursive: true })
   writeFileSync(join(alphaHome, ".opencode-antigravity-acp-owner.json"), JSON.stringify({ version: 1, profileId: "alpha" }), "utf8")
-  const alphaInfo = profile("alpha", alphaHome)
-  writeConfig({ ...DEFAULT_CONFIG, default_profile: "default", profiles: { alpha: { home: alphaHome } } })
+  const alphaInfo = profile("alpha", alphaHome, false, false)
+  writeConfig({
+    ...DEFAULT_CONFIG,
+    config_version: 3,
+    default_account: "system",
+    accounts: {
+      system: { home: systemHome },
+      alpha: { home: alphaHome },
+    },
+  })
   return {
     root,
     env,
@@ -536,14 +564,14 @@ describe("ProfileRequestRouter bench guard", () => {
     })
 
     // Switching another session to the benched profile is also refused.
-    await profileService.bindSession("ses_2", "default")
+    await profileService.bindSession("ses_2", "system")
     const crossResult = await router.selectSessionProfile("ses_2", "alpha")
     expect(crossResult).toEqual({
       ok: false,
       code: "profile-benched",
       message: "alpha license required https://antigravity.google.com/appeal",
     })
-    expect(await sessionBindings.get("ses_2")).toBe("default")
+    expect(await sessionBindings.get("ses_2")).toBe("system")
     expect(await sessionBindings.get("ses_1")).toBe("alpha")
     expect(await manager.hasStoredSession("alpha", "ses_1")).toBe(true)
     await manager.dispose()
@@ -753,19 +781,43 @@ describe("ProfileRequestRouter bench guard", () => {
     }
   })
 
-  it("resolveProfile(undefined) resolves the built-in profile even after renaming system to work-local", async () => {
+  it("resolveProfile(undefined) resolves the current default account uniformly without builtin flag", async () => {
     const { router, manager, profileService } = makeFixture()
     try {
-      await profileService.renameProfile({ fromID: "system", toID: "work-local" })
-
+      await profileService.setDefault("alpha")
       const resolved = await router.resolveProfileForRequest(postInput(undefined).input, postInput(undefined).init)
-      expect(resolved).toMatchObject({ id: "work-local", builtin: true, ownership: "builtin" })
+      expect(resolved).toMatchObject({ id: "alpha", builtin: false, currentDefault: true })
+    } finally {
+      await manager.dispose()
+    }
+  })
 
-      // Legacy "default" session binding still resolves to the renamed built-in.
-      await profileService.bindSession("ses_legacy", "default")
-      const legacyResolved = await profileService.resolveForSession("ses_legacy")
-      expect(legacyResolved.id).toBe("work-local")
-      expect(legacyResolved.builtin).toBe(true)
+  it("refuses fetch, ensureDefaultConnection, and resolveProfileForRequest immediately when zero accounts exist", async () => {
+    const { router, manager, writeConfig, getSpawnCount, paths } = makeFixture()
+    writeConfig({ ...DEFAULT_CONFIG, config_version: 3, default_account: "", accounts: {} })
+    const getStackSpy = vi.spyOn(manager, "getStack")
+    const getStackForModelSpy = vi.spyOn(manager, "getStackForModel")
+    const freshSystemHome = join(paths.profilesDir, "nonexistent-new")
+    try {
+      await expect(router.fetch(postInput("ses_empty").input, postInput("ses_empty").init)).rejects.toThrow(
+        NO_ACCOUNT_ERROR_MESSAGE,
+      )
+      await expect(router.fetch(postInput(undefined).input, postInput(undefined).init)).rejects.toThrow(
+        NO_ACCOUNT_ERROR_MESSAGE,
+      )
+      await expect(router.ensureDefaultConnection()).rejects.toThrow(NO_ACCOUNT_ERROR_MESSAGE)
+      await expect(
+        router.resolveProfileForRequest(postInput("ses_empty").input, postInput("ses_empty").init),
+      ).rejects.toThrow(NO_ACCOUNT_ERROR_MESSAGE)
+      expect(getStackSpy).not.toHaveBeenCalled()
+      expect(getStackForModelSpy).not.toHaveBeenCalled()
+      expect(getSpawnCount()).toBe(0)
+      expect(existsSync(freshSystemHome)).toBe(false)
+      expect(await router.selectSessionProfile("ses_empty", "system")).toEqual({
+        ok: false,
+        code: "profile-not-found",
+        message: expect.any(String),
+      })
     } finally {
       await manager.dispose()
     }

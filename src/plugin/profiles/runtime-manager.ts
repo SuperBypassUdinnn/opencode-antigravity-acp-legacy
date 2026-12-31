@@ -80,10 +80,9 @@ export interface ProfileRuntimeManagerOptions {
   // Canonical OpenCode-scoped directory holding shared agy conversation DBs.
   // Defaults to resolvePluginPaths(baseEnv).sharedConversationsDir.
   sharedConversationsDir?: string
-  // Current built-in profile id (config.builtin_profile_name, default "system"),
-  // or a dynamic resolver returning the latest value after live renames.
-  // Used to recognize the built-in profile before its stack has been created,
-  // so renamed built-in profiles keep correct shared-conversations eligibility.
+  // Legacy built-in account id (default "system") when escape hatch is active,
+  // or a dynamic resolver returning the active legacy id.
+  // Used to preserve shared-conversations eligibility for legacy escape hatch stacks.
   builtinProfileID?: string | (() => string)
   // When true, each profile stack provisions the agy subagent-reporter hook
   // bundle under its persistent gemini root (option 3b). Provisioning is

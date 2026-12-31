@@ -75,11 +75,11 @@ a `0700` directory.
 
 ## Profiles and isolated homes
 
-The built-in profile `default` uses the real user `$HOME` and cannot be deleted.
-Named profiles use plugin-managed directories under the plugin state dir, or
-validated custom absolute paths. Profile ids match `^[a-z0-9][a-z0-9_-]{0,31}$`;
-`default` is reserved. Named profiles count toward `max_profiles` (default 5,
-range 1-10); `default` is not counted.
+The built-in `system` account uses the real user `$HOME` and cannot be deleted.
+Named accounts use plugin-managed directories under the plugin state dir, or
+validated custom absolute paths. Account ids match `^[a-z0-9][a-z0-9_-]{0,31}$`;
+`default` is reserved. There is no saved-account cap; `acp_max_concurrent_children`
+(default 4) bounds concurrent `agy acp` children instead.
 
 Dotfile linking writes only exact regular files from the S1-approved allowlist
 (empty when S1 approved none), skips missing sources, rejects excluded credential
@@ -89,13 +89,15 @@ removing a profile home. Writes through a dotfile link reach the real user file.
 OpenCode auth records and the user's real-home `agy` credential files are never
 modified.
 
-## Config v2: provenance, user-only keys, backups
+## Config v3: provenance, user-only keys, backups
 
 All settings live in `antigravity.json` (user or project config). Precedence is
-schema defaults, then user config, then project config. `profiles`,
-`default_profile`, and `max_profiles` are user-config only: present in a project
-config they are ignored with a doctor diagnostic while other valid project keys
-still apply. Project configs are never auto-written by the plugin.
+schema defaults, then user config, then project config. `accounts` and
+`default_account` are user-config only: present in a project config they are
+ignored with a doctor diagnostic while other valid project keys still apply.
+There is no saved-account cap; `acp_max_concurrent_children` (default 4) bounds
+concurrent `agy acp` children instead. Project configs are never auto-written by
+the plugin.
 
 The dashboard writes user config only and treats project config as read-only
 effective overrides. Explicit writes create a `0600` backup in a `0700`
@@ -114,12 +116,12 @@ paths, and URLs. Profile credentials stay owned by `agy` and isolated per profil
 ## Dashboard, quota, login, and bench workflow
 
 Open `/antigravity` (or `/ag`) in OpenCode to reach the six dashboard areas:
-status, profiles, quota, settings, doctor, migrate.
+status, accounts, quota, settings, doctor, migrate.
 
 - **Status**: session profile, global default, runtime, login, and bench state.
-- **Profiles**: create, list, select, set default, login, retry after review, and
-  delete. Deleting the current `default_profile` or a profile with a live runtime
-  or turn is blocked. Profile deletion clears dormant session bindings only after
+- **Accounts**: add, list, select, set default, login, retry after review, and
+  delete. Deleting the current `default_account` or an account with a live runtime
+  or turn is blocked. Account deletion clears dormant session bindings only after
   deletion succeeds.
 - **Quota**: `agy usage --json` runs on demand per profile, caches for exactly
   60 seconds, never polls in the background, and never switches profiles
