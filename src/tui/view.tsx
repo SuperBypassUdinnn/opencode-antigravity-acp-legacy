@@ -67,7 +67,7 @@ export function renderInfoView<Action extends string>(props: {
   )
 }
 
-/** Renders the clickable active-profile footer badge and optional clickable
+/** Renders the clickable active-account footer badge and optional clickable
  * quota segment using semantic theme colors. */
 export function renderProfileBadge(props: {
   readonly text?: string
@@ -78,9 +78,9 @@ export function renderProfileBadge(props: {
   readonly separatorColor?: BadgeColor
   readonly onQuotaClick?: () => void
 }) {
-  const hasProfile = props.text !== undefined && props.text !== ""
+  const hasAccount = props.text !== undefined && props.text !== ""
   const hasQuota = props.quotaText !== undefined && props.quotaText !== ""
-  if (hasProfile && hasQuota) {
+  if (hasAccount && hasQuota) {
     return (
       <box flexDirection="row" flexShrink={0}>
         <box flexShrink={0} onMouseUp={props.onClick}>
@@ -93,7 +93,7 @@ export function renderProfileBadge(props: {
       </box>
     )
   }
-  if (hasProfile) {
+  if (hasAccount) {
     return (
       <box flexShrink={0} onMouseUp={props.onClick}>
         <text fg={props.color}>{props.text}</text>
