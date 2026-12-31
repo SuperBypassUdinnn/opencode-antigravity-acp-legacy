@@ -540,6 +540,7 @@ describe("AntigravityV2Plugin ACP-only setup", () => {
       expect(migrateUserConfigV2ToV3Mock).toHaveBeenCalledTimes(1)
       expect(state.loadConfigStateDirs[0]).toBe(join(tempHome, "config", "opencode"))
       const resolveEmpty = migrateUserConfigV2ToV3Mock.mock.calls[0]![0].resolveBuiltinHome!
+      expect(settingsServiceDeps[0]!.resolveBuiltinHome).toBe(resolveEmpty)
       expect(resolveEmpty("system").include).toBe(false)
 
       // (b1) Existing builtin/home -> include: true

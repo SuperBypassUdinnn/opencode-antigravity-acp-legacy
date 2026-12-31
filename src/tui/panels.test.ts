@@ -540,6 +540,7 @@ function makePanelHarness(overrides: {
     accounts: vi.fn(),
     accountAddStart: vi.fn(),
     accountAddComplete: vi.fn(),
+    accountAddCancel: vi.fn(),
     accountReauthStart: vi.fn(),
     accountReauthComplete: vi.fn(),
     accountLoginStatus: vi.fn(),
@@ -719,6 +720,34 @@ describe("showAddAccount (staging login flow)", () => {
       title: "Add account failed",
       message: expect.stringContaining("failed to capture sign-in URL"),
     }))
+  })
+
+  it("calls accountAddCancel when the authorization code prompt is cancelled or empty", async () => {
+    const { ctx, rpc, ui } = makePanelHarness({
+      rpc: {
+        accountAddStart: vi.fn()
+          .mockResolvedValueOnce({
+            ok: true,
+            pendingID: "stage-cancel-1",
+            url: "https://accounts.google.com/o/oauth2/auth?c=1",
+            message: "open url",
+          })
+          .mockResolvedValueOnce({
+            ok: true,
+            pendingID: "stage-cancel-2",
+            url: "https://accounts.google.com/o/oauth2/auth?c=2",
+            message: "open url",
+          }),
+        accountAddCancel: vi.fn().mockResolvedValue({ ok: true }),
+      },
+    })
+    ui.dialog.prompt.mockResolvedValueOnce(undefined).mockResolvedValueOnce("")
+
+    expect(await showAddAccount(ctx)).toBeUndefined()
+    expect(await showAddAccount(ctx)).toBeUndefined()
+    expect(rpc.accountAddCancel).toHaveBeenNthCalledWith(1, { pendingID: "stage-cancel-1" })
+    expect(rpc.accountAddCancel).toHaveBeenNthCalledWith(2, { pendingID: "stage-cancel-2" })
+    expect(rpc.accountAddComplete).not.toHaveBeenCalled()
   })
 })
 
@@ -1150,6 +1179,48 @@ describe("showStatus (view-only dialog, zero-account empty state, r/x/esc)", () 
     await showStatus(ctx)
 
     expect(rpc.accountRetryAfterReview).toHaveBeenCalledWith({ accountID: "work" })
+    expect(onStateChanged).toHaveBeenCalledTimes(1)
+    expect(rpc.status).toHaveBeenNthCalledWith(2, { sessionID: "sess-1", force: true })
+  })
+
+  it("offers Retry after review via x when only defaultAccount is returned and benched", async () => {
+    mockKeyboardHandlers.length = 0
+    const { ctx, rpc, ui, onStateChanged } = makePanelHarness({
+      currentSessionID: "sess-1",
+      rpc: {
+        status: vi.fn()
+          .mockResolvedValueOnce({
+            accountCount: 1,
+            defaultAccount: makeAccount("system", { currentDefault: true }),
+            login: { signedIn: true, message: "ok" },
+            bench: { kind: "tos_disabled", message: "suspended" },
+          })
+          .mockResolvedValueOnce({
+            accountCount: 1,
+            defaultAccount: makeAccount("system", { currentDefault: true }),
+            login: { signedIn: true, message: "ok" },
+          }),
+        accountRetryAfterReview: vi.fn().mockResolvedValueOnce({ ok: true }),
+      },
+    })
+    ui.dialog.show
+      .mockImplementationOnce((render: () => unknown) => {
+        mockKeyboardHandlers.length = 0
+        expect(JSON.stringify(render())).toContain("x retry after review")
+        mockKeyboardHandlers[0]!({ name: "x", preventDefault: vi.fn(), stopPropagation: vi.fn() })
+      })
+      .mockImplementationOnce((render: () => unknown, onClose?: () => void) => {
+        expect(JSON.stringify(render())).not.toContain("x retry after review")
+        onClose?.()
+      })
+    ui.dialog.confirm.mockResolvedValueOnce(true)
+
+    await showStatus(ctx)
+
+    expect(ui.dialog.confirm).toHaveBeenCalledWith(expect.objectContaining({
+      message: expect.stringContaining("default account system"),
+    }))
+    expect(rpc.accountRetryAfterReview).toHaveBeenCalledWith({ accountID: "system" })
     expect(onStateChanged).toHaveBeenCalledTimes(1)
     expect(rpc.status).toHaveBeenNthCalledWith(2, { sessionID: "sess-1", force: true })
   })

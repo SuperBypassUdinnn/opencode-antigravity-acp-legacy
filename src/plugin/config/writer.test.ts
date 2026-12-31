@@ -376,6 +376,21 @@ describe("writeUserConfig failure preservation", () => {
     expect(backupFiles(home)).toEqual([]);
   });
 
+  it("rejects non-object JSON without overwriting or creating a backup", async () => {
+    const home = makeRoot();
+    const dir = join(home, ".config", "opencode");
+    mkdirSync(dir, { recursive: true });
+    const env = injectedEnv(home);
+    writeFileSync(configPath(dir), '["not","an","object"]', "utf-8");
+
+    await expect(
+      writeUserConfig({ directory: dir, updates: { acp_sandbox: true }, reason: "settings-save", env }),
+    ).rejects.toThrow(/JSON object/);
+
+    expect(readConfigRaw(dir)).toBe('["not","an","object"]');
+    expect(backupFiles(home)).toEqual([]);
+  });
+
   it("leaves the original untouched when final validation fails and creates no backup", async () => {
     const home = makeRoot();
     const dir = join(home, ".config", "opencode");

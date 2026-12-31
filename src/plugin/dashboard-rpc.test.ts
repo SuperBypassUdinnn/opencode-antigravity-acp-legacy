@@ -359,6 +359,7 @@ describe("AntigravityDashboardRpc v3 surface", () => {
       "accounts",
       "accountAddStart",
       "accountAddComplete",
+      "accountAddCancel",
       "accountReauthStart",
       "accountReauthComplete",
       "accountLoginStatus",
@@ -648,6 +649,169 @@ describe("accountAddStart and accountAddComplete", () => {
     expect(stagingDirsIn(services.paths)).toEqual([])
   })
 
+  it("accountAddCancel kills child, removes staging directory, and is idempotent", async () => {
+    const services = makeServices()
+    const controlled = makeControlledChild()
+    mockedSpawn.mockReturnValueOnce(controlled.child)
+    const ctx = registerRpc(services)
+    const handlers = await handlersOf(ctx)
+
+    const startPromise = call<{ ok: boolean; pendingID: string }>(handlers, "accountAddStart", {})
+    await Promise.resolve()
+    await Promise.resolve()
+    controlled.emitStdout("https://accounts.example.com/cancel\n")
+    const start = await startPromise
+    expect(stagingDirsIn(services.paths)).toEqual([`${STAGING_PREFIX}${start.pendingID}`])
+
+    const firstCancel = await call<{ ok: boolean }>(handlers, "accountAddCancel", { pendingID: start.pendingID })
+    expect(firstCancel).toEqual({ ok: true })
+    expect(controlled.child.kill).toHaveBeenCalledTimes(1)
+    expect(stagingDirsIn(services.paths)).toEqual([])
+
+    const secondCancel = await call<{ ok: boolean }>(handlers, "accountAddCancel", { pendingID: start.pendingID })
+    expect(secondCancel).toEqual({ ok: false })
+  })
+
+  it("second accountAddStart cancels the first pending login and cleans its staging directory", async () => {
+    const services = makeServices()
+    const first = makeControlledChild()
+    const second = makeControlledChild()
+    mockedSpawn.mockReturnValueOnce(first.child).mockReturnValueOnce(second.child)
+    const ctx = registerRpc(services)
+    const handlers = await handlersOf(ctx)
+
+    const s1Promise = call<{ ok: boolean; pendingID: string }>(handlers, "accountAddStart", {})
+    await Promise.resolve()
+    await Promise.resolve()
+    first.emitStdout("https://accounts.example.com/first\n")
+    const s1 = await s1Promise
+
+    const s2Promise = call<{ ok: boolean; pendingID: string }>(handlers, "accountAddStart", {})
+    await Promise.resolve()
+    await Promise.resolve()
+    second.emitStdout("https://accounts.example.com/second\n")
+    const s2 = await s2Promise
+
+    expect(first.child.kill).toHaveBeenCalledTimes(1)
+    expect(second.child.kill).not.toHaveBeenCalled()
+    expect(stagingDirsIn(services.paths)).toEqual([`${STAGING_PREFIX}${s2.pendingID}`])
+
+    const staleComplete = await call<{ ok: boolean; message: string }>(handlers, "accountAddComplete", {
+      pendingID: s1.pendingID,
+      code: "OLD-CODE",
+    })
+    expect(staleComplete.ok).toBe(false)
+    expect(staleComplete.message).toBe("login session expired; start again")
+
+    // Clean up second pending login.
+    await call(handlers, "accountAddCancel", { pendingID: s2.pendingID })
+    expect(stagingDirsIn(services.paths)).toEqual([])
+  })
+
+  it("concurrent accountAddComplete rejects the second call without double stdin write", async () => {
+    const services = makeServices()
+    services.profiles.list.mockResolvedValue([])
+    services.run.mockResolvedValueOnce({ code: 0, stdout: "Signed in as race@example.com\n", stderr: "" })
+    const controlled = makeControlledChild()
+    mockedSpawn.mockReturnValueOnce(controlled.child)
+    const ctx = registerRpc(services)
+    const handlers = await handlersOf(ctx)
+
+    const startPromise = call<{ ok: boolean; pendingID: string }>(handlers, "accountAddStart", {})
+    await Promise.resolve()
+    await Promise.resolve()
+    controlled.emitStdout("https://accounts.example.com/race\n")
+    const start = await startPromise
+
+    const firstCompletePromise = call<{ ok: boolean; accountID?: string; action?: string }>(
+      handlers,
+      "accountAddComplete",
+      { pendingID: start.pendingID, code: "FIRST" },
+    )
+    const secondComplete = await call<{ ok: boolean; message: string }>(
+      handlers,
+      "accountAddComplete",
+      { pendingID: start.pendingID, code: "SECOND" },
+    )
+    expect(secondComplete).toEqual({ ok: false, message: "login session expired; start again" })
+    expect(controlled.child.stdin.write).toHaveBeenCalledTimes(1)
+    expect(controlled.child.stdin.write).toHaveBeenCalledWith("FIRST\n")
+
+    controlled.emitExit(0)
+    const firstComplete = await firstCompletePromise
+    expect(firstComplete.ok).toBe(true)
+    expect(firstComplete.action).toBe("added")
+    expect(services.profiles.registerPromotedAccount).toHaveBeenCalledTimes(1)
+    expect(stagingDirsIn(services.paths)).toEqual([])
+  })
+
+  it("RPC dispose() cleans up live pending add logins, pending reauth logins, and staging dirs", async () => {
+    const services = makeServices()
+    const workHome = join(services.paths.profilesDir, "work", "home")
+    mkdirSync(workHome, { recursive: true })
+    services.profiles.list.mockResolvedValue([
+      { id: "work", home: workHome, builtin: false, ownership: "plugin", currentDefault: true },
+    ])
+    services.auth.status.mockResolvedValueOnce({ signedIn: false, message: "not signed in" })
+
+    const addChild = makeControlledChild()
+    const reauthChild = makeControlledChild()
+    mockedSpawn.mockReturnValueOnce(addChild.child).mockReturnValueOnce(reauthChild.child)
+    const ctx = registerRpc(services)
+    const registration = await ctx.promise
+    const handlers = await handlersOf(ctx)
+
+    const addPromise = call<{ ok: boolean; pendingID: string }>(handlers, "accountAddStart", {})
+    await Promise.resolve()
+    await Promise.resolve()
+    addChild.emitStdout("https://accounts.example.com/add-live\n")
+    const addStart = await addPromise
+
+    const reauthPromise = call<{ ok: boolean; url?: string }>(handlers, "accountReauthStart", { accountID: "work" })
+    await Promise.resolve()
+    await Promise.resolve()
+    reauthChild.emitStdout("https://accounts.example.com/reauth-live\n")
+    await reauthPromise
+
+    expect(stagingDirsIn(services.paths)).toEqual([`${STAGING_PREFIX}${addStart.pendingID}`])
+    await registration.dispose()
+
+    expect(addChild.child.kill).toHaveBeenCalledTimes(1)
+    expect(reauthChild.child.kill).toHaveBeenCalledTimes(1)
+    expect(stagingDirsIn(services.paths)).toEqual([])
+    const afterDispose = await call<{ ok: boolean }>(handlers, "accountAddCancel", { pendingID: addStart.pendingID })
+    expect(afterDispose).toEqual({ ok: false })
+  })
+
+  it("accountAddStart TTL timer kills expired pending login and removes staging directory", async () => {
+    vi.useFakeTimers()
+    try {
+      const services = makeServices()
+      const controlled = makeControlledChild()
+      mockedSpawn.mockReturnValueOnce(controlled.child)
+      const ctx = registerRpc(services)
+      const handlers = await handlersOf(ctx)
+
+      const startPromise = call<{ ok: boolean; pendingID: string }>(handlers, "accountAddStart", {})
+      await Promise.resolve()
+      await Promise.resolve()
+      controlled.emitStdout("https://accounts.example.com/ttl\n")
+      const start = await startPromise
+      expect(stagingDirsIn(services.paths)).toEqual([`${STAGING_PREFIX}${start.pendingID}`])
+
+      vi.advanceTimersByTime(5 * 60 * 1000)
+
+      expect(controlled.child.kill).toHaveBeenCalledTimes(1)
+      expect(stagingDirsIn(services.paths)).toEqual([])
+      const cancelAfterExpiry = await call<{ ok: boolean }>(handlers, "accountAddCancel", {
+        pendingID: start.pendingID,
+      })
+      expect(cancelAfterExpiry).toEqual({ ok: false })
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it("accountAddComplete falls back to live auth.status for legacy account without hash and backfills it", async () => {
     const services = makeServices()
     const legacyHome = join(services.paths.profilesDir, "legacy-slot", "home")
@@ -898,6 +1062,169 @@ describe("accountAddStart and accountAddComplete", () => {
     )
     expect(stagingDirsIn(services.paths)).toEqual([])
   })
+
+  it("accountAddCancel kills child, removes staging directory, and is idempotent", async () => {
+    const services = makeServices()
+    const controlled = makeControlledChild()
+    mockedSpawn.mockReturnValueOnce(controlled.child)
+    const ctx = registerRpc(services)
+    const handlers = await handlersOf(ctx)
+
+    const startPromise = call<{ ok: boolean; pendingID: string }>(handlers, "accountAddStart", {})
+    await Promise.resolve()
+    await Promise.resolve()
+    controlled.emitStdout("https://accounts.example.com/cancel\n")
+    const start = await startPromise
+    expect(stagingDirsIn(services.paths)).toEqual([`${STAGING_PREFIX}${start.pendingID}`])
+
+    const firstCancel = await call<{ ok: boolean }>(handlers, "accountAddCancel", { pendingID: start.pendingID })
+    expect(firstCancel).toEqual({ ok: true })
+    expect(controlled.child.kill).toHaveBeenCalledTimes(1)
+    expect(stagingDirsIn(services.paths)).toEqual([])
+
+    const secondCancel = await call<{ ok: boolean }>(handlers, "accountAddCancel", { pendingID: start.pendingID })
+    expect(secondCancel).toEqual({ ok: false })
+  })
+
+  it("second accountAddStart cancels the first pending login and cleans its staging directory", async () => {
+    const services = makeServices()
+    const first = makeControlledChild()
+    const second = makeControlledChild()
+    mockedSpawn.mockReturnValueOnce(first.child).mockReturnValueOnce(second.child)
+    const ctx = registerRpc(services)
+    const handlers = await handlersOf(ctx)
+
+    const s1Promise = call<{ ok: boolean; pendingID: string }>(handlers, "accountAddStart", {})
+    await Promise.resolve()
+    await Promise.resolve()
+    first.emitStdout("https://accounts.example.com/first\n")
+    const s1 = await s1Promise
+
+    const s2Promise = call<{ ok: boolean; pendingID: string }>(handlers, "accountAddStart", {})
+    await Promise.resolve()
+    await Promise.resolve()
+    second.emitStdout("https://accounts.example.com/second\n")
+    const s2 = await s2Promise
+
+    expect(first.child.kill).toHaveBeenCalledTimes(1)
+    expect(second.child.kill).not.toHaveBeenCalled()
+    expect(stagingDirsIn(services.paths)).toEqual([`${STAGING_PREFIX}${s2.pendingID}`])
+
+    const staleComplete = await call<{ ok: boolean; message: string }>(handlers, "accountAddComplete", {
+      pendingID: s1.pendingID,
+      code: "OLD-CODE",
+    })
+    expect(staleComplete.ok).toBe(false)
+    expect(staleComplete.message).toBe("login session expired; start again")
+
+    // Clean up second pending login.
+    await call(handlers, "accountAddCancel", { pendingID: s2.pendingID })
+    expect(stagingDirsIn(services.paths)).toEqual([])
+  })
+
+  it("concurrent accountAddComplete rejects the second call without double stdin write", async () => {
+    const services = makeServices()
+    services.profiles.list.mockResolvedValue([])
+    services.run.mockResolvedValueOnce({ code: 0, stdout: "Signed in as race@example.com\n", stderr: "" })
+    const controlled = makeControlledChild()
+    mockedSpawn.mockReturnValueOnce(controlled.child)
+    const ctx = registerRpc(services)
+    const handlers = await handlersOf(ctx)
+
+    const startPromise = call<{ ok: boolean; pendingID: string }>(handlers, "accountAddStart", {})
+    await Promise.resolve()
+    await Promise.resolve()
+    controlled.emitStdout("https://accounts.example.com/race\n")
+    const start = await startPromise
+
+    const firstCompletePromise = call<{ ok: boolean; accountID?: string; action?: string }>(
+      handlers,
+      "accountAddComplete",
+      { pendingID: start.pendingID, code: "FIRST" },
+    )
+    const secondComplete = await call<{ ok: boolean; message: string }>(
+      handlers,
+      "accountAddComplete",
+      { pendingID: start.pendingID, code: "SECOND" },
+    )
+    expect(secondComplete).toEqual({ ok: false, message: "login session expired; start again" })
+    expect(controlled.child.stdin.write).toHaveBeenCalledTimes(1)
+    expect(controlled.child.stdin.write).toHaveBeenCalledWith("FIRST\n")
+
+    controlled.emitExit(0)
+    const firstComplete = await firstCompletePromise
+    expect(firstComplete.ok).toBe(true)
+    expect(firstComplete.action).toBe("added")
+    expect(services.profiles.registerPromotedAccount).toHaveBeenCalledTimes(1)
+    expect(stagingDirsIn(services.paths)).toEqual([])
+  })
+
+  it("RPC dispose() cleans up live pending add logins, pending reauth logins, and staging dirs", async () => {
+    const services = makeServices()
+    const workHome = join(services.paths.profilesDir, "work", "home")
+    mkdirSync(workHome, { recursive: true })
+    services.profiles.list.mockResolvedValue([
+      { id: "work", home: workHome, builtin: false, ownership: "plugin", currentDefault: true },
+    ])
+    services.auth.status.mockResolvedValueOnce({ signedIn: false, message: "not signed in" })
+
+    const addChild = makeControlledChild()
+    const reauthChild = makeControlledChild()
+    mockedSpawn.mockReturnValueOnce(addChild.child).mockReturnValueOnce(reauthChild.child)
+    const ctx = registerRpc(services)
+    const registration = await ctx.promise
+    const handlers = await handlersOf(ctx)
+
+    const addPromise = call<{ ok: boolean; pendingID: string }>(handlers, "accountAddStart", {})
+    await Promise.resolve()
+    await Promise.resolve()
+    addChild.emitStdout("https://accounts.example.com/add-live\n")
+    const addStart = await addPromise
+
+    const reauthPromise = call<{ ok: boolean; url?: string }>(handlers, "accountReauthStart", { accountID: "work" })
+    await Promise.resolve()
+    await Promise.resolve()
+    reauthChild.emitStdout("https://accounts.example.com/reauth-live\n")
+    await reauthPromise
+
+    expect(stagingDirsIn(services.paths)).toEqual([`${STAGING_PREFIX}${addStart.pendingID}`])
+    await registration.dispose()
+
+    expect(addChild.child.kill).toHaveBeenCalledTimes(1)
+    expect(reauthChild.child.kill).toHaveBeenCalledTimes(1)
+    expect(stagingDirsIn(services.paths)).toEqual([])
+    const afterDispose = await call<{ ok: boolean }>(handlers, "accountAddCancel", { pendingID: addStart.pendingID })
+    expect(afterDispose).toEqual({ ok: false })
+  })
+
+  it("accountAddStart TTL timer kills expired pending login and removes staging directory", async () => {
+    vi.useFakeTimers()
+    try {
+      const services = makeServices()
+      const controlled = makeControlledChild()
+      mockedSpawn.mockReturnValueOnce(controlled.child)
+      const ctx = registerRpc(services)
+      const handlers = await handlersOf(ctx)
+
+      const startPromise = call<{ ok: boolean; pendingID: string }>(handlers, "accountAddStart", {})
+      await Promise.resolve()
+      await Promise.resolve()
+      controlled.emitStdout("https://accounts.example.com/ttl\n")
+      const start = await startPromise
+      expect(stagingDirsIn(services.paths)).toEqual([`${STAGING_PREFIX}${start.pendingID}`])
+
+      vi.advanceTimersByTime(5 * 60 * 1000)
+
+      expect(controlled.child.kill).toHaveBeenCalledTimes(1)
+      expect(stagingDirsIn(services.paths)).toEqual([])
+      const cancelAfterExpiry = await call<{ ok: boolean }>(handlers, "accountAddCancel", {
+        pendingID: start.pendingID,
+      })
+      expect(cancelAfterExpiry).toEqual({ ok: false })
+    } finally {
+      vi.useRealTimers()
+    }
+  })
 })
 
 describe("accountReauth, accountDelete, accountSelect, and remaining methods", () => {
@@ -963,6 +1290,42 @@ describe("accountReauth, accountDelete, accountSelect, and remaining methods", (
     expect(result.ok).toBe(true)
     expect(await services.emailHashes.get("other")).toBe(hashAccountEmail("shared@example.com"))
     expect(await services.emailHashes.get("work")).toBeUndefined()
+  })
+
+  it("accountReauthComplete re-reads profiles.list after exit before checking ownerStillExists", async () => {
+    const services = makeServices()
+    const workHome = join(services.paths.profilesDir, "work", "home")
+    const otherHome = join(services.paths.profilesDir, "other", "home")
+    mkdirSync(workHome, { recursive: true })
+    mkdirSync(otherHome, { recursive: true })
+    await services.emailHashes.set("other", hashAccountEmail("moved@example.com"))
+    const bothAccounts = [
+      { id: "work", home: workHome, builtin: false, ownership: "plugin" as const, currentDefault: false },
+      { id: "other", home: otherHome, builtin: false, ownership: "plugin" as const, currentDefault: true },
+    ]
+    const onlyWork = [
+      { id: "work", home: workHome, builtin: false, ownership: "plugin" as const, currentDefault: true },
+    ]
+    services.profiles.list
+      .mockResolvedValueOnce(bothAccounts) // accountReauthStart
+      .mockResolvedValueOnce(bothAccounts) // accountReauthComplete initial check
+      .mockResolvedValueOnce(onlyWork) // post-exit re-read: "other" was deleted mid-login
+    services.auth.status.mockResolvedValueOnce({
+      signedIn: true,
+      message: "signed in",
+      accountEmail: "moved@example.com",
+    })
+    mockedSpawn.mockReturnValueOnce(makeChild("https://accounts.example.com/moved\n", "", 0))
+    const ctx = registerRpc(services)
+    const handlers = await handlersOf(ctx)
+
+    await call(handlers, "accountReauthStart", { accountID: "work", force: true })
+    const result = await call<{ ok: boolean }>(handlers, "accountReauthComplete", {
+      accountID: "work",
+      code: "CODE",
+    })
+    expect(result.ok).toBe(true)
+    expect(await services.emailHashes.get("work")).toBe(hashAccountEmail("moved@example.com"))
   })
 
   it("accountReauthStart refuses missing home without spawning", async () => {

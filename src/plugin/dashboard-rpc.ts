@@ -57,6 +57,7 @@ import type { SettingsService, SaveResult, MigrateResult } from "./settings-serv
 const LOGIN_OUTPUT_CAP = 64 * 1024
 const LOGIN_START_TIMEOUT_MS = 30_000
 const LOGIN_COMPLETION_TIMEOUT_MS = 120_000
+const LOGIN_ADD_TTL_MS = 5 * 60 * 1000
 const STAGING_STATUS_TIMEOUT_MS = 60_000
 
 // Matches a sign-in URL emitted by `agy login --no-browser` on stdout or stderr.
@@ -71,6 +72,7 @@ interface PendingAddLogin extends PendingLogin {
   stagingID: string
   stagingDir: string
   home: string
+  ttlTimer?: NodeJS.Timeout
 }
 
 const pendingLogins = new Map<string, PendingLogin>()
@@ -82,10 +84,22 @@ function removePendingLogin(key: string, pending: PendingLogin): void {
   pending.child.kill()
 }
 
-function removePendingAddLogin(key: string, pending: PendingAddLogin): void {
-  if (pendingAddLogins.get(key) !== pending) return
+function cancelPendingAddLogin(key: string, pending?: PendingAddLogin): boolean {
+  const current = pendingAddLogins.get(key)
+  if (current === undefined) return false
+  if (pending !== undefined && current !== pending) return false
   pendingAddLogins.delete(key)
-  pending.child.kill()
+  if (current.ttlTimer !== undefined) {
+    clearTimeout(current.ttlTimer)
+    current.ttlTimer = undefined
+  }
+  try {
+    current.child.kill()
+  } catch {
+    // Best effort: child may have already exited.
+  }
+  removeStagingAccountHome(current.stagingDir)
+  return true
 }
 
 const Bench = z.object({
@@ -153,6 +167,14 @@ export const AntigravityDashboardRpc = Rpc.define({
         accountEmail: z.string().optional(),
         message: z.string(),
         manualCommand: z.string().optional(),
+      }),
+    },
+    accountAddCancel: {
+      input: z.object({
+        pendingID: z.string().min(1),
+      }),
+      output: z.object({
+        ok: z.boolean(),
       }),
     },
     accountReauthStart: {
@@ -333,7 +355,7 @@ export interface DashboardRpcServices {
   doctor: () => Promise<DoctorReport>
 }
 
-export function registerDashboardRpc(
+export async function registerDashboardRpc(
   ctx: {
     rpc: {
       register(
@@ -404,6 +426,10 @@ export function registerDashboardRpc(
     },
 
     accountAddStart: async () => {
+      for (const key of [...pendingAddLogins.keys()]) {
+        cancelPendingAddLogin(key)
+      }
+
       const { stagingID, stagingDir, home } = createStagingAccountHome(paths)
       const env = buildProfileEnvironment({
         baseEnv: process.env,
@@ -429,13 +455,18 @@ export function registerDashboardRpc(
         return { ok: false, message: "login did not produce a sign-in URL for new account" }
       }
 
-      pendingAddLogins.set(stagingID, {
+      const entry: PendingAddLogin = {
         child: capture.child,
         exit: capture.exit,
         stagingID,
         stagingDir,
         home,
-      })
+      }
+      entry.ttlTimer = setTimeout(() => {
+        cancelPendingAddLogin(stagingID, entry)
+      }, LOGIN_ADD_TTL_MS)
+      entry.ttlTimer.unref?.()
+      pendingAddLogins.set(stagingID, entry)
       return {
         ok: true,
         pendingID: stagingID,
@@ -444,16 +475,31 @@ export function registerDashboardRpc(
       }
     },
 
+    accountAddCancel: async (input) => {
+      return { ok: cancelPendingAddLogin(input.pendingID) }
+    },
+
     accountAddComplete: async (input) => {
       const pending = pendingAddLogins.get(input.pendingID)
       if (pending === undefined) {
         return { ok: false, message: "login session expired; start again" }
       }
+      // Claim the entry before writing to stdin or awaiting exit so concurrent
+      // completions cannot race on stdin.write, promotion, or cleanup.
+      pendingAddLogins.delete(input.pendingID)
+      if (pending.ttlTimer !== undefined) {
+        clearTimeout(pending.ttlTimer)
+        pending.ttlTimer = undefined
+      }
 
       const cleanupStaging = () => removeStagingAccountHome(pending.stagingDir)
       const stdin = pending.child.stdin
       if (stdin === null || !stdin.writable) {
-        removePendingAddLogin(input.pendingID, pending)
+        try {
+          pending.child.kill()
+        } catch {
+          // Best effort: child may have already exited.
+        }
         cleanupStaging()
         return { ok: false, message: "login session expired; start again" }
       }
@@ -462,7 +508,6 @@ export function registerDashboardRpc(
       stdin.end()
 
       const exitCode = await waitForLoginExit(pending)
-      removePendingAddLogin(input.pendingID, pending)
 
       if (exitCode === -1) {
         cleanupStaging()
@@ -702,8 +747,9 @@ export function registerDashboardRpc(
       if (verified.accountEmail !== undefined) {
         const candidateHash = hashAccountEmail(verified.accountEmail)
         const existingOwner = await emailHashes.findAccountByHash(candidateHash)
+        const latestList = existingOwner !== undefined ? await profiles.list() : []
         const ownerStillExists =
-          existingOwner !== undefined && list.some((entry) => entry.id === existingOwner)
+          existingOwner !== undefined && latestList.some((entry) => entry.id === existingOwner)
         if (existingOwner === undefined || existingOwner === input.accountID || !ownerStillExists) {
           try {
             await emailHashes.set(input.accountID, candidateHash)
@@ -887,11 +933,12 @@ export function registerDashboardRpc(
     ) => jsonReady(await handler(input, context))) as DashboardHandlerMap[K]
   }
 
-  return ctx.rpc.register(AntigravityDashboardRpc, {
+  const registration = await ctx.rpc.register(AntigravityDashboardRpc, {
     status: wrap("status"),
     accounts: wrap("accounts"),
     accountAddStart: wrap("accountAddStart"),
     accountAddComplete: wrap("accountAddComplete"),
+    accountAddCancel: wrap("accountAddCancel"),
     accountReauthStart: wrap("accountReauthStart"),
     accountReauthComplete: wrap("accountReauthComplete"),
     accountLoginStatus: wrap("accountLoginStatus"),
@@ -906,6 +953,18 @@ export function registerDashboardRpc(
     migrate: wrap("migrate"),
     doctor: wrap("doctor"),
   })
+
+  return {
+    dispose: async () => {
+      for (const key of [...pendingAddLogins.keys()]) {
+        cancelPendingAddLogin(key)
+      }
+      for (const [key, pending] of [...pendingLogins.entries()]) {
+        removePendingLogin(key, pending)
+      }
+      await registration.dispose()
+    },
+  }
 }
 
 async function waitForLoginExit(pending: PendingLogin): Promise<number> {

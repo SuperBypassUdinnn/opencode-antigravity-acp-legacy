@@ -509,11 +509,14 @@ export class ProfileService {
         throw new Error(`account "${accountID}" not found`)
       }
       if (
+        !this.isLegacyEscapeHatch(latest) &&
         accountID === BUILTIN_LEGACY_NAME &&
-        this.migrationResult?.status === "fallback-legacy" &&
         accountEntry.home === builtinProfileHome(this.deps.paths)
       ) {
-        throw new Error(`the built-in "${BUILTIN_LEGACY_NAME}" profile cannot be deleted`)
+        const migration = this.ensureLegacyMigrationChecked()
+        if (migration.status === "fallback-legacy") {
+          throw new Error(`the built-in "${BUILTIN_LEGACY_NAME}" profile cannot be deleted`)
+        }
       }
       if (this.deps.activity.hasLiveTurn(accountID)) {
         throw new Error(`account "${accountID}" has a live turn; deletion is blocked`)

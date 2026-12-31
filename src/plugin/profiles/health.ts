@@ -244,9 +244,9 @@ interface ProfileHealthServiceDeps {
   manager: ProfileRuntimeManager
   sessionBindings: SessionProfileStore
   storage: OpencodeStorage
-  // Current built-in profile id (config.builtin_profile_name, default "system"),
-  // or a dynamic resolver returning the latest value after live renames.
-  // The legacy id "default" is transparently aliased to it.
+  // Legacy built-in account id (default "system"), or a dynamic resolver
+  // returning the latest value. The legacy id "default" is transparently
+  // aliased to it.
   builtinName?: string | (() => string)
 }
 

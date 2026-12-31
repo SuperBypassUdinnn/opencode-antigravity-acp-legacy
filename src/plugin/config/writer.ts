@@ -389,11 +389,16 @@ export async function writeUserConfig(input: {
   return withPluginLock(configPath, async () => {
     let existing: Record<string, unknown> | undefined
     if (existsSync(configPath)) {
+      let raw: unknown
       try {
-        existing = JSON.parse(readFileSync(configPath, "utf-8")) as Record<string, unknown>
+        raw = JSON.parse(readFileSync(configPath, "utf-8"))
       } catch (error) {
         throw new Error(`cannot write user config: ${configPath} contains invalid JSON (${String(error)})`)
       }
+      if (!isPlainRecord(raw)) {
+        throw new Error(`cannot write user config: ${configPath} must contain a JSON object`)
+      }
+      existing = raw
     }
 
     const removedKeys: string[] = []

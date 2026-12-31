@@ -772,6 +772,21 @@ describe("staging account home lifecycle", () => {
     expect(existsSync(outside)).toBe(true);
   });
 
+  it("promoteStagingAccountHome rejects non-UUIDv4 staging IDs", () => {
+    const root = makeRoot();
+    const paths = makePaths(join(root, "state"));
+
+    for (const badID of [
+      "not-a-uuid",
+      "11111111-1111-1111-8111-111111111111", // version 1
+      "11111111-1111-4111-1111-111111111111", // invalid variant
+      "AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA", // uppercase
+      "../escape",
+    ]) {
+      expect(() => promoteStagingAccountHome({ paths, stagingID: badID })).toThrow(/invalid staging account id/i);
+    }
+  });
+
   it("removeStagingAccountHome deletes a staging directory, is a no-op when missing, and never follows symlinks", () => {
     const root = makeRoot();
     const paths = makePaths(join(root, "state"));

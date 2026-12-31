@@ -595,6 +595,34 @@ describe("ProfileService.deleteProfile (uniform v3 deletion)", () => {
     })
   })
 
+  it("blocks deleting system on a fresh ProfileService before list() when migration falls back to legacy mode", async () => {
+    const f = createFixture()
+    const legacyRoot = join(f.root, "legacy-managed-fresh")
+    mkdirSync(legacyRoot, { recursive: true })
+    const systemHome = builtinProfileHome(f.paths)
+    f.writeConfig({
+      ...DEFAULT_CONFIG,
+      config_version: 3,
+      default_account: "system",
+      accounts: { system: { home: systemHome } },
+    })
+    const service = f.newService({
+      managedGeminiRoot: () => legacyRoot,
+      migrationRename: () => {
+        const err = new Error("cross-device link") as NodeJS.ErrnoException
+        err.code = "EXDEV"
+        throw err
+      },
+    })
+
+    await expect(service.deleteProfile("system", { deleteHome: true })).rejects.toThrow(
+      /cannot be deleted/i,
+    )
+    expect(readConfigFile(f.paths.userConfigPath).accounts).toEqual({
+      system: { home: systemHome },
+    })
+  })
+
   it("auto-promotes first remaining account when deleting default_account and returns newDefaultAccountID", async () => {
     const f = createFixture()
     const service = f.newService()

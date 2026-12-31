@@ -405,6 +405,7 @@ export async function showStatus(ctx: DashboardContext): Promise<void> {
 
     const lines: string[] = []
     let canRetry = false
+    let retryAccount: AccountEntry | undefined
 
     if (result.accountCount === 0 || result.defaultAccount === undefined) {
       lines.push(NO_ACCOUNT_EMPTY_MESSAGE)
@@ -429,7 +430,8 @@ export async function showStatus(ctx: DashboardContext): Promise<void> {
         lines.push(`Bench: ${result.bench.kind}: ${result.bench.message}${result.bench.appealUrl ? ` appeal: ${result.bench.appealUrl}` : ""}`)
       }
       lines.push("Runtime: ACP via agy (opencode-antigravity-acp)")
-      canRetry = result.bench !== undefined && result.activeAccount !== undefined
+      retryAccount = result.activeAccount ?? result.defaultAccount
+      canRetry = result.bench !== undefined && retryAccount !== undefined
     }
 
     const bindings: Record<string, "refresh" | "retry"> = canRetry
@@ -457,16 +459,17 @@ export async function showStatus(ctx: DashboardContext): Promise<void> {
       force = true
       continue
     }
-    if (action === "retry" && canRetry && result.bench !== undefined && result.activeAccount !== undefined) {
-      const label = formatAccountDisplayLabel(result.activeAccount)
+    if (action === "retry" && canRetry && result.bench !== undefined && retryAccount !== undefined) {
+      const label = formatAccountDisplayLabel(retryAccount)
+      const kindLabel = result.activeAccount !== undefined ? "session" : "default"
       const confirmed = await ui.dialog.confirm({
         title: "Retry after review",
-        message: `The session account ${label} is benched (${result.bench.kind}). Clearing the bench requires an explicit retry after review. Retry now?`,
+        message: `The ${kindLabel} account ${label} is benched (${result.bench.kind}). Clearing the bench requires an explicit retry after review. Retry now?`,
         label: { confirm: "Retry", cancel: "Later" },
       })
       if (confirmed === true) {
         try {
-          await rpc.accountRetryAfterReview({ accountID: result.activeAccount.id })
+          await rpc.accountRetryAfterReview({ accountID: retryAccount.id })
           ctx.onStateChanged?.()
           await ui.toast.show({
             title: "Bench cleared",
@@ -531,7 +534,14 @@ export async function showAddAccount(ctx: DashboardContext): Promise<string | un
     title: "Paste authorization code",
     description: "Paste the code from the sign-in page.",
   })
-  if (code === undefined || code === "") return undefined
+  if (code === undefined || code === "") {
+    try {
+      await rpc.accountAddCancel?.({ pendingID: started.pendingID })
+    } catch {
+      // Best-effort cancellation: TTL cleanup also reclaims abandoned staging homes.
+    }
+    return undefined
+  }
 
   let result
   try {

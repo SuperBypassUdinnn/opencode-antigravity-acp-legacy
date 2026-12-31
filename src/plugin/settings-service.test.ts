@@ -446,4 +446,61 @@ describe("SettingsService.migrate", () => {
     expect(result.value.backup).toBeUndefined();
     expect(f.readConfig().acp_idle_ms).toBe(120000);
   });
+
+  it("does not fail user migration when project .opencode/antigravity.json contains invalid JSON", async () => {
+    const f = createFixture();
+    f.writeConfig({
+      config_version: 2,
+      profiles: { work: { home: "/tmp/work" } },
+      default_profile: "work",
+      max_profiles: 5,
+    });
+    const projectDir = join(f.directory, ".opencode");
+    mkdirSync(projectDir, { recursive: true });
+    writeFileSync(join(projectDir, "antigravity.json"), "{ invalid project json", "utf-8");
+    const service = f.newService();
+
+    const result = await service.migrate();
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) throw new Error("expected ok");
+    expect(result.value.removedKeys).toEqual(["max_profiles"]);
+    expect(f.readConfig().config_version).toBe(3);
+    expect(f.readConfig().accounts).toEqual({ work: { home: "/tmp/work" } });
+    expect(f.readConfig().default_account).toBe("work");
+  });
+
+  it("preserves legacy system account via resolveBuiltinHome during v2-to-v3 migration", async () => {
+    const f = createFixture();
+    f.writeConfig({
+      config_version: 2,
+      profiles: { work: { home: "/tmp/work" } },
+      default_profile: "default",
+      builtin_profile_name: "system",
+      max_profiles: 5,
+      custom_unknown: "keep-me",
+    });
+    const service = new SettingsService({
+      directory: f.directory,
+      configDirectory: f.configDir,
+      env: f.env,
+      resolveBuiltinHome: (name) => ({ home: `/derived/${name}`, include: true }),
+    });
+
+    const result = await service.migrate();
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) throw new Error("expected ok");
+    expect(result.value.backup).toBeDefined();
+    expect(result.value.removedKeys).toEqual(["builtin_profile_name", "max_profiles"]);
+    expect(result.value.preservedUnknownKeys).toEqual(["custom_unknown"]);
+    const saved = f.readConfig() as Record<string, unknown>;
+    expect(saved.config_version).toBe(3);
+    expect(saved.default_account).toBe("system");
+    expect(saved.accounts).toEqual({
+      work: { home: "/tmp/work" },
+      system: { home: "/derived/system" },
+    });
+    expect(saved.custom_unknown).toBe("keep-me");
+  });
 });

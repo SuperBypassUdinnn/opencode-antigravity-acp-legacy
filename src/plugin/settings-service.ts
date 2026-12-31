@@ -1,4 +1,4 @@
-// Purpose: Stateless dashboard service for listing, saving, and migrating v2 configuration; re-reads config on every call, writes only the user config via writeUserConfig, and blocks profile lifecycle keys from settings saves.
+// Purpose: Stateless dashboard service for listing, saving, and migrating v3 configuration; re-reads config on every call, writes only the user config via writeUserConfig, and blocks profile lifecycle keys from settings saves.
 // Data & Logic Flow: list builds SettingView for every registry key with effective value, provenance, validation status, editable flag, and risk; save validates unknown/not-editable/risky keys, requires confirmation for risky writes, then calls writeUserConfig and marks restart pending for changed spawn keys; migrate refuses invalid JSON and otherwise writes with reason explicit-migration.
 // Key Components: SettingsService, SettingView, SaveResult, MigrateResult, SettingsServiceDeps, PROFILE_LIFECYCLE_KEYS
 
@@ -20,7 +20,7 @@
 import { z } from "zod"
 import { type AntigravityConfig, DEFAULT_CONFIG, SETTINGS, settingDefinition, type SettingKey } from "./config/registry"
 import { loadConfigState, type ConfigDiagnostic, type LoadedConfig } from "./config/loader"
-import { writeUserConfig, type BackupInfo } from "./config/writer"
+import { migrateUserConfigV2ToV3, writeUserConfig, type BackupInfo } from "./config/writer"
 import { createLogger } from "./logger"
 
 const log = createLogger("settings-service")
@@ -112,6 +112,8 @@ export interface SettingsServiceDeps {
   configDirectory: string
   env?: NodeJS.ProcessEnv
   markRestartPending?: (keys: SettingKey[]) => void
+  /** Optional resolver preserving the legacy builtin account during v2-to-v3 migration. */
+  resolveBuiltinHome?: (legacyBuiltinName: string) => { home: string; include: boolean }
 }
 
 interface SaveOk {
@@ -143,12 +145,14 @@ export class SettingsService {
   private readonly configDirectory: string
   private readonly env: NodeJS.ProcessEnv | undefined
   private readonly markRestartPending: (keys: SettingKey[]) => void
+  private readonly resolveBuiltinHome: SettingsServiceDeps["resolveBuiltinHome"]
 
   constructor(deps: SettingsServiceDeps) {
     this.directory = deps.directory
     this.configDirectory = deps.configDirectory
     this.env = deps.env
     this.markRestartPending = deps.markRestartPending ?? (() => undefined)
+    this.resolveBuiltinHome = deps.resolveBuiltinHome
   }
 
   async list(): Promise<{
@@ -296,11 +300,50 @@ export class SettingsService {
 
   async migrate(): Promise<MigrateResult> {
     const loaded = loadConfigState(this.directory, this.env)
-    if (!loaded.usable) {
+    const userInvalid = loaded.diagnostics.some(
+      (diagnostic) => diagnostic.source === "user" && diagnostic.code === "invalid-json",
+    )
+    if (userInvalid) {
       return {
         ok: false,
         code: "invalid-json",
         message: `user config at ${loaded.sources.user.path} is invalid JSON; migration refused`,
+      }
+    }
+
+    if (
+      this.resolveBuiltinHome !== undefined &&
+      loaded.sources.user.exists &&
+      loaded.sources.user.version !== 3
+    ) {
+      let migrated: Awaited<ReturnType<typeof migrateUserConfigV2ToV3>>
+      try {
+        migrated = await migrateUserConfigV2ToV3({
+          directory: this.configDirectory,
+          env: this.env,
+          resolveBuiltinHome: this.resolveBuiltinHome,
+        })
+      } catch (error) {
+        return {
+          ok: false,
+          code: "invalid-json",
+          message: `migration failed: ${error instanceof Error ? error.message : String(error)}`,
+        }
+      }
+      if (migrated.migrated) {
+        const preservedUnknownKeys = loaded.diagnostics
+          .filter((diagnostic) => diagnostic.source === "user" && diagnostic.code === "unknown-key" && diagnostic.key !== undefined)
+          .map((diagnostic) => diagnostic.key!)
+          .sort()
+        return {
+          ok: true,
+          value: {
+            path: migrated.path,
+            backup: migrated.backup,
+            removedKeys: migrated.removedKeys,
+            preservedUnknownKeys,
+          },
+        }
       }
     }
 

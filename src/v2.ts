@@ -129,17 +129,18 @@ export const AntigravityV2Plugin = Plugin.define({
     const userMcpScope =
       preloaded.provenance.acp_mcp_scope === "user" ? preloaded.config.acp_mcp_scope : "managed"
     const preloadedLegacyMode = userGeminiDir !== "" || userMcpScope !== "managed"
+    const resolveBuiltinHome = () => {
+      const derivedHome = builtinProfileHome(paths)
+      return {
+        home: derivedHome,
+        include: existsSync(derivedHome) || existsSync(managedGeminiDir()) || preloadedLegacyMode,
+      }
+    }
     try {
       const migration = await migrateUserConfigV2ToV3({
         directory: paths.configDir,
         env: process.env,
-        resolveBuiltinHome: () => {
-          const derivedHome = builtinProfileHome(paths)
-          return {
-            home: derivedHome,
-            include: existsSync(derivedHome) || existsSync(managedGeminiDir()) || preloadedLegacyMode,
-          }
-        },
+        resolveBuiltinHome,
       })
       if (migration.migrated) {
         log.info("migrated user config from v2 to v3", {
@@ -630,6 +631,7 @@ export const AntigravityV2Plugin = Plugin.define({
       directory: ctx.location.directory,
       configDirectory: paths.configDir,
       env: process.env,
+      resolveBuiltinHome,
     })
     const emptyDoctorReport = (): DoctorReport => {
       return {
