@@ -55,6 +55,30 @@ describe("opencode session store", () => {
     expect(loaded?.fingerprintVersion).toBeUndefined()
   })
 
+  it("preserves compactionEpoch across round-trips and drops invalid or empty values", async () => {
+    const epochRecord: AcpSessionRecord = {
+      ...record,
+      keyID: "primary:ses_epoch",
+      compactionEpoch: "msg_cmp_1",
+    }
+    await store.save(epochRecord)
+    expect(await store.load("primary:ses_epoch")).toEqual(epochRecord)
+
+    storage.set("acp/session/default/primary:ses_epoch_empty", {
+      ...record,
+      keyID: "primary:ses_epoch_empty",
+      compactionEpoch: "",
+    })
+    expect((await store.load("primary:ses_epoch_empty"))?.compactionEpoch).toBeUndefined()
+
+    storage.set("acp/session/default/primary:ses_epoch_invalid", {
+      ...record,
+      keyID: "primary:ses_epoch_invalid",
+      compactionEpoch: 123,
+    })
+    expect((await store.load("primary:ses_epoch_invalid"))?.compactionEpoch).toBeUndefined()
+  })
+
   it("preserves checkpoints and pendingPruneSessionIDs across round-trips and drops invalid entries", async () => {
     const cpRecord: AcpSessionRecord = {
       ...record,

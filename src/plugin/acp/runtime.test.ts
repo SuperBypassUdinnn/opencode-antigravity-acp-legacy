@@ -5468,6 +5468,109 @@ describe("AcpRuntime compaction epoch (R14)", () => {
       newSessionSpy.mockRestore()
     }
   })
+
+  it("reuses the primary session across createOpencodeSessionStore round-trips with the same compactionEpoch", async () => {
+    const kv = new Map<string, unknown>()
+    const store = createOpencodeSessionStore({
+      get: async (k) => kv.get(k),
+      set: async (k, v) => {
+        kv.set(k, JSON.parse(JSON.stringify(v)))
+      },
+      remove: async (k) => {
+        kv.delete(k)
+      },
+    })
+    const { fake, methodCount } = spawnSpy("pong", { sessionCount: 4, distinctSessionIds: true })
+    const runtime = buildRuntime(fake, { store })
+    const sink = { onUpdate: (_update: AcpUpdate): void => {} }
+    const a1: GeminiContent = { role: "model", parts: [{ text: "a1" }] }
+    try {
+      const t1 = await (await runtime.startTurn({ key, modelId, contents: [u1], compactionEpoch: epochOne }, sink)).done
+      expect((await store.load("primary:ses_1"))?.compactionEpoch).toBe("msg_cmp_1")
+
+      // Same compactionEpoch on turn 2 must decode from store and reuse the agy session instead of freshCompaction.
+      const t2 = await (
+        await runtime.startTurn({ key, modelId, contents: [u1, a1, u2], compactionEpoch: epochOne }, sink)
+      ).done
+      expect(t2.sessionId).toBe(t1.sessionId)
+      expect(methodCount("session/new")).toBe(1)
+      expect((await store.load("primary:ses_1"))?.compactionEpoch).toBe("msg_cmp_1")
+    } finally {
+      await runtime.dispose()
+    }
+  })
+
+  it("preserves compactionEpoch across in-place compaction rollback when primary was loaded from store", async () => {
+    const uuidPrimary = "93000000-0000-4000-8000-000000000001"
+    const uuidSnap = "93000000-0000-4000-8000-000000000002"
+    const uuidAux = "93000000-0000-4000-8000-000000000003"
+    const primaryKeyID = "primary:ses_1"
+    const compactionKey = { kind: "aux" as const, openCodeSessionID: "ses_1", requestKind: "compaction" as const }
+    const a1: GeminiContent = { role: "model", parts: [{ text: "a1" }] }
+    const compactPrompt: GeminiContent = { role: "user", parts: [{ text: "summarize" }] }
+
+    let newIdx = 0
+    const newSpy = vi.spyOn(AcpConnection.prototype, "newSession").mockImplementation(async () => ({
+      sessionId: [uuidPrimary, uuidAux][newIdx++] ?? uuidAux,
+      models: { currentModelId: modelId, availableModels: [] },
+    }))
+    const forkSpy = vi.spyOn(AcpConnection.prototype, "forkSession").mockResolvedValue({
+      sessionId: uuidSnap,
+      models: { currentModelId: modelId, availableModels: [] },
+    })
+    const loadSpy = vi.spyOn(AcpConnection.prototype, "loadSession").mockResolvedValue({
+      sessionId: uuidSnap,
+      models: { currentModelId: modelId, availableModels: [] },
+    })
+    const promptSpy = vi.spyOn(AcpConnection.prototype, "prompt").mockResolvedValue({ stopReason: "end_turn" })
+
+    const kv = new Map<string, unknown>()
+    const store = createOpencodeSessionStore({
+      get: async (k) => kv.get(k),
+      set: async (k, v) => {
+        kv.set(k, JSON.parse(JSON.stringify(v)))
+      },
+      remove: async (k) => {
+        kv.delete(k)
+      },
+    })
+    const runtime = buildRuntime(createFakeAgy("pong"), {
+      store,
+      config: { compactionStrategy: "in-place" },
+    })
+    const sink = { onUpdate: (_update: AcpUpdate): void => {} }
+    try {
+      await (await runtime.startTurn({ key, modelId, contents: [u1], compactionEpoch: epochOne }, sink)).done
+      expect((await store.load(primaryKeyID))?.compactionEpoch).toBe("msg_cmp_1")
+
+      // Drop only the in-memory sessionMap entry while keeping the primary session loaded on the connection
+      // so startInPlaceCompaction hits the store.load() fallback path.
+      const internal = runtime as unknown as { sessionMap: { delete: (k: string) => void } }
+      internal.sessionMap.delete(primaryKeyID)
+
+      // Fail the in-place compaction prompt so rollbackInPlaceCompaction restores the session and persists it.
+      promptSpy.mockRejectedValueOnce(new Error("compaction boom"))
+      const outcome = await (
+        await runtime.startTurn({ key: compactionKey, modelId, contents: [u1, a1, compactPrompt] }, sink)
+      ).done
+      expect(outcome.sessionId).toBe(uuidAux)
+      expect((await store.load(primaryKeyID))?.agySessionID).toBe(uuidSnap)
+      expect((await store.load(primaryKeyID))?.compactionEpoch).toBe("msg_cmp_1")
+
+      // Next primary turn with the same epoch must stay on the rolled-back snapshot instead of freshCompaction.
+      const afterRollback = await (
+        await runtime.startTurn({ key, modelId, contents: [u1, a1, u2], compactionEpoch: epochOne }, sink)
+      ).done
+      expect(afterRollback.sessionId).toBe(uuidSnap)
+      expect(newSpy).toHaveBeenCalledTimes(2)
+    } finally {
+      await runtime.dispose()
+      newSpy.mockRestore()
+      forkSpy.mockRestore()
+      loadSpy.mockRestore()
+      promptSpy.mockRestore()
+    }
+  })
 })
 
 describe("Batch A Task 4: cold-start loadSession retry, driftResync commit, and cross-model in-place compaction", () => {
