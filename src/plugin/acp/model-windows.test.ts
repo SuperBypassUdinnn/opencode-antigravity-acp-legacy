@@ -21,8 +21,8 @@ describe("acpBaseModelWindow", () => {
   })
 
   it("returns the base window for claude 5.5 models", () => {
-    expect(acpBaseModelWindow("claude-opus-5-5-medium")).toEqual({ context: 200_000, output: 64_000 })
-    expect(acpBaseModelWindow("claude-sonnet-5-5-high")).toEqual({ context: 200_000, output: 64_000 })
+    expect(acpBaseModelWindow("claude-opus-5-5-medium")).toEqual({ context: 1_000_000, output: 64_000 })
+    expect(acpBaseModelWindow("claude-sonnet-5-5-high")).toEqual({ context: 1_000_000, output: 64_000 })
   })
 
   it("returns undefined for a model with no ACP base window", () => {
@@ -40,7 +40,7 @@ describe("acpModelLimits", () => {
 
   it("advertises the full context window for claude models with their own output", () => {
     const limits = acpModelLimits("claude-opus-5-5-medium")
-    expect(limits.context).toBe(200_000)
+    expect(limits.context).toBe(1_000_000)
     expect(limits.output).toBe(64_000)
   })
 

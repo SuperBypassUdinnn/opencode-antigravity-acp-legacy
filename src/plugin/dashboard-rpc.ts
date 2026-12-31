@@ -306,8 +306,8 @@ export function registerDashboardRpc(
       if (defaultProfile === undefined) throw new Error("the built-in profile is not available")
       const activeProfile = input.sessionID !== undefined ? await profiles.resolveForSession(input.sessionID) : defaultProfile
       const login = input.force === true
-        ? await auth.status(defaultProfile.id, { force: true })
-        : await auth.status(defaultProfile.id)
+        ? await auth.status(activeProfile.id, { force: true })
+        : await auth.status(activeProfile.id)
       const bench = activeProfile.id !== defaultProfile.id ? await health.get(activeProfile.id) : undefined
       return {
         activeProfile: activeProfile.builtin === true ? undefined : pickProfile(activeProfile),

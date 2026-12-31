@@ -16,7 +16,7 @@ describe("acpModelLimits", () => {
       output: 262_144,
     })
     expect(acpModelLimits("claude-opus-5-5-medium")).toEqual<AcpModelLimits>({
-      context: 200_000,
+      context: 1_000_000,
       output: 64_000,
     })
   })
