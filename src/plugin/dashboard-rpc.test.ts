@@ -184,6 +184,7 @@ function makeServices() {
     observe: vi.fn(),
     invalidate: vi.fn((_profileID?: string) => undefined),
   }
+  const disposeProfileStack = vi.fn(async (_profileID: string) => undefined)
   const settings = {
     list: vi.fn(async () => ({ settings: [] as SettingView[], diagnostics: [] as ConfigDiagnostic[], ignoredKeys: [] })),
     save: vi.fn(async (_input: { updates: Record<string, unknown>; confirmRisky: boolean }): Promise<SaveResult> => ({
@@ -213,7 +214,7 @@ function makeServices() {
     renameWarnings: [],
     incidents: [],
   }))
-  return { profiles, router, health, quota, auth, modelCatalog, settings, doctor }
+  return { profiles, router, health, quota, auth, modelCatalog, disposeProfileStack, settings, doctor }
 }
 
 function registerRpc(services: ReturnType<typeof makeServices>) {
@@ -623,6 +624,8 @@ describe("registerDashboardRpc routing", () => {
     expect(result.accountEmail).toBeUndefined()
     expect(result.manualCommand).toBe(`HOME="${workHome}" agy login --no-browser`)
     expect(services.auth.invalidate).toHaveBeenCalledWith("overwrite-fail")
+    expect(services.quota.invalidate).toHaveBeenCalledWith("overwrite-fail")
+    expect(services.disposeProfileStack).not.toHaveBeenCalled()
 
     const retryComplete = await call<{ ok: boolean; message: string }>(handlers, "profileLoginComplete", { profileID: "overwrite-fail", code: "another-code" })
     expect(retryComplete.ok).toBe(false)
@@ -706,6 +709,8 @@ describe("registerDashboardRpc routing", () => {
     expect(child.stdin.write).toHaveBeenCalledWith("AUTH-CODE\n")
     expect(child.stdin.write).toHaveBeenCalledBefore(child.stdin.end as unknown as Mock)
     expect(services.auth.invalidate).toHaveBeenCalledWith("pair-single")
+    expect(services.quota.invalidate).toHaveBeenCalledWith("pair-single")
+    expect(services.disposeProfileStack).toHaveBeenCalledWith("pair-single")
     expect(services.modelCatalog.invalidate).toHaveBeenCalledWith("pair-single")
     expect(services.auth.status).toHaveBeenNthCalledWith(2, "pair-single", { force: true })
     expect(result).toEqual({
@@ -714,6 +719,25 @@ describe("registerDashboardRpc routing", () => {
       alreadySignedIn: false,
       accountEmail: "new@example.com",
     })
+  })
+
+  it("profileLoginComplete keeps the sign-in result when disposing the old profile stack fails", async () => {
+    const workHome = "/tmp/ag-rpc-dispose-fail-home"
+    const services = makeServices()
+    const profile: ProfileInfo = { id: "dispose-fail", home: workHome, builtin: false, ownership: "plugin", currentDefault: false }
+    services.profiles.list.mockResolvedValueOnce([profile]).mockResolvedValueOnce([profile])
+    services.auth.status.mockResolvedValueOnce({ signedIn: true, message: "signed in", accountEmail: "new@example.com" })
+    services.disposeProfileStack.mockRejectedValueOnce(new Error("dispose failed"))
+    mockedSpawn.mockReturnValue(makeChild("https://accounts.example.com/device\n", "", 0))
+    const ctx = registerRpc(services)
+    const handlers = await handlersOf(ctx)
+
+    const start = await call<{ ok: boolean }>(handlers, "profileLoginStart", { profileID: "dispose-fail", force: true })
+    expect(start.ok).toBe(true)
+    const result = await call<{ ok: boolean; message: string }>(handlers, "profileLoginComplete", { profileID: "dispose-fail", code: "AUTH-CODE" })
+    expect(services.disposeProfileStack).toHaveBeenCalledWith("dispose-fail")
+    expect(result.ok).toBe(true)
+    expect(result.message).toBe("signed in to profile dispose-fail")
   })
 
   it("profileLoginComplete without a pending start returns 'login session expired; start again'", async () => {

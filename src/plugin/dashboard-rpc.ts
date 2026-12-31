@@ -285,6 +285,7 @@ export interface DashboardRpcServices {
   quota: QuotaService
   auth: AgyAuthService
   modelCatalog?: ProfileModelCatalogService
+  disposeProfileStack?: (profileID: string) => Promise<void>
   settings: SettingsService
   doctor: () => Promise<DoctorReport>
 }
@@ -297,7 +298,7 @@ export function registerDashboardRpc(
   },
   services: DashboardRpcServices,
 ): Promise<{ dispose(): Promise<void> }> {
-  const { profiles, router, health, quota, auth, modelCatalog, settings, doctor } = services
+  const { profiles, router, health, quota, auth, modelCatalog, disposeProfileStack, settings, doctor } = services
 
   const handlers: RpcHandlers<typeof AntigravityDashboardRpc> = {
     status: async (input) => {
@@ -480,6 +481,7 @@ export function registerDashboardRpc(
       }
 
       auth.invalidate(input.profileID)
+      quota.invalidate(input.profileID)
       modelCatalog?.invalidate(input.profileID)
       if (exitCode !== 0) {
         return loginFailure(profile.home, `login did not complete for profile ${input.profileID}`)
@@ -488,6 +490,15 @@ export function registerDashboardRpc(
       const verified = await auth.status(input.profileID, { force: true })
       if (!verified.signedIn) {
         return loginFailure(profile.home, `login did not complete for profile ${input.profileID}`)
+      }
+
+      // A live agy acp child caches the previous account's token and quota
+      // state in memory; dispose the profile stack so the next turn spawns a
+      // child authenticated with the new credentials.
+      try {
+        await disposeProfileStack?.(input.profileID)
+      } catch {
+        // Best-effort: a failed dispose still recycles when the stack goes idle.
       }
 
       return {
