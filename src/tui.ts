@@ -1,6 +1,6 @@
 // Purpose: /antigravity (alias /ag) TUI plugin registering dashboard/picker commands, reactive footer badges, pre-Turn-1 pending profile binding, fork /auth and /models hooks, and stock session.created fallback.
 // Data & Logic Flow: AntigravityTuiPlugin.setup builds a shared pending-profile store and BadgeSnapshot signal, binds footer slot claims guarded by active route and ACP provider, wires experimental.providerUi when available (falling back to ctx.data.on("session.created")), and dispatches dashboard/picker flows in src/tui/panels.ts.
-// Key Components: AntigravityTuiPlugin, BadgeSnapshot, formatProfileBadge, resolveBadgeColor, formatAuthEntryStatus, shouldRenderBadgeSlot
+// Key Components: AntigravityTuiPlugin, BadgeSnapshot, FooterDisplayPrefs, FooterQuotaBucket, FooterQuotaSnapshot, selectFooterQuotaGroup, formatFooterQuota, formatProfileBadge, resolveBadgeColor, formatAuthEntryStatus, shouldRenderBadgeSlot
 
 import type { Plugin } from "@opencode/plugin/tui"
 import type { RpcClient } from "@opencode/client"
@@ -11,6 +11,7 @@ import {
   showDashboard,
   showProfiles,
   showQuickProfilePicker,
+  showQuota,
   type DashboardContext,
 } from "./tui/panels"
 
@@ -37,6 +38,39 @@ const PENDING_PROFILE_STORAGE_KEY = "antigravity.pendingProfile"
 const DEFAULT_TERMINAL_WIDTH = 120
 
 export const BADGE_EMAIL_MIN_WIDTH = 96
+export const BADGE_QUOTA_MIN_WIDTH = 72
+export const QUOTA_WARN_PERCENT = 25
+export const QUOTA_ERROR_PERCENT = 10
+
+export interface FooterDisplayPrefs {
+  readonly showProfile: boolean
+  readonly showEmail: boolean
+  readonly showQuota: boolean
+}
+
+export const DEFAULT_FOOTER_DISPLAY_PREFS: FooterDisplayPrefs = {
+  showProfile: true,
+  showEmail: true,
+  showQuota: true,
+}
+
+export interface FooterQuotaBucket {
+  readonly window?: string
+  readonly group?: string
+  readonly remainingPercent?: number
+  readonly resetsAt?: string
+}
+
+export interface FooterQuotaSnapshot {
+  readonly profileID: string
+  readonly buckets: readonly FooterQuotaBucket[]
+  readonly fetchedAt: number
+}
+
+export interface FormattedFooterQuota {
+  readonly text: string
+  readonly tone: BadgeTone
+}
 
 export interface BadgeSnapshot {
   readonly profileID: string
@@ -96,36 +130,107 @@ interface PendingProfileStore {
   pendingProfileID?: string
 }
 
+/** Selects quota buckets matching the active model group, falling back to
+ * ungrouped text-fallback buckets only when no structured groups match. */
+export function selectFooterQuotaGroup(
+  buckets: readonly FooterQuotaBucket[],
+  modelID: string | undefined,
+): readonly FooterQuotaBucket[] {
+  const normalized = (modelID ?? "").toLowerCase()
+  const isClaudeOrGpt = normalized.includes("claude") || normalized.includes("gpt")
+  const matched = buckets.filter((bucket) => {
+    const group = (bucket.group ?? "").toLowerCase()
+    if (group === "") return false
+    return isClaudeOrGpt
+      ? group.includes("claude") || group.includes("gpt")
+      : group.includes("gemini")
+  })
+  if (matched.length > 0) return matched
+  const ungrouped = buckets.filter((bucket) => bucket.group === undefined || bucket.group === "")
+  return ungrouped
+}
+
+/** Formats active-model-group 5h and 1w remaining quota percentages and
+ * semantic warning/error tone for the footer. */
+export function formatFooterQuota(
+  buckets: readonly FooterQuotaBucket[],
+  modelID: string | undefined,
+  width: number,
+  prefs: FooterDisplayPrefs = DEFAULT_FOOTER_DISPLAY_PREFS,
+): FormattedFooterQuota | undefined {
+  if (!prefs.showQuota || width < BADGE_QUOTA_MIN_WIDTH) return undefined
+  const groupBuckets = selectFooterQuotaGroup(buckets, modelID)
+  const fiveHour = groupBuckets.find(
+    (bucket) =>
+      bucket.window === "5h" &&
+      typeof bucket.remainingPercent === "number" &&
+      Number.isFinite(bucket.remainingPercent),
+  )
+  const weekly = groupBuckets.find(
+    (bucket) =>
+      (bucket.window === "weekly" || bucket.window === "7d") &&
+      typeof bucket.remainingPercent === "number" &&
+      Number.isFinite(bucket.remainingPercent),
+  )
+  const parts: string[] = []
+  const percents: number[] = []
+  if (fiveHour?.remainingPercent !== undefined) {
+    parts.push(`5h ${Math.round(fiveHour.remainingPercent)}%`)
+    percents.push(fiveHour.remainingPercent)
+  }
+  if (weekly?.remainingPercent !== undefined) {
+    parts.push(`1w ${Math.round(weekly.remainingPercent)}%`)
+    percents.push(weekly.remainingPercent)
+  }
+  if (parts.length === 0) return undefined
+  const minPercent = Math.min(...percents)
+  const tone: BadgeTone =
+    minPercent <= QUOTA_ERROR_PERCENT
+      ? "error"
+      : minPercent <= QUOTA_WARN_PERCENT
+        ? "warning"
+        : "muted"
+  return { text: parts.join(" · "), tone }
+}
+
 /** Formats the active/pending profile badge text and semantic tone. Omits
  * `accountEmail` below 96 columns so surrounding footer controls never clip. */
-export function formatProfileBadge(snapshot: BadgeSnapshot, width: number): FormattedProfileBadge {
+export function formatProfileBadge(
+  snapshot: BadgeSnapshot,
+  width: number,
+  prefs: FooterDisplayPrefs = DEFAULT_FOOTER_DISPLAY_PREFS,
+): FormattedProfileBadge | undefined {
   const showEmail =
+    prefs.showEmail &&
     width >= BADGE_EMAIL_MIN_WIDTH &&
     snapshot.accountEmail !== undefined &&
     snapshot.accountEmail !== ""
+  if (!prefs.showProfile && !showEmail) return undefined
   if (snapshot.benched) {
+    const id = prefs.showProfile ? snapshot.profileID : snapshot.accountEmail
     return {
-      text: `ag: ${snapshot.profileID} (benched)`,
+      text: `ag: ${id} (benched)`,
       tone: "error",
     }
   }
   if (!snapshot.signedIn) {
+    const id = prefs.showProfile ? snapshot.profileID : snapshot.accountEmail
     return {
-      text: `ag: ${snapshot.profileID} (signed out)`,
+      text: `ag: ${id} (signed out)`,
       tone: "warning",
     }
   }
-  if (snapshot.pending) {
-    const suffix = showEmail ? ` (${snapshot.accountEmail}, next)` : " (next)"
-    return {
-      text: `ag: ${snapshot.profileID}${suffix}`,
-      tone: "base",
-    }
+  let label: string
+  if (prefs.showProfile && showEmail) {
+    label = `${snapshot.profileID} (${snapshot.accountEmail}${snapshot.pending ? ", next" : ""})`
+  } else if (prefs.showProfile) {
+    label = `${snapshot.profileID}${snapshot.pending ? " (next)" : ""}`
+  } else {
+    label = `${snapshot.accountEmail}${snapshot.pending ? " (next)" : ""}`
   }
-  const suffix = showEmail ? ` (${snapshot.accountEmail})` : ""
   return {
-    text: `ag: ${snapshot.profileID}${suffix}`,
-    tone: "muted",
+    text: `ag: ${label}`,
+    tone: snapshot.pending ? "base" : "muted",
   }
 }
 
@@ -216,6 +321,22 @@ function getExperimentalProviderUi(ctx: Plugin.Context): ExperimentalProviderUi 
   }
 }
 
+function readFooterDisplayPrefs(
+  settings: ReadonlyArray<{ readonly key?: unknown; readonly effective?: unknown }> | undefined,
+): FooterDisplayPrefs {
+  let showProfile = DEFAULT_FOOTER_DISPLAY_PREFS.showProfile
+  let showEmail = DEFAULT_FOOTER_DISPLAY_PREFS.showEmail
+  let showQuota = DEFAULT_FOOTER_DISPLAY_PREFS.showQuota
+  if (settings === undefined) return DEFAULT_FOOTER_DISPLAY_PREFS
+  for (const entry of settings) {
+    if (typeof entry.effective !== "boolean") continue
+    if (entry.key === "acp_footer_show_profile") showProfile = entry.effective
+    else if (entry.key === "acp_footer_show_email") showEmail = entry.effective
+    else if (entry.key === "acp_footer_show_quota") showQuota = entry.effective
+  }
+  return { showProfile, showEmail, showQuota }
+}
+
 function createPendingProfileAccessor(ctx: Plugin.Context): {
   get(): string | undefined
   set(id: string | undefined): void
@@ -267,17 +388,76 @@ export const AntigravityTuiPlugin = {
     }
 
     const [badge, setBadge] = createSignal<BadgeSnapshot | undefined>(undefined)
+    const [footerPrefs, setFooterPrefs] = createSignal<FooterDisplayPrefs>(DEFAULT_FOOTER_DISPLAY_PREFS)
+    const [quotaByProfile, setQuotaByProfile] = createSignal<
+      Readonly<Record<string, FooterQuotaSnapshot>>
+    >({})
     const [allowedModelIdsByProfile, setAllowedModelIdsByProfile] = createSignal<
       Readonly<Record<string, ReadonlySet<string>>>
     >({})
     const modelFetchInFlight = new Set<string>()
     const modelFetchAttempted = new Set<string>()
+    const quotaFetchInFlight = new Map<string, number>()
+    const quotaFetchAttempted = new Map<string, number>()
+    let quotaGeneration = 0
+    let footerPrefsSeq = 0
     let badgeForSessionID: string | undefined
     let refreshSeq = 0
     let inFlight = false
     let scheduled = false
     let scheduledAllowNonAcp = false
     let lastRefreshKey: string | undefined
+
+    const refreshFooterPrefs = async (): Promise<FooterDisplayPrefs> => {
+      if (typeof rpc.settingsList !== "function") return footerPrefs()
+      const seq = ++footerPrefsSeq
+      try {
+        const res = (await rpc.settingsList({})) as {
+          settings?: ReadonlyArray<{ readonly key?: unknown; readonly effective?: unknown }>
+        }
+        if (seq !== footerPrefsSeq) return footerPrefs()
+        const next = readFooterDisplayPrefs(res?.settings)
+        setFooterPrefs(next)
+        return next
+      } catch (error) {
+        // Fail open to current/default footer preferences; never block the badge.
+        void error
+        return footerPrefs()
+      }
+    }
+
+    const fetchFooterQuota = async (profileID: string): Promise<void> => {
+      if (typeof rpc.quotaGet !== "function") return
+      if (!footerPrefs().showQuota) return
+      const generation = quotaGeneration
+      if (quotaFetchInFlight.get(profileID) === generation) return
+      quotaFetchInFlight.set(profileID, generation)
+      quotaFetchAttempted.set(profileID, generation)
+      try {
+        const res = await rpc.quotaGet({ profileID, force: false })
+        if (generation !== quotaGeneration) return
+        if (res?.ok && Array.isArray(res.buckets)) {
+          const snapshot: FooterQuotaSnapshot = {
+            profileID,
+            buckets: res.buckets.map((bucket) => ({
+              window: bucket.window,
+              group: bucket.group,
+              remainingPercent: bucket.remainingPercent,
+              resetsAt: bucket.resetsAt,
+            })),
+            fetchedAt: res.fetchedAt,
+          }
+          setQuotaByProfile((prev) => ({ ...prev, [profileID]: snapshot }))
+        }
+      } catch (error) {
+        // Fail open silently: keep any previous valid snapshot or omit quota segment.
+        void error
+      } finally {
+        if (quotaFetchInFlight.get(profileID) === generation) {
+          quotaFetchInFlight.delete(profileID)
+        }
+      }
+    }
 
     const fetchProfileModels = async (profileID: string, opts: { force?: boolean } = {}): Promise<void> => {
       if (typeof rpc.profileModels !== "function") return
@@ -336,6 +516,7 @@ export const AntigravityTuiPlugin = {
               benched: entry.bench !== undefined,
             })
             void fetchProfileModels(entry.id)
+            void fetchFooterQuota(entry.id)
             return
           }
           pendingProfile.set(undefined)
@@ -355,6 +536,7 @@ export const AntigravityTuiPlugin = {
           benched: status.bench !== undefined,
         })
         void fetchProfileModels(profile.id)
+        void fetchFooterQuota(profile.id)
       } catch (error) {
         // Keep the previous snapshot on transient RPC failure; never log accountEmail.
         if (seq !== refreshSeq) return
@@ -387,12 +569,22 @@ export const AntigravityTuiPlugin = {
           pendingProfile.set(id)
           if (id !== undefined) {
             void fetchProfileModels(id)
+            void fetchFooterQuota(id)
           }
           void refreshBadge({ allowNonAcp: true })
         },
       },
       onStateChanged: () => {
         modelFetchAttempted.clear()
+        quotaGeneration += 1
+        quotaFetchAttempted.clear()
+        setQuotaByProfile({})
+        void refreshFooterPrefs().then((prefs) => {
+          const currentProfileID = badge()?.profileID
+          if (prefs.showQuota && currentProfileID !== undefined) {
+            void fetchFooterQuota(currentProfileID)
+          }
+        })
         void refreshBadge({ allowNonAcp: true })
       },
     })
@@ -410,10 +602,38 @@ export const AntigravityTuiPlugin = {
       }
       const snapshot = badge()
       if (snapshot === undefined) return undefined
-      const formatted = formatProfileBadge(snapshot, terminalWidth())
+      const prefs = footerPrefs()
+      const width = terminalWidth()
+      const formatted = formatProfileBadge(snapshot, width, prefs)
+      const quotaSnapshot = quotaByProfile()[snapshot.profileID]
+      if (
+        prefs.showQuota &&
+        quotaSnapshot === undefined &&
+        quotaFetchInFlight.get(snapshot.profileID) !== quotaGeneration &&
+        quotaFetchAttempted.get(snapshot.profileID) !== quotaGeneration
+      ) {
+        const profileID = snapshot.profileID
+        queueMicrotask(() => {
+          void fetchFooterQuota(profileID)
+        })
+      }
+      const modelID = ctx.ui.model?.current?.()?.modelID
+      const formattedQuota =
+        quotaSnapshot !== undefined
+          ? formatFooterQuota(quotaSnapshot.buckets, modelID, width, prefs)
+          : undefined
+      if (formatted === undefined && formattedQuota === undefined) return undefined
       return {
-        text: formatted.text,
-        color: resolveBadgeColor(ctx.theme, formatted.tone),
+        ...(formatted !== undefined
+          ? { text: formatted.text, color: resolveBadgeColor(ctx.theme, formatted.tone) }
+          : {}),
+        ...(formattedQuota !== undefined
+          ? {
+              quotaText: formattedQuota.text,
+              quotaColor: resolveBadgeColor(ctx.theme, formattedQuota.tone),
+              separatorColor: resolveBadgeColor(ctx.theme, "muted"),
+            }
+          : {}),
       }
     }
 
@@ -422,8 +642,11 @@ export const AntigravityTuiPlugin = {
       badgeRenderer: () => typeof import("./tui/view").renderProfileBadge | undefined,
     ): JSX.Element => {
       type BadgeView = {
-        readonly text: string
-        readonly color: Plugin.Context["theme"]["text"]["muted"]
+        readonly text?: string
+        readonly color?: Plugin.Context["theme"]["text"]["muted"]
+        readonly quotaText?: string
+        readonly quotaColor?: Plugin.Context["theme"]["text"]["muted"]
+        readonly separatorColor?: Plugin.Context["theme"]["text"]["muted"]
         readonly renderBadge: typeof import("./tui/view").renderProfileBadge
       }
       const current = createMemo<BadgeView | undefined>(
@@ -431,10 +654,18 @@ export const AntigravityTuiPlugin = {
           const view = resolveBadgeView(expectedRoute)
           const renderBadge = badgeRenderer()
           if (view === undefined || renderBadge === undefined) return undefined
-          return { text: view.text, color: view.color, renderBadge }
+          return { ...view, renderBadge }
         },
         undefined,
-        { equals: (a, b) => a?.text === b?.text && a?.color === b?.color && a?.renderBadge === b?.renderBadge },
+        {
+          equals: (a, b) =>
+            a?.text === b?.text &&
+            a?.color === b?.color &&
+            a?.quotaText === b?.quotaText &&
+            a?.quotaColor === b?.quotaColor &&
+            a?.separatorColor === b?.separatorColor &&
+            a?.renderBadge === b?.renderBadge,
+        },
       )
       const showBadge: (props: {
         readonly when: BadgeView | undefined
@@ -450,8 +681,14 @@ export const AntigravityTuiPlugin = {
           item.renderBadge({
             text: item.text,
             color: item.color,
+            quotaText: item.quotaText,
+            quotaColor: item.quotaColor,
+            separatorColor: item.separatorColor,
             onClick: () => {
               void showQuickProfilePicker(makeDashboardContext())
+            },
+            onQuotaClick: () => {
+              void showQuota(makeDashboardContext())
             },
           }),
       })
@@ -483,6 +720,7 @@ export const AntigravityTuiPlugin = {
 
     const providerUi = getExperimentalProviderUi(ctx)
     if (activeProviderID() === ACP_PROVIDER_ID || providerUi !== undefined) {
+      void refreshFooterPrefs()
       void refreshBadge({ allowNonAcp: providerUi !== undefined })
     }
 
@@ -491,10 +729,18 @@ export const AntigravityTuiPlugin = {
         if (event.data.sessionID !== currentSessionID()) return
         if (event.data.model.providerID !== ACP_PROVIDER_ID) return
         scheduleRefresh()
+        const currentProfileID = badge()?.profileID
+        if (currentProfileID !== undefined && footerPrefs().showQuota) {
+          void fetchFooterQuota(currentProfileID)
+        }
       })
       ctx.data.on("session.idle", (event) => {
         if (event.data.sessionID !== currentSessionID()) return
         scheduleRefresh()
+        const currentProfileID = badge()?.profileID
+        if (currentProfileID !== undefined && footerPrefs().showQuota) {
+          void fetchFooterQuota(currentProfileID)
+        }
       })
       ctx.data.on("session.execution.failed", (event) => {
         if (event.data.sessionID !== currentSessionID()) return

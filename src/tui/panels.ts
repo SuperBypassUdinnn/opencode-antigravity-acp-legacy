@@ -1,6 +1,6 @@
 // Purpose: Dashboard panel helpers and action flows for the /antigravity TUI that run pure logic over an injected context and call dashboard RPC methods only.
 // Data & Logic Flow: each panel action (status, profiles, quick picker, quota, settings, doctor, migrate, login) reads rpc/ui/location from the context, invokes AntigravityDashboardRpc methods, and renders results through host dialogs and toasts.
-// Key Components: DashboardContext, DashboardArea, DASHBOARD_AREAS, showDashboard, showStatus, showProfiles, showQuickProfilePicker, showLogin, showQuota, showSettings, showDoctor, showMigrate, quotaRows, formatSettingProvenance, paginateDoctorReport
+// Key Components: DashboardContext, DashboardArea, DASHBOARD_AREAS, showDashboard, showStatus, showProfiles, showQuickProfilePicker, showLogin, showQuota, showSettings, showDoctor, showMigrate, quotaRows, formatSettingProvenance, formatSettingPromptDescription, paginateDoctorReport
 
 /**
  * Dashboard panel helpers and action flows for the `/antigravity` TUI.
@@ -130,7 +130,10 @@ export function quotaRows(
   let lastGroup: string | undefined
   for (const bucket of buckets) {
     if (bucket.group !== lastGroup) {
-      if (bucket.group !== undefined && bucket.group !== "") rows.push(bucket.group)
+      if (bucket.group !== undefined && bucket.group !== "") {
+        if (lastGroup !== undefined) rows.push("")
+        rows.push(bucket.group)
+      }
       lastGroup = bucket.group
     }
     const tier = bucket.window === "weekly" ? "1w" : bucket.window === "5h" ? "5h" : bucket.label
@@ -191,8 +194,25 @@ function formatSettingValue(value: unknown): string {
   return String(value)
 }
 
+export function formatSettingPromptDescription(view: SettingView): string {
+  const lines: string[] = [
+    `Default: ${formatSettingValue(view.defaultValue)}`,
+    `Current: ${formatSettingValue(view.effective)}`,
+  ]
+  if (view.valueType === "string-array") {
+    lines.push('Enter a JSON array (e.g. ["a","b"]) or comma-separated values.')
+  }
+  if (view.validation === "invalid-fallback") {
+    lines.push(`Validation: invalid-fallback (${view.validationMessage ?? "invalid value"})`)
+  }
+  if (view.restartPending) {
+    lines.push("Restart pending: applies on the next agy spawn.")
+  }
+  return lines.join("\n")
+}
+
 function formatProfileDescription(profile: ProfileEntry): string {
-  const parts: string[] = [`${profile.home} [${profile.ownership}]`]
+  const parts: string[] = [`[${profile.ownership}]`]
   if (profile.accountEmail !== undefined && profile.accountEmail !== "") {
     parts.push(profile.accountEmail)
   }
@@ -270,8 +290,8 @@ export function statusDescription(status: DashboardStatus): string {
     ? ` (${status.login.accountEmail})`
     : ""
   const parts: string[] = [
-    `session: ${session.id} (${session.home}, ${session.ownership})`,
-    `default: ${status.defaultProfile.id} (${status.defaultProfile.home}, ${status.defaultProfile.ownership})`,
+    `session: ${session.id} (${session.ownership})`,
+    `default: ${status.defaultProfile.id} (${status.defaultProfile.ownership})`,
     `login: ${status.login.signedIn ? "signed in" : "not signed in"}${accountSuffix}`,
   ]
   if (status.bench !== undefined && status.activeProfile !== undefined) {
@@ -361,9 +381,9 @@ export async function showStatus(ctx: DashboardContext): Promise<void> {
     force = false
 
     const lines: string[] = []
-    lines.push(`Global default: ${result.defaultProfile.id} (${result.defaultProfile.home}, ${result.defaultProfile.ownership})`)
+    lines.push(`Global default: ${result.defaultProfile.id} (${result.defaultProfile.ownership})`)
     if (result.activeProfile !== undefined) {
-      lines.push(`Session profile: ${result.activeProfile.id} (${result.activeProfile.home}, ${result.activeProfile.ownership})${result.activeProfile.currentDefault ? " (default)" : ""}`)
+      lines.push(`Session profile: ${result.activeProfile.id} (${result.activeProfile.ownership})${result.activeProfile.currentDefault ? " (default)" : ""}`)
     } else if (currentSessionID === undefined) {
       const pendingID = ctx.pendingProfile?.get()
       if (pendingID !== undefined) {
@@ -1136,7 +1156,7 @@ type SettingEditInput =
 
 async function promptSettingValue(ui: DashboardContext["ui"], view: SettingView): Promise<SettingEditInput> {
   const title = `Set ${view.key}`
-  const provenance = formatSettingProvenance(view)
+  const promptDescription = formatSettingPromptDescription(view)
 
   if (view.valueType === "boolean") {
     const selected = await ui.dialog.select({
@@ -1180,7 +1200,7 @@ async function promptSettingValue(ui: DashboardContext["ui"], view: SettingView)
   if (view.valueType === "number") {
     const input = await ui.dialog.prompt({
       title,
-      description: `Current: ${formatSettingValue(view.effective)}. Default: ${formatSettingValue(view.defaultValue)}. ${provenance}`,
+      description: promptDescription,
       value: String(view.effective ?? ""),
     })
     if (input === undefined) return { kind: "cancel" }
@@ -1199,7 +1219,7 @@ async function promptSettingValue(ui: DashboardContext["ui"], view: SettingView)
   if (view.valueType === "string-array") {
     const input = await ui.dialog.prompt({
       title,
-      description: `Current: ${formatSettingValue(view.effective)}. Default: ${formatSettingValue(view.defaultValue)}. Enter a JSON array (e.g. ["a","b"]) or comma-separated values. ${provenance}`,
+      description: promptDescription,
       value: Array.isArray(view.effective) ? view.effective.join(", ") : formatSettingValue(view.effective ?? ""),
     })
     if (input === undefined) return { kind: "cancel" }
@@ -1216,7 +1236,7 @@ async function promptSettingValue(ui: DashboardContext["ui"], view: SettingView)
 
   const input = await ui.dialog.prompt({
     title,
-    description: `Current: ${formatSettingValue(view.effective)}. Default: ${formatSettingValue(view.defaultValue)}. ${provenance}`,
+    description: promptDescription,
     value: String(view.effective ?? ""),
   })
   if (input === undefined) return { kind: "cancel" }
@@ -1348,7 +1368,7 @@ export function formatDoctorReport(report: DoctorReport, collectedAt?: number): 
   lines.push(`agy: ${report.agy.path} — ${report.agy.reachable ? "reachable" : "not reachable"}${report.agy.error ? ` (${report.agy.error})` : ""}`)
   lines.push(`ACP: ${report.acp.available ? "available" : "not available"}${report.acp.capabilities.length > 0 ? ` (${report.acp.capabilities.join(", ")})` : ""}${report.acp.error ? ` (${report.acp.error})` : ""}`)
   if (report.activeProfile !== undefined) {
-    lines.push(`Active profile: ${report.activeProfile.id} (${report.activeProfile.home}, ${report.activeProfile.ownership})`)
+    lines.push(`Active profile: ${report.activeProfile.id} (${report.activeProfile.ownership})`)
   }
   for (const { profileID, record } of report.benches) {
     lines.push(`Bench on ${profileID}: ${record.kind} — ${record.message}${record.appealUrl ? ` appeal: ${record.appealUrl}` : ""}`)
