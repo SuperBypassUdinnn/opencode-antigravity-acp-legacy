@@ -23,6 +23,7 @@ import { accessSync, constants, existsSync, readdirSync, statSync } from "node:f
 import { join } from "node:path"
 
 import { loadConfigState, type ConfigDiagnostic, type LoadedConfig } from "./config/index"
+import { managedGeminiDir } from "./config/schema"
 import type { PluginPaths } from "./paths"
 import { readHeartbeat, type ShimHeartbeat } from "./deid/shim-core"
 import { detectVault } from "./deid/engine-host"
@@ -35,7 +36,8 @@ import { detectToolPartAPI } from "./acp/host/opencode-tool-part-gateway"
 import type { SessionProfileStore } from "./profiles/store"
 import type { ProfileHealthStore, BenchRecord } from "./profiles/health"
 import type { LegacyAccountsResult } from "./migration/legacy-accounts"
-import { inspectProfileOwnership } from "./profiles/home"
+import { builtinProfileHome, inspectProfileOwnership } from "./profiles/home"
+import { usesBuiltinDerivedRoot } from "./profiles/service"
 
 const COMPACTION_PERCENT_MIN = 50
 const COMPACTION_PERCENT_MAX = 95
@@ -241,7 +243,7 @@ async function collectStaleMappings(
  * failure yields a diagnostics entry and never crashes collection. Read-only:
  * it detects and reads state only, never provisions or writes anything.
  */
-async function collectDeid(loaded: LoadedConfig): Promise<DoctorReport["deid"]> {
+async function collectDeid(loaded: LoadedConfig, paths: PluginPaths): Promise<DoctorReport["deid"]> {
   const integration = Boolean(loaded.config.acp_deid_integration)
   const mode: "partial" | "strict" = loaded.config.acp_deid_mode
 
@@ -285,10 +287,17 @@ async function collectDeid(loaded: LoadedConfig): Promise<DoctorReport["deid"]> 
     let heartbeat: ShimHeartbeat | null = null
     try {
       const isBuiltin = profileID === builtinProfile || profileID === "default"
-      const explicitGeminiDir = loaded.config.acp_gemini_dir
-      const mcpScope =
+      let explicitGeminiDir = loaded.config.acp_gemini_dir
+      let mcpScope =
         explicitGeminiDir === "" && !isBuiltin ? "inherit" : loaded.config.acp_mcp_scope
-      const profileHome = isBuiltin ? undefined : profiles[profileID]?.home
+      let profileHome = isBuiltin ? undefined : profiles[profileID]?.home
+      if (isBuiltin && usesBuiltinDerivedRoot(loaded.config)) {
+        const derivedGeminiRoot = join(builtinProfileHome(paths), ".gemini")
+        if (existsSync(derivedGeminiRoot) || !existsSync(managedGeminiDir())) {
+          explicitGeminiDir = derivedGeminiRoot
+          mcpScope = "custom"
+        }
+      }
       const root = resolveGeminiRoot({
         explicitGeminiDir,
         mcpScope,
@@ -446,7 +455,7 @@ export async function collectDoctorReport(input: CollectDoctorReportInput): Prom
       ignoredKeys: loaded.ignoredKeys,
       provenance: loaded.provenance,
     },
-    deid: await collectDeid(loaded),
+    deid: await collectDeid(loaded, paths),
     migrationBackups: migrationBackups(paths.backupsDir),
     legacyArtifacts: listLegacyArtifacts(paths.configDir),
     ...(legacyAccountsStatus !== undefined ? { legacyAccountsStatus } : {}),

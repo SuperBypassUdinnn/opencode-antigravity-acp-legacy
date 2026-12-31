@@ -117,6 +117,17 @@
       "type": "string",
       "description": "Gemini/agy settings directory used when acp_mcp_scope is custom, passed to agy acp --gemini-dir unchanged. On agy 1.6.4 with file-token storage pinned, --gemini-dir redirects credential lookup as well as state, isolating named profiles without rewriting HOME; login/quota commands still use the profile HOME."
     },
+    "acp_home_mirror": {
+      "default": [
+        "config/skills.json",
+        "config/mcp_config.json"
+      ],
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "Relative paths mirrored via symlink from the real user .gemini directory into each derived profile root so edits take effect immediately; writes by agy through a mirrored link modify the original user file. Empty array disables mirroring; credential and state paths are always rejected. User-config only."
+    },
     "acp_mcp_include": {
       "default": [],
       "type": "array",

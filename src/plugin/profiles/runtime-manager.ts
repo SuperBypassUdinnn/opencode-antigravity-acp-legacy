@@ -17,6 +17,7 @@
  */
 
 import { existsSync } from "node:fs"
+import { homedir } from "node:os"
 import { join } from "node:path"
 import type { AcpTransportConfig } from "../acp/transport"
 import { AcpTransport } from "../acp/transport"
@@ -39,12 +40,12 @@ import {
 } from "../acp/host/subagent-reporter-provision"
 import { PolicyEnforcerController } from "../policy-enforcer/controller"
 import { provisionPolicyEnforcer } from "../policy-enforcer/provision"
-import { managedGeminiDir } from "../config/schema"
 import { resolvePluginPaths } from "../paths"
 import { createSessionProfileStore, RESERVED_LEGACY_PROFILE_ID, type SessionProfileStore } from "./store"
 import { buildProfileRuntimeEnvironment } from "./dotfiles"
+import { DEFAULT_HOME_MIRROR_ENTRIES, ensureHomeMirror } from "./home-mirror"
 import { ensureSharedConversationsLink } from "./shared-conversations"
-import type { ProfileInfo } from "./service"
+import { isDefaultHomeProfile, type ProfileInfo } from "./service"
 import type { ProfileHealthStore } from "./health"
 import type { AcpNotice } from "../acp/dialect"
 import type { AcpModelInfo } from "../acp/types"
@@ -111,6 +112,7 @@ export class ProfileRuntimeManager {
   private readonly stacks = new Map<string, ProfileStack>()
   private readonly stores = new Map<string, SessionStore>()
   private readonly profileBuiltins = new Map<string, boolean>()
+  private readonly profileLegacyModes = new Map<string, boolean>()
   private readonly sharedLinkStatus = new Map<string, boolean>()
   private readonly sessionBindings: SessionProfileStore
   private readonly storage: OpencodeStorage
@@ -227,6 +229,7 @@ export class ProfileRuntimeManager {
     }
     this.sharedLinkStatus.delete(profileID)
     this.profileBuiltins.delete(profileID)
+    this.profileLegacyModes.delete(profileID)
   }
 
   resolveSessionContext(agySessionId: string): { openCodeSessionID: string; isAux: boolean } | undefined {
@@ -265,7 +268,10 @@ export class ProfileRuntimeManager {
   private isEligibleForSharedConversations(profileID: string): boolean {
     if (this.transportConfig.geminiDir.length > 0) return false
     if (this.isProfileBuiltin(profileID)) {
-      return this.transportConfig.mcpScope === "managed"
+      return (
+        this.transportConfig.mcpScope === "managed" &&
+        this.profileLegacyModes.get(profileID) !== true
+      )
     }
     return true
   }
@@ -399,6 +405,7 @@ export class ProfileRuntimeManager {
     this.stacks.clear()
     this.stores.clear()
     this.profileBuiltins.clear()
+    this.profileLegacyModes.clear()
     this.sharedLinkStatus.clear()
     this.subagentRoots.clear()
     await Promise.all(stacks.map((stack) => stack.dispose().catch(() => undefined)))
@@ -406,10 +413,11 @@ export class ProfileRuntimeManager {
 
   private createStack(profile: ProfileInfo): ProfileStack {
     this.profileBuiltins.set(profile.id, profile.builtin)
+    this.profileLegacyModes.set(profile.id, profile.legacyMode === true)
     const spawnEnv = this.buildProfileRuntimeEnvironment({
       baseEnv: this.baseEnv,
       blockedVariables: this.blockedVariables,
-      isDefaultHome: profile.builtin,
+      isDefaultHome: isDefaultHomeProfile(profile),
     })
     // OpenCode's own compaction configuration governs solely; strip any
     // inherited AGY_CLI_AUTO_COMPACT_OVERRIDE and never inject one.
@@ -417,33 +425,40 @@ export class ProfileRuntimeManager {
     // Verified per-model windows are stored under per-model keys so concurrent
     // sessions for different models never clobber each other (spec 7.1.1).
     const verifiedWindowStore = createVerifiedWindowStore(this.storage, profile.id)
-    // P-20261230-02 success path (spike-verified on agy 1.6.4): named profiles
-    // keep the real HOME for child shells and point --gemini-dir at the
-    // existing profile gemini root, which redirects both state and credential
-    // lookup when file-token storage is pinned. Explicit acp_gemini_dir config
-    // still wins for any profile; the builtin default keeps its configured
-    // scope (managed default).
+    // Uniform derived profile roots: both named profiles and non-legacy
+    // built-in profiles under managed scope keep the real HOME for child
+    // shells, pin file-token storage, and point --gemini-dir at
+    // <profile.home>/.gemini. Explicit acp_gemini_dir and non-managed built-in
+    // escape hatches (inherit/isolated/custom/legacyMode) keep their configured
+    // scope.
     const explicitGeminiDir = this.transportConfig.geminiDir.length > 0
+    const deriveRoot =
+      !explicitGeminiDir &&
+      (!profile.builtin ||
+        (this.transportConfig.mcpScope === "managed" && profile.legacyMode !== true))
     let mcpScope = this.transportConfig.mcpScope
     let geminiDir = this.transportConfig.geminiDir
     let ensureGeminiDir = this.transportConfig.ensureGeminiDir
-    if (!explicitGeminiDir && !profile.builtin) {
+    if (deriveRoot) {
       mcpScope = "custom"
       geminiDir = join(profile.home, ".gemini")
       ensureGeminiDir = true
+      const mirrorRealHome = spawnEnv.REAL_HOME ?? this.baseEnv.HOME ?? homedir()
+      const mirrorEntries = this.transportConfig.homeMirror ?? DEFAULT_HOME_MIRROR_ENTRIES
+      if (mirrorEntries.length > 0) {
+        ensureHomeMirror({
+          geminiRoot: geminiDir,
+          userGeminiRoot: join(mirrorRealHome, ".gemini"),
+          entries: mirrorEntries,
+          onDiagnostic: this.onDiagnostic,
+        })
+      }
     }
-    // Shared conversations (Batch A Task 2): link only plugin-managed roots
-    // (managed built-in or derived named profiles with empty acp_gemini_dir).
-    // Fail-open degradation keeps the profile on a profile-scoped store when
-    // linking fails or finds a foreign symlink.
+    // Shared conversations (Batch A Task 2): link only plugin-managed derived
+    // roots. Fail-open degradation keeps the profile on a profile-scoped store
+    // when linking fails or finds a foreign symlink.
     let sharedPrimary = false
-    const sharedRoot = explicitGeminiDir
-      ? undefined
-      : profile.builtin
-        ? mcpScope === "managed"
-          ? managedGeminiDir()
-          : undefined
-        : geminiDir
+    const sharedRoot = deriveRoot ? geminiDir : undefined
     if (sharedRoot !== undefined) {
       const linkResult = ensureSharedConversationsLink({
         geminiRoot: sharedRoot,

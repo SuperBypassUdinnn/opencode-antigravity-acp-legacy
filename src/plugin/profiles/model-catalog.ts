@@ -18,7 +18,7 @@ import type { AcpModelInfo } from "../acp/types"
 import { TIER_ORDER, type CatalogTier } from "../config/models-v2"
 import { runCommand, type CommandResult } from "./command-runner"
 import { buildProfileEnvironment, S1_BLOCKED_ENV_VARIABLES } from "./dotfiles"
-import type { ProfileInfo } from "./service"
+import { isDefaultHomeProfile, type ProfileInfo } from "./service"
 
 export const MODEL_CATALOG_TTL_MS = 5 * 60_000
 export const MODEL_CATALOG_TIMEOUT_MS = 30_000
@@ -226,7 +226,7 @@ export class ProfileModelCatalogService {
       baseEnv: process.env,
       profileHome: profile.home,
       blockedVariables: S1_BLOCKED_ENV_VARIABLES,
-      isDefaultHome: profile.builtin,
+      isDefaultHome: isDefaultHomeProfile(profile),
     })
 
     let result: CommandResult

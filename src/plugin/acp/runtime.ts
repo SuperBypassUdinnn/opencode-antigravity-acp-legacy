@@ -64,7 +64,7 @@ import type { AcpSessionCheckpoint, FingerprintVersion, GeminiContent, TurnPlan 
 import { estimatePromptTokens } from "./turn-usage"
 import { classifyNoticeText, type AcpNotice, type AcpNoticeKind } from "./dialect"
 import { selectPermissionOption } from "./permission-map"
-import { deduplicateWorkspaceRules, filterReasoningParts } from "./prompt-policy"
+import { analyzeWorkspaceRuleDedupe, filterReasoningParts } from "./prompt-policy"
 import { detectSoftFailure } from "../compaction/soft-errors"
 import { childRegistry, type ChildRegistry, type Slot } from "./child-registry"
 import type { AcpTransportConfig } from "./transport"
@@ -1161,15 +1161,25 @@ export class AcpRuntime {
     // project directory becomes the session/new cwd; the child process cwd
     // stays the host location and every fallback (missing or empty cwd) keeps
     // today's behavior.
-    const sessionCwd = input.cwd !== undefined && input.cwd.length > 0 ? input.cwd : this.cwd
+    const cwdSource = input.cwd !== undefined && input.cwd.length > 0 ? "input.cwd" : "host-fallback"
+    const sessionCwd = cwdSource === "input.cwd" && input.cwd !== undefined ? input.cwd : this.cwd
 
     // agy auto-loads `<sessionCwd>/AGENTS.md` into `<RULE[...]>`; drop the
     // byte-identical OpenCode `Instructions from:` copy before deid runs so it
-    // is not billed twice in the session context.
-    const systemPrompt =
-      input.systemPrompt === undefined
-        ? undefined
-        : deduplicateWorkspaceRules(input.systemPrompt, [sessionCwd])
+    // is not billed twice in the session context. Log structured miss reasons
+    // without ever emitting prompt contents.
+    let systemPrompt: string | undefined
+    if (input.systemPrompt === undefined) {
+      systemPrompt = undefined
+    } else {
+      const dedupe = analyzeWorkspaceRuleDedupe(input.systemPrompt, [sessionCwd])
+      systemPrompt = dedupe.result
+      this.onDiagnostic("debug", "ACP: analyzed workspace rule deduplication", {
+        sessionCwd,
+        cwdSource,
+        entries: dedupe.entries,
+      })
+    }
 
     // Deid outbound injection: mask the system prompt and contents before any
     // plan or prompt is computed from them. An engine() throw propagates and

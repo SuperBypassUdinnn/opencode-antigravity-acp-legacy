@@ -259,6 +259,34 @@ describe("QuotaService", () => {
     expect(result.fetchedAt).toBe(0)
   })
 
+  it("pins file-token storage for derived built-in profile and leaves legacyMode unpinned", async () => {
+    const derivedHome = makeRoot()
+    const legacyHome = makeRoot()
+    const envs: NodeJS.ProcessEnv[] = []
+    const run = vi.fn(async (input: CommandRunInput): Promise<CommandResult> => {
+      envs.push(input.env)
+      return { code: 0, stdout: structuredOutput, stderr: "" }
+    })
+    const derived = new QuotaService(
+      makeDeps({
+        getProfile: async () => ({ id: "system", home: derivedHome, builtin: true, ownership: "builtin", currentDefault: true }),
+        run,
+      }).deps,
+    )
+    const legacy = new QuotaService(
+      makeDeps({
+        getProfile: async () => ({ id: "system", home: legacyHome, builtin: true, ownership: "builtin", legacyMode: true, currentDefault: true }),
+        run,
+      }).deps,
+    )
+    await derived.get("system")
+    await legacy.get("system")
+    expect(envs[0]?.HOME).toBe(derivedHome)
+    expect(envs[0]?.AGY_CLI_FORCE_FILE_TOKEN_STORAGE).toBe("true")
+    expect(envs[1]?.HOME).toBe(legacyHome)
+    expect(envs[1]?.AGY_CLI_FORCE_FILE_TOKEN_STORAGE).toBeUndefined()
+  })
+
   it("creates no timer or polling function (no setInterval)", () => {
     const { deps, now } = makeDeps({ now: () => 0 })
     const timers: string[] = []

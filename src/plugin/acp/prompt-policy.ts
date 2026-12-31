@@ -1,6 +1,6 @@
-// Purpose: Build a PromptPolicy trimming OpenCode-only keys, deduplicating cwd AGENTS.md, filtering reasoning parts, fingerprinting filtered contents for agy.
-// Data & Logic Flow: trimSystemParts drops keyed instructions; deduplicateWorkspaceRules drops cwd AGENTS.md blocks already auto-loaded by agy; filterReasoningParts drops thought parts; fingerprintContents hashes filtered content.
-// Key Components: ACP_DROPPED_INSTRUCTION_KEYS, trimSystemParts, deduplicateWorkspaceRules, filterReasoningParts, fingerprintContents, createPromptPolicy.
+// Purpose: Build a PromptPolicy trimming OpenCode-only keys, deduplicating cwd AGENTS.md with structured miss diagnostics, filtering reasoning parts, and fingerprinting filtered contents for agy.
+// Data & Logic Flow: trimSystemParts drops keyed instructions; analyzeWorkspaceRuleDedupe/deduplicateWorkspaceRules drop cwd AGENTS.md blocks already auto-loaded by agy and emit miss reasons without leaking prompt text; filterReasoningParts drops thought parts; fingerprintContents hashes filtered content.
+// Key Components: ACP_DROPPED_INSTRUCTION_KEYS, trimSystemParts, analyzeWorkspaceRuleDedupe, deduplicateWorkspaceRules, filterReasoningParts, fingerprintContents, createPromptPolicy.
 
 import { createHash } from "node:crypto"
 import { readFileSync } from "node:fs"
@@ -53,39 +53,88 @@ function readRuleFileFromDisk(filePath: string): string | undefined {
   }
 }
 
+export type WorkspaceRuleDedupeReason =
+  | "stripped"
+  | "no-header-prefix"
+  | "no-workspace-dir"
+  | "header-not-found"
+  | "unreadable-or-empty"
+  | "content-mismatch"
+  | "boundary-rejected"
+
+export interface WorkspaceRuleDedupeEntry {
+  dir: string
+  candidate: string
+  reason: WorkspaceRuleDedupeReason
+  firstDiffOffset?: number
+  diskLength?: number
+  blockLength?: number
+}
+
+function firstDiffOffset(a: string, b: string): number {
+  const limit = Math.min(a.length, b.length)
+  for (let i = 0; i < limit; i += 1) {
+    if (a[i] !== b[i]) {
+      return i
+    }
+  }
+  return limit
+}
+
 /**
- * Strip an exact `Instructions from: <dir>/AGENTS.md` block from OpenCode's
- * system prompt when the same file is auto-loaded by agy itself via `<RULE[...]>`.
- * Requires a clean block boundary (`\n\n` or end-of-text) after `content.trimEnd()`
- * so a shrunken disk file never strips a prefix off a longer modified block.
- * Fails closed when the file is unreadable or its contents differ from disk, so
- * updated or non-workspace instructions (such as global AGENTS.md) are kept.
+ * Analyze and strip an exact `Instructions from: <dir>/AGENTS.md` block from
+ * OpenCode's system prompt when the same file is auto-loaded by agy itself via
+ * `<RULE[...]>`. Returns both the resulting prompt and structured per-dir
+ * outcome/miss entries without ever embedding prompt contents.
  */
-export function deduplicateWorkspaceRules(
+export function analyzeWorkspaceRuleDedupe(
   systemPrompt: string,
   workspaceDirs: readonly string[],
   readRuleFile: (filePath: string) => string | undefined = readRuleFileFromDisk,
-): string {
-  if (!systemPrompt.includes(INSTRUCTIONS_HEADER_PREFIX) || workspaceDirs.length === 0) {
-    return systemPrompt
+): { result: string; entries: WorkspaceRuleDedupeEntry[] } {
+  if (!systemPrompt.includes(INSTRUCTIONS_HEADER_PREFIX)) {
+    return {
+      result: systemPrompt,
+      entries: [{ dir: "", candidate: "", reason: "no-header-prefix" }],
+    }
   }
+  const nonEmptyDirs = workspaceDirs.filter((dir) => dir.length > 0)
+  if (nonEmptyDirs.length === 0) {
+    return {
+      result: systemPrompt,
+      entries: [{ dir: "", candidate: "", reason: "no-workspace-dir" }],
+    }
+  }
+
   const seen = new Set<string>()
+  const entries: WorkspaceRuleDedupeEntry[] = []
   let result = systemPrompt
-  for (const dir of workspaceDirs) {
-    if (!dir) continue
+  for (const dir of nonEmptyDirs) {
     const candidate = resolve(dir, "AGENTS.md")
     if (seen.has(candidate)) continue
     seen.add(candidate)
 
     const header = `${INSTRUCTIONS_HEADER_PREFIX}${candidate}\n`
-    if (!result.includes(header)) continue
+    const headerStart = result.indexOf(header)
+    if (headerStart < 0) {
+      entries.push({ dir, candidate, reason: "header-not-found" })
+      continue
+    }
     const diskContent = readRuleFile(candidate)
-    if (diskContent === undefined || diskContent.length === 0) continue
+    if (diskContent === undefined || diskContent.length === 0) {
+      entries.push({ dir, candidate, reason: "unreadable-or-empty" })
+      continue
+    }
 
     const trimmed = diskContent.trimEnd()
-    if (!trimmed) continue
+    if (!trimmed) {
+      entries.push({ dir, candidate, reason: "unreadable-or-empty" })
+      continue
+    }
     const needle = `${header}${trimmed}`
     let searchFrom = 0
+    let matchedAndStripped = false
+    let sawBoundaryRejection = false
     while (searchFrom <= result.length - needle.length) {
       const start = result.indexOf(needle, searchFrom)
       if (start < 0) break
@@ -100,6 +149,7 @@ export function deduplicateWorkspaceRules(
       const isCleanBoundary =
         afterTrimmed === result.length || end === result.length || end - afterTrimmed >= 2
       if (!isCleanBoundary) {
+        sawBoundaryRejection = true
         searchFrom = start + 1
         continue
       }
@@ -112,10 +162,47 @@ export function deduplicateWorkspaceRules(
       } else {
         result = `${before.trimEnd()}\n\n${after}`
       }
+      matchedAndStripped = true
+      entries.push({ dir, candidate, reason: "stripped" })
       break
     }
+
+    if (!matchedAndStripped) {
+      if (sawBoundaryRejection) {
+        entries.push({ dir, candidate, reason: "boundary-rejected" })
+      } else {
+        const headerEnd = headerStart + header.length
+        const nextSeparator = result.indexOf("\n\n", headerEnd)
+        const block =
+          nextSeparator >= 0 ? result.slice(headerEnd, nextSeparator) : result.slice(headerEnd)
+        entries.push({
+          dir,
+          candidate,
+          reason: "content-mismatch",
+          firstDiffOffset: firstDiffOffset(block, trimmed),
+          diskLength: trimmed.length,
+          blockLength: block.length,
+        })
+      }
+    }
   }
-  return result
+  return { result, entries }
+}
+
+/**
+ * Strip an exact `Instructions from: <dir>/AGENTS.md` block from OpenCode's
+ * system prompt when the same file is auto-loaded by agy itself via `<RULE[...]>`.
+ * Requires a clean block boundary (`\n\n` or end-of-text) after `content.trimEnd()`
+ * so a shrunken disk file never strips a prefix off a longer modified block.
+ * Fails closed when the file is unreadable or its contents differ from disk, so
+ * updated or non-workspace instructions (such as global AGENTS.md) are kept.
+ */
+export function deduplicateWorkspaceRules(
+  systemPrompt: string,
+  workspaceDirs: readonly string[],
+  readRuleFile: (filePath: string) => string | undefined = readRuleFileFromDisk,
+): string {
+  return analyzeWorkspaceRuleDedupe(systemPrompt, workspaceDirs, readRuleFile).result
 }
 
 function isNonTextContentPart(part: GeminiPart): boolean {

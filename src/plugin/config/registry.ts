@@ -77,6 +77,7 @@ const acpPermissionFallbackSchema = z.enum(["deny", "allow"]).default("deny");
 const acpAutoApproveSchema = z.boolean().default(false);
 const acpMcpScopeSchema = z.enum(["managed", "isolated", "inherit", "custom"]).default("managed");
 const acpGeminiDirSchema = z.string().default("");
+const acpHomeMirrorSchema = z.array(z.string()).default(["config/skills.json", "config/mcp_config.json"]);
 const acpMcpIncludeSchema = z.array(z.string()).default([]);
 const acpMcpExcludeSchema = z.array(z.string()).default([]);
 const acpMaxConcurrentChildrenSchema = z.number().int().min(1).default(4);
@@ -118,6 +119,7 @@ export const AntigravityConfigSchema = z.object({
   acp_auto_approve: acpAutoApproveSchema,
   acp_mcp_scope: acpMcpScopeSchema,
   acp_gemini_dir: acpGeminiDirSchema,
+  acp_home_mirror: acpHomeMirrorSchema,
   acp_mcp_include: acpMcpIncludeSchema,
   acp_mcp_exclude: acpMcpExcludeSchema,
   acp_max_concurrent_children: acpMaxConcurrentChildrenSchema,
@@ -331,6 +333,17 @@ export const SETTINGS: readonly SettingDefinition[] = [
     since: "1.6.0",
     scope: "both",
     description: "Gemini/agy settings directory used when acp_mcp_scope is custom, passed to agy acp --gemini-dir unchanged. On agy 1.6.4 with file-token storage pinned, --gemini-dir redirects credential lookup as well as state, isolating named profiles without rewriting HOME; login/quota commands still use the profile HOME.",
+  },
+  {
+    key: "acp_home_mirror",
+    schema: acpHomeMirrorSchema,
+    defaultValue: ["config/skills.json", "config/mcp_config.json"],
+    channel: "spawn-flag",
+    applies: "spawn",
+    status: "verified",
+    since: "1.6.4",
+    scope: "user",
+    description: "Relative paths mirrored via symlink from the real user .gemini directory into each derived profile root so edits take effect immediately; writes by agy through a mirrored link modify the original user file. Empty array disables mirroring; credential and state paths are always rejected. User-config only.",
   },
   {
     key: "acp_mcp_include",

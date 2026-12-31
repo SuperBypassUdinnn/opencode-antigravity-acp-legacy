@@ -18,6 +18,7 @@ import type { Stats } from "node:fs"
 import { join } from "node:path"
 
 import { createLogger } from "../logger"
+import { errnoCode } from "./home"
 
 
 const log = createLogger("shared-conversations")
@@ -41,14 +42,6 @@ type DiagnosticFn = (
   message: string,
   fields?: Record<string, unknown>,
 ) => void
-
-
-function errnoCode(err: unknown): string | undefined {
-  if (typeof err === "object" && err !== null && "code" in err && typeof err.code === "string") {
-    return err.code
-  }
-  return undefined
-}
 
 
 function emitDiagnostic(

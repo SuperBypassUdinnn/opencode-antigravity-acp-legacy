@@ -4,8 +4,11 @@
 
 ### Added
 - The plugin logger appends `warn` and `error` entries to a JSONL diagnostics file under the plugin state directory (`logs/diagnostics.log`) even when console and TUI logging are disabled, so production incidents stay diagnosable.
+- New user-only `acp_home_mirror` setting (default `["config/skills.json", "config/mcp_config.json"]`) mirrors allowlisted user-level Gemini config assets from `<REAL_HOME>/.gemini` into each derived profile root via symlinks so edits take effect immediately while credential and state paths stay rejected.
+- `analyzeWorkspaceRuleDedupe` logs structured `debug` miss reasons (`stripped`, `no-header-prefix`, `no-workspace-dir`, `header-not-found`, `unreadable-or-empty`, `content-mismatch`, `boundary-rejected`) in `AcpRuntime` without emitting prompt contents, enabling live diagnosis of duplicated workspace `AGENTS.md` blocks.
 
 ### Changed
+- Uniform profile roots: under the default `acp_mcp_scope: "managed"` with empty `acp_gemini_dir`, the built-in profile now uses its own plugin-owned home (`<profilesDir>/builtin/home`, mode `0700`, v2 owner marker) with pinned file-token storage and `--gemini-dir <builtinHome>/.gemini`, matching named profiles. Any legacy managed Gemini root is moved once via `rename` (with `.migrated-from-managed` marker and fail-open fallback to legacy real-HOME mode on error). **Upgrade note:** after migration succeeds, the built-in profile requires a one-time sign-in via `Profiles -> Login`; non-managed scopes or explicit `acp_gemini_dir` preserve legacy real-HOME behavior.
 - The ACP elicitation form wait is bounded (five minutes, module constant): a form that never settles no longer hangs the whole agy turn. On timeout the form is cancelled and the elicitation is answered with an error, so agy falls back to its numbered text question and the turn ends. This supersedes the 3.0.0 "no timeout" decision in a bounded form: the removed 30-second bound was too aggressive for a human answering a rendered form, while no bound at all turned an unrenderable form into a permanently stuck session (observed live on 2026-12-25 with agy 1.6.3).
 
 ### Fixed

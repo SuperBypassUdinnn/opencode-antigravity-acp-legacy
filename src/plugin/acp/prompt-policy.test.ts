@@ -6,11 +6,14 @@ import { describe, expect, it } from "vitest"
 import { AGY_OVERLAY_TEXT, buildAgyOverlay, type AgyOverlayOptions } from "./agy-overlay"
 import {
   ACP_DROPPED_INSTRUCTION_KEYS,
+  analyzeWorkspaceRuleDedupe,
   createPromptPolicy,
   deduplicateWorkspaceRules,
   filterReasoningParts,
   fingerprintContents,
   trimSystemParts,
+  type WorkspaceRuleDedupeEntry,
+  type WorkspaceRuleDedupeReason,
 } from "./prompt-policy"
 import type { PromptPolicy } from "./ports"
 import type { GeminiContent } from "./session-map"
@@ -389,5 +392,95 @@ describe("deduplicateWorkspaceRules", () => {
   it("leaves prompts untouched when no Instructions from header or workspace dir is present", () => {
     expect(deduplicateWorkspaceRules("plain system prompt", [cwd], reader)).toBe("plain system prompt")
     expect(deduplicateWorkspaceRules(`Instructions from: ${repoAgentsPath}\n${repoAgents}`, [], reader)).toContain(repoAgentsPath)
+  })
+})
+
+describe("analyzeWorkspaceRuleDedupe", () => {
+  const cwd = "/work/repo"
+  const repoAgentsPath = "/work/repo/AGENTS.md"
+  const repoAgents = "# Repo AGENTS\n- rule A\n- rule B\n"
+
+  const cases: Array<{
+    name: string
+    prompt: string
+    dirs: readonly string[]
+    reader: (filePath: string) => string | undefined
+    expectedReason: WorkspaceRuleDedupeReason
+    checkEntry?: (entry: WorkspaceRuleDedupeEntry) => void
+  }> = [
+    {
+      name: "stripped",
+      prompt: `Header\n\nInstructions from: ${repoAgentsPath}\n${repoAgents}\n\nFooter`,
+      dirs: [cwd],
+      reader: () => repoAgents,
+      expectedReason: "stripped",
+    },
+    {
+      name: "no-header-prefix",
+      prompt: "plain system prompt without instructions header",
+      dirs: [cwd],
+      reader: () => repoAgents,
+      expectedReason: "no-header-prefix",
+    },
+    {
+      name: "no-workspace-dir",
+      prompt: `Instructions from: ${repoAgentsPath}\n${repoAgents}`,
+      dirs: ["", ""],
+      reader: () => repoAgents,
+      expectedReason: "no-workspace-dir",
+    },
+    {
+      name: "header-not-found",
+      prompt: "Instructions from: /other/repo/AGENTS.md\n# Other\n",
+      dirs: [cwd],
+      reader: () => repoAgents,
+      expectedReason: "header-not-found",
+    },
+    {
+      name: "unreadable-or-empty (undefined)",
+      prompt: `Instructions from: ${repoAgentsPath}\n${repoAgents}`,
+      dirs: [cwd],
+      reader: () => undefined,
+      expectedReason: "unreadable-or-empty",
+    },
+    {
+      name: "unreadable-or-empty (whitespace only)",
+      prompt: `Instructions from: ${repoAgentsPath}\n${repoAgents}`,
+      dirs: [cwd],
+      reader: () => "   \n\t\n",
+      expectedReason: "unreadable-or-empty",
+    },
+    {
+      name: "content-mismatch",
+      prompt: `Header\n\nInstructions from: ${repoAgentsPath}\n# Repo AGENTS\n- rule X\n\nFooter`,
+      dirs: [cwd],
+      reader: () => repoAgents,
+      expectedReason: "content-mismatch",
+      checkEntry: (entry) => {
+        expect(entry.firstDiffOffset).toBe("# Repo AGENTS\n- rule ".length)
+        expect(entry.diskLength).toBe(repoAgents.trimEnd().length)
+        expect(entry.blockLength).toBe("# Repo AGENTS\n- rule X".length)
+      },
+    },
+    {
+      name: "boundary-rejected",
+      prompt: `Header\n\nInstructions from: ${repoAgentsPath}\n${repoAgents.trimEnd()}\n- trailing line\n\nFooter`,
+      dirs: [cwd],
+      reader: () => repoAgents,
+      expectedReason: "boundary-rejected",
+    },
+  ]
+
+  it.each(cases)("$name", ({ prompt, dirs, reader, expectedReason, checkEntry }) => {
+    const analyzed = analyzeWorkspaceRuleDedupe(prompt, dirs, reader)
+    expect(analyzed.entries).toHaveLength(1)
+    const entry = analyzed.entries[0]!
+    expect(entry.reason).toBe(expectedReason)
+    if (expectedReason === "stripped") {
+      expect(analyzed.result).toBe("Header\n\nFooter")
+    } else {
+      expect(analyzed.result).toBe(prompt)
+    }
+    checkEntry?.(entry)
   })
 })

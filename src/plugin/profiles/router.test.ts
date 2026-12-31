@@ -126,6 +126,7 @@ function makeFixture(overrides: {
     loadState: (directory: string) => loadConfigState(directory, env),
     writeUserConfig: (input) => writeUserConfig({ ...input, directory: configDir, env }),
     sessionBindings,
+    managedGeminiRoot: () => join(stateDir, "legacy-managed-gemini"),
     activity: {
       hasLiveRuntime: (profileID: string) => manager.hasLiveRuntime(profileID),
       hasLiveTurn: (profileID: string) => manager.hasLiveTurn(profileID),

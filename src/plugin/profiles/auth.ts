@@ -17,7 +17,7 @@
 
 import { buildProfileEnvironment, S1_BLOCKED_ENV_VARIABLES } from "./dotfiles"
 import { runCommand, type CommandResult } from "./command-runner"
-import type { ProfileInfo } from "./service"
+import { isDefaultHomeProfile, type ProfileInfo } from "./service"
 
 type AgyAuthStatus = {
   signedIn: boolean
@@ -192,7 +192,7 @@ function profileEnv(profile: ProfileInfo): NodeJS.ProcessEnv {
     baseEnv: process.env,
     profileHome: profile.home,
     blockedVariables: S1_BLOCKED_ENV_VARIABLES,
-    isDefaultHome: profile.builtin,
+    isDefaultHome: isDefaultHomeProfile(profile),
   })
   // AGY_CLI_DISABLE_AUTO_UPDATE is applied by AcpConnection at spawn for ACP
   // connections; auth commands set it here as well so `agy login` never
