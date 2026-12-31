@@ -5,9 +5,12 @@
 import { afterEach, describe, expect, it } from "vitest";
 
 import type { OpencodeStorage } from "../acp/host/opencode-session-store";
-import { createSessionProfileStore, type SessionProfileStore } from "./store";
-
-const BINDINGS_KEY = "profile/session-bindings";
+import {
+  BINDINGS_KEY,
+  LEGACY_BINDINGS_KEY,
+  createSessionProfileStore,
+  type SessionProfileStore,
+} from "./store";
 
 function inMemoryStorage(map: Map<string, unknown> = new Map<string, unknown>()): OpencodeStorage {
   return {
@@ -266,4 +269,181 @@ describe("renameProfileBindings", () => {
     const storeC = createSessionProfileStore(storage);
     expect(await storeC.get("session-1")).toBe("pro-new");
   });
+});
+
+describe("legacy storage migration", () => {
+  it("copies profile/session-bindings to account/session-bindings before deleting legacy key", async () => {
+    const map = new Map<string, unknown>()
+    const ops: string[] = []
+    map.set(LEGACY_BINDINGS_KEY, {
+      v: 1,
+      bindings: { "session-1": "acc-1", "session-2": "acc-2" },
+    })
+    map.set("acp/session/shared/primary:session-1", { v: 1, agySessionID: "agy-1" })
+
+    const storage: OpencodeStorage = {
+      get: async (key: string) => {
+        ops.push(`get:${key}`)
+        return map.get(key)
+      },
+      set: async (key: string, value: unknown) => {
+        ops.push(`set:${key}`)
+        map.set(key, value)
+      },
+      remove: async (key: string) => {
+        ops.push(`remove:${key}`)
+        map.delete(key)
+      },
+    }
+
+    const store = createSessionProfileStore(storage)
+    expect(await store.get("session-1")).toBe("acc-1")
+    expect(await store.bindings()).toEqual({ "session-1": "acc-1", "session-2": "acc-2" })
+
+    expect(map.get(BINDINGS_KEY)).toEqual({
+      v: 1,
+      bindings: { "session-1": "acc-1", "session-2": "acc-2" },
+    })
+    expect(map.has(LEGACY_BINDINGS_KEY)).toBe(false)
+    expect(map.get("acp/session/shared/primary:session-1")).toEqual({ v: 1, agySessionID: "agy-1" })
+
+    const setIdx = ops.indexOf(`set:${BINDINGS_KEY}`)
+    const removeIdx = ops.indexOf(`remove:${LEGACY_BINDINGS_KEY}`)
+    expect(setIdx).toBeGreaterThan(-1)
+    expect(removeIdx).toBeGreaterThan(setIdx)
+  })
+
+  it("keeps legacy key untouched if writing account/session-bindings throws and retries next read", async () => {
+    const map = new Map<string, unknown>()
+    const legacyPayload = { v: 1, bindings: { "session-1": "acc-1" } }
+    map.set(LEGACY_BINDINGS_KEY, legacyPayload)
+    let failWrite = true
+    const removeCalls: string[] = []
+
+    const storage: OpencodeStorage = {
+      get: async (key: string) => map.get(key),
+      set: async (key: string, value: unknown) => {
+        if (failWrite) {
+          throw new Error("disk full")
+        }
+        map.set(key, value)
+      },
+      remove: async (key: string) => {
+        removeCalls.push(key)
+        map.delete(key)
+      },
+    }
+
+    const store = createSessionProfileStore(storage)
+    expect(await store.get("session-1")).toBe("acc-1")
+    expect(map.has(BINDINGS_KEY)).toBe(false)
+    expect(map.get(LEGACY_BINDINGS_KEY)).toEqual(legacyPayload)
+    expect(removeCalls).toEqual([])
+
+    failWrite = false
+    expect(await store.get("session-1")).toBe("acc-1")
+    expect(map.get(BINDINGS_KEY)).toEqual(legacyPayload)
+    expect(map.has(LEGACY_BINDINGS_KEY)).toBe(false)
+    expect(removeCalls).toEqual([LEGACY_BINDINGS_KEY])
+  })
+
+  it("prefers account/session-bindings when both keys exist", async () => {
+    const map = new Map<string, unknown>()
+    map.set(BINDINGS_KEY, { v: 1, bindings: { "session-1": "new-acc" } })
+    map.set(LEGACY_BINDINGS_KEY, { v: 1, bindings: { "session-1": "old-acc" } })
+
+    const store = createSessionProfileStore(inMemoryStorage(map))
+    expect(await store.get("session-1")).toBe("new-acc")
+    expect(map.get(LEGACY_BINDINGS_KEY)).toEqual({ v: 1, bindings: { "session-1": "old-acc" } })
+  })
+
+  it("ignores malformed or empty legacy payloads without writing or deleting", async () => {
+    const map = new Map<string, unknown>()
+    const sets: string[] = []
+    const removes: string[] = []
+    const storage: OpencodeStorage = {
+      get: async (key: string) => map.get(key),
+      set: async (key: string, value: unknown) => {
+        sets.push(key)
+        map.set(key, value)
+      },
+      remove: async (key: string) => {
+        removes.push(key)
+        map.delete(key)
+      },
+    }
+    const store = createSessionProfileStore(storage)
+
+    map.set(LEGACY_BINDINGS_KEY, "corrupt")
+    expect(await store.bindings()).toEqual({})
+    expect(sets).toEqual([])
+    expect(removes).toEqual([])
+
+    map.set(LEGACY_BINDINGS_KEY, { v: 1, bindings: {} })
+    expect(await store.bindings()).toEqual({})
+    expect(sets).toEqual([])
+    expect(removes).toEqual([])
+  })
+
+  it("completes migration copy when storage omits remove", async () => {
+    const map = new Map<string, unknown>()
+    map.set(LEGACY_BINDINGS_KEY, { v: 1, bindings: { "session-1": "acc-1" } })
+    const storage = {
+      get: async (key: string) => map.get(key),
+      set: async (key: string, value: unknown) => {
+        map.set(key, value)
+      },
+    } as unknown as OpencodeStorage
+
+    const store = createSessionProfileStore(storage)
+    expect(await store.get("session-1")).toBe("acc-1")
+    expect(map.get(BINDINGS_KEY)).toEqual({ v: 1, bindings: { "session-1": "acc-1" } })
+  })
+
+  it("serializes first-read legacy migration against concurrent set without dropping new writes", async () => {
+    const map = new Map<string, unknown>()
+    map.set(LEGACY_BINDINGS_KEY, { v: 1, bindings: { "legacy-session": "acc-legacy" } })
+
+    let pauseFirstLegacyRead = true
+    let releaseLegacyRead: (() => void) | undefined
+    const firstLegacyReadPaused = new Promise<void>((resolve) => {
+      releaseLegacyRead = resolve
+    })
+    let legacyReadStartedResolve: (() => void) | undefined
+    const legacyReadStarted = new Promise<void>((resolve) => {
+      legacyReadStartedResolve = resolve
+    })
+
+    const storage: OpencodeStorage = {
+      get: async (key: string) => {
+        const value = map.get(key)
+        if (key === LEGACY_BINDINGS_KEY && pauseFirstLegacyRead) {
+          pauseFirstLegacyRead = false
+          legacyReadStartedResolve?.()
+          await firstLegacyReadPaused
+        }
+        return value
+      },
+      set: async (key: string, value: unknown) => {
+        map.set(key, value)
+      },
+      remove: async (key: string) => {
+        map.delete(key)
+      },
+    }
+
+    const store = createSessionProfileStore(storage)
+    const getPromise = store.get("legacy-session")
+    await legacyReadStarted
+
+    await store.set("new-session", "acc-new")
+    releaseLegacyRead?.()
+
+    expect(await getPromise).toBe("acc-legacy")
+    expect(await store.bindings()).toEqual({
+      "legacy-session": "acc-legacy",
+      "new-session": "acc-new",
+    })
+    expect(map.has(LEGACY_BINDINGS_KEY)).toBe(false)
+  })
 });

@@ -1,13 +1,14 @@
-// Purpose: Persistent session-to-profile binding store versioned under profile/session-bindings in the OpenCode session store.
-// Data & Logic Flow: createSessionProfileStore serializes read-modify-write cycles, versions the bindings payload, falls back to an empty map on malformed data, and supports per-profile binding removal.
-// Key Components: SessionProfileStore, createSessionProfileStore, RESERVED_LEGACY_PROFILE_ID, BINDINGS_KEY, BINDINGS_VERSION, BindingsPayload
+// Purpose: Persistent session-to-account binding store versioned under account/session-bindings with copy-then-delete migration from profile/session-bindings in the OpenCode session store.
+// Data & Logic Flow: createSessionProfileStore serializes read-modify-write cycles, migrates legacy v1 bindings by writing account/session-bindings before removing profile/session-bindings, falls back to an empty map on malformed data, and supports per-account binding removal.
+// Key Components: SessionProfileStore, createSessionProfileStore, RESERVED_LEGACY_PROFILE_ID, BINDINGS_KEY, LEGACY_BINDINGS_KEY, BINDINGS_VERSION, BindingsPayload
 
 /**
- * Persistent session -> profile bindings.
+ * Persistent session -> account bindings.
  *
- * One versioned map is stored under the `profile/session-bindings` key of the
- * OpenCode session store. Writes are serialized per store instance so
- * concurrent read-modify-write cycles cannot clobber each other. A malformed
+ * One versioned map is stored under the `account/session-bindings` key of the
+ * OpenCode session store, migrating legacy `profile/session-bindings` entries
+ * via copy-then-delete on first read. Writes are serialized per store instance
+ * so concurrent read-modify-write cycles cannot clobber each other. A malformed
  * stored value falls back to an empty map.
  */
 
@@ -28,7 +29,8 @@ export interface SessionProfileStore {
 
 export const RESERVED_LEGACY_PROFILE_ID = "default"
 
-const BINDINGS_KEY = "profile/session-bindings"
+export const BINDINGS_KEY = "account/session-bindings"
+export const LEGACY_BINDINGS_KEY = "profile/session-bindings"
 const BINDINGS_VERSION = 1
 
 interface BindingsPayload {
@@ -66,9 +68,50 @@ export function createSessionProfileStore(storage: OpencodeStorage): SessionProf
     return next
   }
 
+  async function readBindingsLocked(): Promise<Record<string, string>> {
+    const raw = await storage.get(BINDINGS_KEY)
+    if (raw !== undefined) {
+      return parseBindings(raw)
+    }
+    const legacyRaw = await storage.get(LEGACY_BINDINGS_KEY)
+    if (legacyRaw === undefined) {
+      return {}
+    }
+    const migrated = parseBindings(legacyRaw)
+    if (Object.keys(migrated).length === 0) {
+      return {}
+    }
+    let copied = false
+    try {
+      await writeBindings(migrated)
+      copied = true
+    } catch {
+      // Leave the legacy key untouched so migration retries on the next read.
+    }
+    if (copied && typeof storage.remove === "function") {
+      try {
+        await storage.remove(LEGACY_BINDINGS_KEY)
+      } catch {
+        // Best-effort cleanup of the migrated legacy key.
+      }
+    }
+    return migrated
+  }
+
   async function readBindings(): Promise<Record<string, string>> {
     const raw = await storage.get(BINDINGS_KEY)
-    return parseBindings(raw)
+    if (raw !== undefined) {
+      return parseBindings(raw)
+    }
+    const legacyRaw = await storage.get(LEGACY_BINDINGS_KEY)
+    if (legacyRaw === undefined) {
+      return {}
+    }
+    const migrated = parseBindings(legacyRaw)
+    if (Object.keys(migrated).length === 0) {
+      return {}
+    }
+    return serialize(() => readBindingsLocked())
   }
 
   async function writeBindings(bindings: Record<string, string>): Promise<void> {
@@ -83,7 +126,7 @@ export function createSessionProfileStore(storage: OpencodeStorage): SessionProf
 
     async set(sessionID: string, profileID: string): Promise<void> {
       await serialize(async () => {
-        const bindings = await readBindings()
+        const bindings = await readBindingsLocked()
         bindings[sessionID] = profileID
         await writeBindings(bindings)
       })
@@ -91,7 +134,7 @@ export function createSessionProfileStore(storage: OpencodeStorage): SessionProf
 
     async remove(sessionID: string): Promise<void> {
       await serialize(async () => {
-        const bindings = await readBindings()
+        const bindings = await readBindingsLocked()
         if (bindings[sessionID] === undefined) {
           return
         }
@@ -106,7 +149,7 @@ export function createSessionProfileStore(storage: OpencodeStorage): SessionProf
 
     async removeProfileBindings(profileID: string): Promise<string[]> {
       return serialize(async () => {
-        const bindings = await readBindings()
+        const bindings = await readBindingsLocked()
         const cleared: string[] = []
         for (const [sessionID, boundProfile] of Object.entries(bindings)) {
           if (boundProfile === profileID) {
@@ -125,7 +168,7 @@ export function createSessionProfileStore(storage: OpencodeStorage): SessionProf
       extraFromAliases: readonly string[] = [],
     ): Promise<string[]> {
       return serialize(async () => {
-        const bindings = await readBindings()
+        const bindings = await readBindingsLocked()
         const sources = new Set([fromID, ...extraFromAliases])
         const updated: string[] = []
         for (const [sessionID, boundProfile] of Object.entries(bindings)) {

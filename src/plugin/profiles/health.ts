@@ -1,20 +1,22 @@
-// Purpose: Persistent per-profile health store that benches a profile until explicit retry after review, backed by the OpenCode session store.
-// Data & Logic Flow: createProfileHealthStore serializes read-modify-write cycles under profile/health, versions the payload, falls back to empty on malformed data, and ProfileHealthService clears benches plus session records on retryAfterReview.
-// Key Components: BenchRecord, ProfileHealthStore, ProfileHealthService, createProfileHealthStore, HEALTH_KEY, HEALTH_VERSION
+// Purpose: Persistent per-account health store that benches an account until explicit retry after review, versioned under account/health with copy-then-delete migration from profile/health.
+// Data & Logic Flow: createProfileHealthStore serializes read-modify-write cycles under account/health, migrates legacy profile/health entries copy-then-delete on first read, falls back to empty on malformed data, and ProfileHealthService clears benches plus session records on retryAfterReview.
+// Key Components: BenchRecord, ProfileHealthStore, ProfileHealthService, createProfileHealthStore, HEALTH_KEY, LEGACY_HEALTH_KEY, HEALTH_VERSION
 
 /**
- * Persistent per-profile health state: notice benches that stop a profile from
+ * Persistent per-account health state: notice benches that stop an account from
  * being used until an explicit retry after review.
  *
- * One versioned map is stored under the `profile/health` key of the OpenCode
- * session store. Writes are serialized per store instance so concurrent
+ * One versioned map is stored under the `account/health` key of the OpenCode
+ * session store, migrating legacy `profile/health` entries via copy-then-delete
+ * on first read. Writes are serialized per store instance so concurrent
  * read-modify-write cycles cannot clobber each other. A malformed stored value
  * falls back to an empty store.
  *
  * Benches persist across restarts and are cleared only by an explicit
- * `clearBench` (triggered by `retryAfterReview`). They are never cleared by a
- * plugin restart, a successful status probe, or clock passage. No full user
- * prompt and no raw identity is stored -- only the bench record.
+ * `clearBench` / `removeBench` (triggered by `retryAfterReview` or account
+ * deletion). They are never cleared by a plugin restart, a successful status
+ * probe, or clock passage. No full user prompt and no raw identity is stored --
+ * only the bench record.
  */
 
 import type { OpencodeStorage } from "../acp/host/opencode-session-store"
@@ -39,6 +41,7 @@ export interface ProfileHealthStore {
     record: Omit<BenchRecord, "recordedAt"> & { recordedAt?: string },
   ): Promise<BenchRecord>
   clearBench(profileID: string): Promise<void>
+  removeBench(accountID: string): Promise<void>
   renameBench(
     fromID: string,
     toID: string,
@@ -46,7 +49,8 @@ export interface ProfileHealthStore {
   ): Promise<boolean>
 }
 
-const HEALTH_KEY = "profile/health"
+export const HEALTH_KEY = "account/health"
+export const LEGACY_HEALTH_KEY = "profile/health"
 const HEALTH_VERSION = 1
 
 interface HealthPayload {
@@ -87,13 +91,62 @@ export function createProfileHealthStore(storage: OpencodeStorage): ProfileHealt
     return next
   }
 
+  async function readBenchesLocked(): Promise<Record<string, BenchRecord>> {
+    const raw = await storage.get(HEALTH_KEY)
+    if (raw !== undefined) {
+      return parseHealth(raw)
+    }
+    const legacyRaw = await storage.get(LEGACY_HEALTH_KEY)
+    if (legacyRaw === undefined) {
+      return {}
+    }
+    const migrated = parseHealth(legacyRaw)
+    if (Object.keys(migrated).length === 0) {
+      return {}
+    }
+    let copied = false
+    try {
+      await writeBenches(migrated)
+      copied = true
+    } catch {
+      // Leave the legacy key untouched so migration retries on the next read.
+    }
+    if (copied && typeof storage.remove === "function") {
+      try {
+        await storage.remove(LEGACY_HEALTH_KEY)
+      } catch {
+        // Best-effort cleanup of the migrated legacy key.
+      }
+    }
+    return migrated
+  }
+
   async function readBenches(): Promise<Record<string, BenchRecord>> {
     const raw = await storage.get(HEALTH_KEY)
-    return parseHealth(raw)
+    if (raw !== undefined) {
+      return parseHealth(raw)
+    }
+    const legacyRaw = await storage.get(LEGACY_HEALTH_KEY)
+    if (legacyRaw === undefined) {
+      return {}
+    }
+    const migrated = parseHealth(legacyRaw)
+    if (Object.keys(migrated).length === 0) {
+      return {}
+    }
+    return serialize(() => readBenchesLocked())
   }
 
   async function writeBenches(benches: Record<string, BenchRecord>): Promise<void> {
     await storage.set(HEALTH_KEY, { v: HEALTH_VERSION, benches })
+  }
+
+  const clearBench = async (profileID: string): Promise<void> => {
+    return serialize(async () => {
+      const benches = await readBenchesLocked()
+      delete benches[profileID]
+      await writeBenches(benches)
+    })
   }
 
   return {
@@ -107,7 +160,7 @@ export function createProfileHealthStore(storage: OpencodeStorage): ProfileHealt
       record: Omit<BenchRecord, "recordedAt"> & { recordedAt?: string },
     ): Promise<BenchRecord> {
       return serialize(async () => {
-        const benches = await readBenches()
+        const benches = await readBenchesLocked()
         const full: BenchRecord = {
           ...record,
           recordedAt: record.recordedAt ?? new Date().toISOString(),
@@ -118,13 +171,9 @@ export function createProfileHealthStore(storage: OpencodeStorage): ProfileHealt
       })
     },
 
-    async clearBench(profileID: string): Promise<void> {
-      return serialize(async () => {
-        const benches = await readBenches()
-        delete benches[profileID]
-        await writeBenches(benches)
-      })
-    },
+    clearBench,
+
+    removeBench: clearBench,
 
     async renameBench(
       fromID: string,
@@ -132,7 +181,7 @@ export function createProfileHealthStore(storage: OpencodeStorage): ProfileHealt
       extraFromAliases: readonly string[] = [],
     ): Promise<boolean> {
       return serialize(async () => {
-        const benches = await readBenches()
+        const benches = await readBenchesLocked()
         const candidateKeys = [fromID, ...extraFromAliases]
 
         // Prefer fromID when both it and an alias carry a bench record.

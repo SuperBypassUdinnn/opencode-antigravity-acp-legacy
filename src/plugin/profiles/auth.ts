@@ -38,6 +38,7 @@ export interface AgyAuthServiceDeps {
   loginTimeoutMs?: number
   now?: () => number
   statusCacheTtlMs?: number
+  onEmailObserved?: (accountID: string, email: string) => void | Promise<void>
 }
 
 const DEFAULT_LOGIN_TIMEOUT_MS = 60_000
@@ -109,6 +110,18 @@ export function createAgyAuthService(deps: AgyAuthServiceDeps): AgyAuthService {
       const accountEmail = signedIn
         ? parseSignedInEmail(`${result.stdout}\n${result.stderr}`)
         : undefined
+      if (signedIn && accountEmail !== undefined && accountEmail.trim().length > 0 && deps.onEmailObserved !== undefined) {
+        try {
+          const maybePromise = deps.onEmailObserved(profileID, accountEmail)
+          if (maybePromise !== undefined && typeof maybePromise.catch === "function") {
+            await maybePromise.catch(() => {
+              // Best-effort observation hook: async failures must not fail status().
+            })
+          }
+        } catch {
+          // Best-effort observation hook: sync throws must not fail status().
+        }
+      }
       const value: AgyAuthStatus = {
         signedIn,
         message: signedIn ? "signed in" : "not signed in",
