@@ -2,6 +2,9 @@
 // Data & Logic Flow: vitest suites mock config, runtime, service, router, and settings modules, call AntigravityV2Plugin.setup, and assert no native google provider, no tool transform, and correct rpcRegister/dispose calls.
 // Key Components: AntigravityV2Plugin, getDoctorReport, host, baseModel, ACP_STATIC_CATALOG, deriveCompactionPlan, AGY_DEFAULT_COMPACTION_TOKENS
 
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { Model, Provider, type Plugin } from "@opencode/plugin"
 import type { ProviderEditor } from "@opencode/plugin/promise/provider"
@@ -40,15 +43,20 @@ const state = vi.hoisted(() => ({
   mcpTransformCalls: 0 as number,
   appVersion: undefined as string | undefined,
   presence: { available: true, version: "1.5.30", minimum: "1.5.22" } as AgentPresence,
+  accountsList: [{ id: "acc-1", home: "/tmp/acc-1", builtin: false, ownership: "plugin", currentDefault: true }] as Array<Record<string, unknown>>,
+  configProvenance: {} as Record<string, "default" | "user" | "project">,
+  loadConfigStateDirs: [] as string[],
 }))
 
 const cleanups: Array<() => Promise<void> | void> = []
 
 const acpConfigMock = {
+  config_version: 3,
   agy_path: "agy",
   acp_min_version: "1.5.22",
   acp_max_concurrent_children: 4,
   acp_permission_fallback: "deny",
+  acp_mcp_scope: "managed",
   acp_mcp_include: [],
   acp_mcp_exclude: [],
   acp_idle_ms: 600000,
@@ -61,24 +69,40 @@ const acpConfigMock = {
   acp_native_subagent_guard: true,
   acp_native_subagent_allowlist: [] as string[],
   acp_thought_level: undefined,
-  default_profile: "default",
-  profiles: {},
+  default_account: "acc-1",
+  accounts: { "acc-1": { home: "/tmp/acc-1" } },
 }
+
+const migrateUserConfigV2ToV3Mock = vi.hoisted(() =>
+  vi.fn(async (_input: { directory: string; env?: NodeJS.ProcessEnv; resolveBuiltinHome?: (legacyBuiltinName: string) => { home: string; include: boolean } }) => ({
+    migrated: false,
+    removedKeys: [] as string[],
+    path: "/tmp/antigravity-v2-test/user/antigravity.json",
+  })),
+)
+
+vi.mock("./plugin/config/writer", async (importOriginal) => ({
+  ...await importOriginal<typeof import("./plugin/config/writer")>(),
+  migrateUserConfigV2ToV3: migrateUserConfigV2ToV3Mock,
+}))
 
 vi.mock("./plugin/config/index", async (importOriginal) => ({
   ...await importOriginal<typeof import("./plugin/config/index")>(),
   loadConfig: () => acpConfigMock,
-  loadConfigState: () => ({
-    config: acpConfigMock,
-    diagnostics: [],
-    usable: true,
-    provenance: {},
-    ignoredKeys: [],
-    sources: {
-      user: { scope: "user", path: "/tmp/antigravity-v2-test/user/antigravity.json", exists: false },
-      project: { scope: "project", path: "/tmp/antigravity-v2-test/.opencode/antigravity.json", exists: false },
-    },
-  }),
+  loadConfigState: (directory: string) => {
+    state.loadConfigStateDirs.push(directory)
+    return {
+      config: acpConfigMock,
+      diagnostics: [],
+      usable: true,
+      provenance: state.configProvenance,
+      ignoredKeys: [],
+      sources: {
+        user: { scope: "user", path: "/tmp/antigravity-v2-test/user/antigravity.json", exists: false },
+        project: { scope: "project", path: "/tmp/antigravity-v2-test/.opencode/antigravity.json", exists: false },
+      },
+    }
+  },
 }))
 vi.mock("./plugin/startup", () => ({
   runStartup: vi.fn(async () => ({
@@ -119,9 +143,10 @@ vi.mock("./plugin/profiles/runtime-manager", () => ({
     this.dispose = vi.fn(async () => undefined)
   }),
 }))
-vi.mock("./plugin/profiles/service", () => ({
+vi.mock("./plugin/profiles/service", async (importOriginal) => ({
+  ...await importOriginal<typeof import("./plugin/profiles/service")>(),
   ProfileService: vi.fn().mockImplementation(function (this: any) {
-    this.list = vi.fn(async () => [])
+    this.list = vi.fn(async () => state.accountsList)
     this.bindSession = vi.fn(async () => ({}))
   }),
 }))
@@ -287,6 +312,9 @@ beforeEach(() => {
   state.mcpTransformCalls = 0
   state.appVersion = undefined
   state.presence = { available: true, version: "1.5.30", minimum: "1.5.22" }
+  state.accountsList = [{ id: "acc-1", home: "/tmp/acc-1", builtin: false, ownership: "plugin", currentDefault: true }]
+  state.configProvenance = {}
+  state.loadConfigStateDirs = []
   settingsServiceDeps.length = 0
 })
 
@@ -483,7 +511,78 @@ describe("AntigravityV2Plugin ACP-only setup", () => {
     expect(adapter.rpcRegister).toHaveBeenCalledWith(AntigravityDashboardRpc, expect.any(Object))
   })
 
-  it("wires ProfileModelCatalogService to ProfileRuntimeManager.onAvailableModels and dashboardRpc.profileModels", async () => {
+  it("runs migrateUserConfigV2ToV3 once during setup using user-config-only legacyMode", async () => {
+    const tempHome = mkdtempSync(join(tmpdir(), "ag-v2-migrate-"))
+    const savedEnv = {
+      HOME: process.env.HOME,
+      XDG_STATE_HOME: process.env.XDG_STATE_HOME,
+      XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME,
+      OPENCODE_CONFIG_DIR: process.env.OPENCODE_CONFIG_DIR,
+    }
+    const restoreEnv = () => {
+      for (const [k, v] of Object.entries(savedEnv)) {
+        if (v === undefined) delete process.env[k]
+        else process.env[k] = v
+      }
+    }
+    const prevScope = acpConfigMock.acp_mcp_scope
+    const prevGeminiDir = acpConfigMock.acp_gemini_dir
+    try {
+      process.env.HOME = tempHome
+      process.env.XDG_STATE_HOME = join(tempHome, "state")
+      process.env.XDG_CONFIG_HOME = join(tempHome, "config")
+      delete process.env.OPENCODE_CONFIG_DIR
+
+      const { managedGeminiDir } = await import("./plugin/config/schema")
+
+      // (a) Empty derived root and no user legacy escape hatch -> include: false
+      await host()
+      expect(migrateUserConfigV2ToV3Mock).toHaveBeenCalledTimes(1)
+      expect(state.loadConfigStateDirs[0]).toBe(join(tempHome, "config", "opencode"))
+      const resolveEmpty = migrateUserConfigV2ToV3Mock.mock.calls[0]![0].resolveBuiltinHome!
+      expect(resolveEmpty("system").include).toBe(false)
+
+      // (b1) Existing builtin/home -> include: true
+      const derivedHome = resolveEmpty("system").home
+      mkdirSync(derivedHome, { recursive: true })
+      expect(resolveEmpty("system").include).toBe(true)
+      rmSync(derivedHome, { recursive: true, force: true })
+
+      // (b2) Existing managedGeminiDir() -> include: true
+      const managedRoot = managedGeminiDir()
+      mkdirSync(managedRoot, { recursive: true })
+      expect(resolveEmpty("system").include).toBe(true)
+      rmSync(managedRoot, { recursive: true, force: true })
+
+      // (c) User-config legacy escape hatch -> include: true
+      migrateUserConfigV2ToV3Mock.mockClear()
+      acpConfigMock.acp_mcp_scope = "inherit"
+      state.configProvenance = { acp_mcp_scope: "user" }
+      await host()
+      expect(migrateUserConfigV2ToV3Mock.mock.calls[0]![0].resolveBuiltinHome!("system").include).toBe(true)
+
+      // (d) Project-config-only override -> include: false
+      migrateUserConfigV2ToV3Mock.mockClear()
+      acpConfigMock.acp_mcp_scope = "inherit"
+      acpConfigMock.acp_gemini_dir = "/project/gemini"
+      state.configProvenance = { acp_mcp_scope: "project", acp_gemini_dir: "project" }
+      await host()
+      expect(migrateUserConfigV2ToV3Mock.mock.calls[0]![0].resolveBuiltinHome!("system").include).toBe(false)
+    } finally {
+      acpConfigMock.acp_mcp_scope = prevScope
+      acpConfigMock.acp_gemini_dir = prevGeminiDir
+      restoreEnv()
+      rmSync(tempHome, { recursive: true, force: true })
+    }
+  })
+
+  it("hides antigravity-acp models at startup when zero accounts exist outside legacyMode", async () => {
+    state.accountsList = []
+    const adapter = await host()
+    expect(adapter.models.size).toBe(0)
+  })
+
+  it("wires ProfileModelCatalogService to ProfileRuntimeManager.onAvailableModels and dashboardRpc.accountModels", async () => {
     const adapter = await host()
     const managerArgs = vi.mocked(ProfileRuntimeManager).mock.calls[0]?.[0] as {
       onAvailableModels?: (profileID: string, models: ReadonlyArray<{ modelId: string; name: string }>) => void
@@ -495,11 +594,11 @@ describe("AntigravityV2Plugin ACP-only setup", () => {
     ])
     const [, handlers] = vi.mocked(adapter.rpcRegister).mock.calls[0]! as [
       unknown,
-      { profileModels: (input: { profileID?: string }) => Promise<{ ok: boolean; profileID: string; available: boolean; models: Array<{ modelId: string; tiers: string[] }>; wireModelIds: string[] }> },
+      { accountModels: (input: { accountID?: string }) => Promise<{ ok: boolean; accountID: string; available: boolean; models: Array<{ modelId: string; tiers: string[] }>; wireModelIds: string[] }> },
     ]
-    const result = await handlers.profileModels({ profileID: "free-tier" })
+    const result = await handlers.accountModels({ accountID: "free-tier" })
     expect(result.ok).toBe(true)
-    expect(result.profileID).toBe("free-tier")
+    expect(result.accountID).toBe("free-tier")
     expect(result.available).toBe(true)
     expect(result.models).toEqual([
       { modelId: "gemini-helium", name: "Gemini Helium", tiers: ["low", "high"] },

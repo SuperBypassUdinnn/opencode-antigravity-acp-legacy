@@ -174,25 +174,40 @@ function migrationBackups(backupsDir: string): string[] {
   }
 }
 
+const BUILTIN_LEGACY_NAME = "system"
+
 async function activeProfile(
   loaded: LoadedConfig,
   realHome: string,
 ): Promise<DoctorReport["activeProfile"]> {
-  const { default_profile, builtin_profile_name } = loaded.config
-  const builtinProfile = builtin_profile_name
-  if (default_profile === builtinProfile || default_profile === "default") {
-    return { id: builtinProfile, home: realHome, ownership: "builtin" }
+  const { default_account, accounts } = loaded.config
+  const escapeHatch = !usesBuiltinDerivedRoot(loaded.config)
+  if (
+    escapeHatch &&
+    (default_account === "" ||
+      default_account === BUILTIN_LEGACY_NAME ||
+      default_account === "default" ||
+      !Object.prototype.hasOwnProperty.call(accounts, default_account))
+  ) {
+    return { id: BUILTIN_LEGACY_NAME, home: realHome, ownership: "builtin" }
   }
-  const profiles = loaded.config.profiles as Record<string, { home: string }>
-  const home = profiles[default_profile]?.home
+  const accountIDs = Object.keys(accounts)
+  if (accountIDs.length === 0) {
+    return undefined
+  }
+  const targetID =
+    default_account !== "" && Object.prototype.hasOwnProperty.call(accounts, default_account)
+      ? default_account
+      : accountIDs[0]!
+  const home = accounts[targetID]?.home
   let ownership: "builtin" | "plugin" | "user" = "user"
   if (home !== undefined) {
-    const inspected = await inspectProfileOwnership(home, default_profile)
+    const inspected = await inspectProfileOwnership(home, targetID)
     if (inspected === "plugin") {
       ownership = "plugin"
     }
   }
-  return { id: default_profile, home: home ?? realHome, ownership }
+  return { id: targetID, home: home ?? realHome, ownership }
 }
 
 async function collectBenches(
@@ -200,10 +215,13 @@ async function collectBenches(
   sessionBindings: SessionProfileStore,
   healthStore: ProfileHealthStore,
 ): Promise<DoctorReport["benches"]> {
-  const builtinProfile = loaded.config.builtin_profile_name
-  const profileIDs = new Set<string>(["default", builtinProfile, loaded.config.default_profile])
-  for (const profileID of Object.keys(loaded.config.profiles as Record<string, unknown>)) {
-    profileIDs.add(profileID)
+  const profileIDs = new Set<string>(Object.keys(loaded.config.accounts))
+  if (loaded.config.default_account !== "") {
+    profileIDs.add(loaded.config.default_account)
+  }
+  if (!usesBuiltinDerivedRoot(loaded.config)) {
+    profileIDs.add("default")
+    profileIDs.add(BUILTIN_LEGACY_NAME)
   }
   const bindings = await sessionBindings.bindings()
   for (const profileID of Object.values(bindings)) {
@@ -224,13 +242,16 @@ async function collectStaleMappings(
   loaded: LoadedConfig,
   sessionBindings: SessionProfileStore,
 ): Promise<DoctorReport["staleSessionMappings"]> {
-  const builtinProfile = loaded.config.builtin_profile_name
   const bindings = await sessionBindings.bindings()
-  const profiles = loaded.config.profiles as Record<string, unknown>
-  const known = new Set<string>(["default", builtinProfile])
+  const accounts = loaded.config.accounts
+  const escapeHatch = !usesBuiltinDerivedRoot(loaded.config)
+  const known = new Set<string>(escapeHatch ? ["default", BUILTIN_LEGACY_NAME] : [])
+  if (!escapeHatch && Object.prototype.hasOwnProperty.call(accounts, BUILTIN_LEGACY_NAME)) {
+    known.add("default")
+  }
   const stale: DoctorReport["staleSessionMappings"] = []
   for (const [sessionID, profileID] of Object.entries(bindings)) {
-    if (!known.has(profileID) && !Object.prototype.hasOwnProperty.call(profiles, profileID)) {
+    if (!known.has(profileID) && !Object.prototype.hasOwnProperty.call(accounts, profileID)) {
       stale.push({ sessionID, profileID })
     }
   }
@@ -278,24 +299,32 @@ async function collectDeid(loaded: LoadedConfig, paths: PluginPaths): Promise<Do
   }
 
   const hooks: DoctorReport["deid"]["hooks"] = []
-  const builtinProfile = loaded.config.builtin_profile_name
-  const profiles = loaded.config.profiles as Record<string, { home?: string }>
-  const profileIDs = [builtinProfile, ...Object.keys(profiles)]
+  const accounts = loaded.config.accounts
+  const escapeHatch = !usesBuiltinDerivedRoot(loaded.config)
+  const profileIDs = escapeHatch
+    ? [BUILTIN_LEGACY_NAME, ...Object.keys(accounts).filter((id) => id !== BUILTIN_LEGACY_NAME)]
+    : Object.keys(accounts)
   for (const profileID of profileIDs) {
     let geminiRoot: string | undefined
     let provisioned = false
     let heartbeat: ShimHeartbeat | null = null
     try {
-      const isBuiltin = profileID === builtinProfile || profileID === "default"
+      const isBuiltin = escapeHatch && profileID === BUILTIN_LEGACY_NAME
       let explicitGeminiDir = loaded.config.acp_gemini_dir
       let mcpScope =
         explicitGeminiDir === "" && !isBuiltin ? "inherit" : loaded.config.acp_mcp_scope
-      let profileHome = isBuiltin ? undefined : profiles[profileID]?.home
-      if (isBuiltin && usesBuiltinDerivedRoot(loaded.config)) {
-        const derivedGeminiRoot = join(builtinProfileHome(paths), ".gemini")
+      const profileHome = isBuiltin ? undefined : accounts[profileID]?.home
+      if (
+        !escapeHatch &&
+        profileID === BUILTIN_LEGACY_NAME &&
+        profileHome === builtinProfileHome(paths)
+      ) {
+        const derivedGeminiRoot = join(profileHome, ".gemini")
         if (existsSync(derivedGeminiRoot) || !existsSync(managedGeminiDir())) {
           explicitGeminiDir = derivedGeminiRoot
           mcpScope = "custom"
+        } else {
+          mcpScope = "managed"
         }
       }
       const root = resolveGeminiRoot({
