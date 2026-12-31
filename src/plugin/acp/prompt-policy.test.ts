@@ -299,6 +299,45 @@ describe("buildAgyOverlay", () => {
       expect(estimateTokens(overlay)).toBeLessThan(1200)
     }
   })
+
+  it("directs shell execution through the bridged opencode-tools shell tool when shellBridged is true", () => {
+    const bridged = buildAgyOverlay({
+      bridgeActive: true,
+      subagentBridged: true,
+      shellBridged: true,
+      exposedToolSummary: ["shell", "subagent"],
+    })
+    expect(bridged).toContain("- shell:")
+    expect(bridged).toContain('ServerName="opencode-tools"')
+    expect(bridged).toContain('ToolName="shell"')
+    expect(bridged).toContain("{ command, description, workdir?, timeout? }")
+    expect(bridged).toContain("test-gate")
+    expect(bridged).toContain("/tmp/opencode/<name>.log")
+    // The native run_command bullet is replaced, not present alongside.
+    expect(bridged).not.toContain("- run_command:")
+    expect(estimateTokens(bridged)).toBeLessThan(1200)
+
+    // Mode A without shell bridging keeps the native run_command bullet.
+    const modeA = buildAgyOverlay({
+      bridgeActive: true,
+      subagentBridged: true,
+      shellBridged: false,
+      exposedToolSummary: ["shell", "subagent"],
+    })
+    expect(modeA).toContain("- run_command:")
+    expect(modeA).not.toContain("- shell:")
+    expect(estimateTokens(modeA)).toBeLessThan(1200)
+  })
+
+  it("keeps Mode B byte-identical to AGY_OVERLAY_TEXT regardless of shellBridged", () => {
+    const modeBDefault = buildAgyOverlay({ bridgeActive: false, subagentBridged: false })
+    const modeBExplicit = buildAgyOverlay({ bridgeActive: false, subagentBridged: false, shellBridged: true })
+    expect(modeBDefault).toBe(AGY_OVERLAY_TEXT)
+    expect(modeBExplicit).toBe(AGY_OVERLAY_TEXT)
+    expect(modeBExplicit).toContain("- run_command:")
+    expect(modeBExplicit).not.toContain("- shell:")
+    expect(estimateTokens(modeBExplicit)).toBeLessThan(1200)
+  })
 })
 
 describe("deduplicateWorkspaceRules", () => {

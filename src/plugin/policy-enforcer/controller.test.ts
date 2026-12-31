@@ -54,10 +54,13 @@ describe("PolicyEnforcerController", () => {
     expect(conversations["conv-allowed"]).toEqual({
       openCodeSessionID: "ses_allowed",
       allowNativeInvokeSubagent: true,
+      // ses_allowed is in the subagent allowlist but not the shell allowlist.
+      allowNativeRunCommand: false,
     })
     expect(conversations["conv-other"]).toEqual({
       openCodeSessionID: "ses_other",
       allowNativeInvokeSubagent: false,
+      allowNativeRunCommand: false,
     })
     // A child/shadow conversation id that was never mapped to an allowlisted
     // OpenCode session is absent and therefore denied by default.
@@ -77,6 +80,55 @@ describe("PolicyEnforcerController", () => {
     expect(readState().subagentBridged).toBe(true)
     controller.setSubagentBridged(false)
     expect(readState().subagentBridged).toBe(false)
+  })
+
+  it("rewrites every registered root when the shell bridge status changes", () => {
+    const controller = new PolicyEnforcerController({
+      guardEnabled: true,
+      subagentBridged: true,
+      shellGuardEnabled: true,
+      shellBridged: false,
+      shellAllowlist: ["ses_allowed"],
+    })
+    controller.registerRoot("alpha", root)
+    expect(readState().shellBridged).toBe(false)
+    expect(readState().shellGuardEnabled).toBe(true)
+    controller.setShellBridged(true)
+    expect(readState().shellBridged).toBe(true)
+    controller.setShellBridged(true)
+    expect(readState().shellBridged).toBe(true)
+    controller.setShellBridged(false)
+    expect(readState().shellBridged).toBe(false)
+  })
+
+  it("records mappings with per-session run_command allow overrides and never inherits to child conversations", () => {
+    const controller = new PolicyEnforcerController({
+      guardEnabled: true,
+      subagentBridged: true,
+      shellGuardEnabled: true,
+      shellBridged: true,
+      shellAllowlist: ["ses_allowed"],
+    })
+    controller.registerRoot("default", root)
+    controller.recordConversationMapping("default", "conv-allowed", "ses_allowed")
+    controller.recordConversationMapping("default", "conv-other", "ses_other")
+    const conversations = readState().conversations as Record<string, Record<string, unknown>>
+    expect(conversations["conv-allowed"]).toEqual({
+      openCodeSessionID: "ses_allowed",
+      allowNativeInvokeSubagent: false,
+      allowNativeRunCommand: true,
+    })
+    expect(conversations["conv-other"]).toEqual({
+      openCodeSessionID: "ses_other",
+      allowNativeInvokeSubagent: false,
+      allowNativeRunCommand: false,
+    })
+    // A child/shadow conversation id that was never mapped to an allowlisted
+    // OpenCode session is absent and therefore denied by default.
+    expect(conversations["conv-child"]).toBeUndefined()
+    expect(controller.stateForProfile("default")?.conversations["conv-allowed"]).toMatchObject({
+      allowNativeRunCommand: true,
+    })
   })
 
   it("fails open on state write errors with a diagnostic instead of throwing", () => {

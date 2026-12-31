@@ -114,6 +114,8 @@ vi.mock("./plugin/profiles/runtime-manager", () => ({
     this.hasLiveRuntime = vi.fn(() => false)
     this.hasLiveTurn = vi.fn(() => false)
     this.setNativeSubagentBridged = vi.fn()
+    this.setNativeShellBridged = vi.fn()
+    this.clearSession = vi.fn(async () => undefined)
     this.dispose = vi.fn(async () => undefined)
   }),
 }))
@@ -481,10 +483,66 @@ describe("AntigravityV2Plugin ACP-only setup", () => {
     expect(adapter.rpcRegister).toHaveBeenCalledWith(AntigravityDashboardRpc, expect.any(Object))
   })
 
+  it("wires ProfileModelCatalogService to ProfileRuntimeManager.onAvailableModels and dashboardRpc.profileModels", async () => {
+    const adapter = await host()
+    const managerArgs = vi.mocked(ProfileRuntimeManager).mock.calls[0]?.[0] as {
+      onAvailableModels?: (profileID: string, models: ReadonlyArray<{ modelId: string; name: string }>) => void
+    }
+    expect(typeof managerArgs?.onAvailableModels).toBe("function")
+    managerArgs.onAvailableModels!("free-tier", [
+      { modelId: "gemini-helium-low", name: "Gemini Helium (Low)" },
+      { modelId: "gemini-helium-high", name: "Gemini Helium (High)" },
+    ])
+    const [, handlers] = vi.mocked(adapter.rpcRegister).mock.calls[0]! as [
+      unknown,
+      { profileModels: (input: { profileID?: string }) => Promise<{ ok: boolean; profileID: string; available: boolean; models: Array<{ modelId: string; tiers: string[] }>; wireModelIds: string[] }> },
+    ]
+    const result = await handlers.profileModels({ profileID: "free-tier" })
+    expect(result.ok).toBe(true)
+    expect(result.profileID).toBe("free-tier")
+    expect(result.available).toBe(true)
+    expect(result.models).toEqual([
+      { modelId: "gemini-helium", name: "Gemini Helium", tiers: ["low", "high"] },
+    ])
+    expect(result.wireModelIds).toEqual(["gemini-helium-low", "gemini-helium-high"])
+  })
+
   it("disposes the dashboard RPC registration on cleanup", async () => {
     const adapter = await host()
     await adapter.cleanup()
     expect(adapter.rpcDispose).toHaveBeenCalledTimes(1)
+  })
+
+  it("disposes shadow subagent bridge on cleanup and cancels parent turns on session.deleted and session.archived", async () => {
+    state.sessionToolPart = {
+      start: vi.fn(async () => true),
+      complete: vi.fn(async () => true),
+      fail: vi.fn(async () => true),
+    }
+    const adapter = await host()
+    const managerArgs = vi.mocked(ProfileRuntimeManager).mock.calls[0]?.[0] as {
+      transportConfig?: {
+        subagentSessions?: {
+          onParentTurnEnd?: (meta: { openCodeSessionID: string; outcome: "completed" | "cancelled" | "failed" }) => void
+          dispose?: () => void
+        }
+      }
+    }
+    const bridge = managerArgs?.transportConfig?.subagentSessions
+    expect(bridge).toBeDefined()
+    expect(typeof bridge?.onParentTurnEnd).toBe("function")
+    expect(typeof bridge?.dispose).toBe("function")
+    const endSpy = vi.spyOn(bridge!, "onParentTurnEnd")
+    const disposeSpy = vi.spyOn(bridge!, "dispose")
+
+    adapter.emit({ type: "session.deleted", data: { sessionID: "ses_del" } } as unknown as V2Event)
+    adapter.emit({ type: "session.archived", data: { sessionID: "ses_arch" } } as unknown as V2Event)
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    expect(endSpy).toHaveBeenCalledWith({ openCodeSessionID: "ses_del", outcome: "cancelled" })
+    expect(endSpy).toHaveBeenCalledWith({ openCodeSessionID: "ses_arch", outcome: "cancelled" })
+
+    await adapter.cleanup()
+    expect(disposeSpy).toHaveBeenCalledTimes(1)
   })
 
   function transportOptions() {
@@ -654,11 +712,15 @@ describe("AntigravityV2Plugin ACP-only setup", () => {
         enabled: true,
         provisionHook: true,
         guardEnabled: true,
+        shellGuardEnabled: true,
         allowlist: [],
+        shellAllowlist: [],
         subagentBridged: true,
+        shellBridged: true,
       })
       const managerInstance = vi.mocked(ProfileRuntimeManager).mock.results.at(-1)?.value as {
         setNativeSubagentBridged: ReturnType<typeof vi.fn>
+        setNativeShellBridged: ReturnType<typeof vi.fn>
       }
 
       const exposure = opts?.toolExposure
@@ -668,7 +730,8 @@ describe("AntigravityV2Plugin ACP-only setup", () => {
       expect(exposure?.bridgeToken?.length).toBeGreaterThan(0)
       expect(exposure?.isToolPermitted?.("subagent")).toBe(true)
       expect(exposure?.isToolPermitted?.("worktree_status")).toBe(true)
-      expect(exposure?.isToolPermitted?.("shell")).toBe(false)
+      // shell moved out of HARD_DENYLIST into preset:coding (preset:v1).
+      expect(exposure?.isToolPermitted?.("shell")).toBe(true)
       expect(exposure?.isToolPermitted?.("lsp")).toBe(false)
 
       const listRes = await fetch(`${exposure!.bridgeUrl}/tools/list`, {
@@ -676,7 +739,7 @@ describe("AntigravityV2Plugin ACP-only setup", () => {
       })
       expect(listRes.status).toBe(200)
       const listBody = (await listRes.json()) as { tools: Array<{ name: string; description: string }> }
-      expect(listBody.tools.map((tool) => tool.name)).toEqual(["subagent", "worktree_status"])
+      expect(listBody.tools.map((tool) => tool.name)).toEqual(["subagent", "worktree_status", "shell"])
       expect(listBody.tools[0]?.description).toContain("- research: Read-only research")
       expect(listBody.tools[0]?.description).not.toContain("- build:")
 
@@ -688,8 +751,16 @@ describe("AntigravityV2Plugin ACP-only setup", () => {
       await contextHook(event)
       const overlayText = event.system.map((part) => part.text ?? "").join("\n")
       expect(overlayText).toContain('ServerName="opencode-tools"')
-      expect(overlayText).toContain("Exposed opencode-tools: subagent, worktree_status.")
+      expect(overlayText).toContain("Exposed opencode-tools: subagent, worktree_status, shell.")
+      // Bridged-shell bullet replaces the native run_command bullet in Mode A.
+      expect(overlayText).toContain('- shell:')
+      expect(overlayText).toContain('ToolName="shell"')
+      expect(overlayText).toContain("{ command, description, workdir?, timeout? }")
+      expect(overlayText).toContain("test-gate")
+      expect(overlayText).toContain("/tmp/opencode/<name>.log")
+      expect(overlayText).not.toContain("- run_command:")
       expect(managerInstance.setNativeSubagentBridged).toHaveBeenCalledWith(true)
+      expect(managerInstance.setNativeShellBridged).toHaveBeenCalledWith(true)
 
       // Verify duplicate-card suppression is wired via bridgedTools on toolParts.
       const toolParts = opts?.toolParts as {

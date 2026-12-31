@@ -2190,6 +2190,134 @@ describe("AcpTransport compaction side-effect suppression", () => {
       await transport.dispose()
     }
   })
+
+  it("calls subagentSessions.onParentTurnEnd once on primary completion, cancel, and failure and never on compaction or aux turns", async () => {
+    const cases: Array<{
+      name: string
+      kind: "primary" | "compaction" | "title" | "generate"
+      stream: boolean
+      settle: (
+        resolve: (value: { result: { stopReason: string } }) => void,
+        reject: (err: unknown) => void,
+      ) => void
+      expectedOutcome?: "completed" | "cancelled" | "failed"
+    }> = [
+      {
+        name: "primary completed (stream)",
+        kind: "primary",
+        stream: true,
+        settle: (resolve) => resolve({ result: { stopReason: "end_turn" } }),
+        expectedOutcome: "completed",
+      },
+      {
+        name: "primary completed (non-stream)",
+        kind: "primary",
+        stream: false,
+        settle: (resolve) => resolve({ result: { stopReason: "end_turn" } }),
+        expectedOutcome: "completed",
+      },
+      {
+        name: "primary cancelled stopReason",
+        kind: "primary",
+        stream: true,
+        settle: (resolve) => resolve({ result: { stopReason: "cancelled" } }),
+        expectedOutcome: "cancelled",
+      },
+      {
+        name: "primary AbortError rejection",
+        kind: "primary",
+        stream: true,
+        settle: (_resolve, reject) => {
+          const err = new Error("ACP request aborted")
+          err.name = "AbortError"
+          reject(err)
+        },
+        expectedOutcome: "cancelled",
+      },
+      {
+        name: "primary non-cancel failure",
+        kind: "primary",
+        stream: true,
+        settle: (_resolve, reject) => reject(new Error("boom")),
+        expectedOutcome: "failed",
+      },
+      {
+        name: "compaction turn ignored",
+        kind: "compaction",
+        stream: true,
+        settle: (resolve) => resolve({ result: { stopReason: "end_turn" } }),
+      },
+      {
+        name: "title aux turn ignored",
+        kind: "title",
+        stream: true,
+        settle: (resolve) => resolve({ result: { stopReason: "end_turn" } }),
+      },
+      {
+        name: "generate aux turn ignored",
+        kind: "generate",
+        stream: true,
+        settle: (resolve) => resolve({ result: { stopReason: "end_turn" } }),
+      },
+    ]
+
+    for (const tc of cases) {
+      let resolveDone!: (value: { result: { stopReason: string } }) => void
+      let rejectDone!: (err: unknown) => void
+      const done = new Promise<{ result: { stopReason: string } }>((resolve, reject) => {
+        resolveDone = resolve
+        rejectDone = reject
+      })
+      const fakeRuntime = {
+        startTurn: vi.fn(async () => {
+          setTimeout(() => tc.settle(resolveDone, rejectDone), 0)
+          return { done, cancel: vi.fn() }
+        }),
+        recordVerifiedWindow: vi.fn().mockResolvedValue(undefined),
+        dispose: vi.fn().mockResolvedValue(undefined),
+      }
+      const onParentTurnEnd = vi.fn()
+      const subagentSessions: SubagentSessionBridge = {
+        record: vi.fn(),
+        onParentTurnEnd,
+      }
+      const transport = new AcpTransport({
+        config: {
+          ...spawnOpts(),
+          idleMs: 5000,
+          permissionFallback: "deny",
+          subagentSessions,
+        },
+        cwd: "/tmp/agy-acp-transport-subagent-end-test",
+        runtime: fakeRuntime as unknown as import("./runtime").AcpRuntime,
+      })
+      try {
+        const res = await post(
+          transport,
+          "gemini-4-neon-high",
+          { contents: contents(tc.name) },
+          tc.stream,
+          {
+            "x-opencode-session-id": "ses_sub_end",
+            "x-opencode-acp-kind": tc.kind,
+          },
+        )
+        await res.text()
+        await new Promise((resolve) => setTimeout(resolve, 10))
+        if (tc.expectedOutcome !== undefined) {
+          expect(onParentTurnEnd, tc.name).toHaveBeenCalledTimes(1)
+          expect(onParentTurnEnd, tc.name).toHaveBeenCalledWith({
+            openCodeSessionID: "ses_sub_end",
+            outcome: tc.expectedOutcome,
+          })
+        } else {
+          expect(onParentTurnEnd, tc.name).not.toHaveBeenCalled()
+        }
+      } finally {
+        await transport.dispose()
+      }
+    }
+  })
 })
 
 describe("AcpTransport abort propagation (Option A)", () => {

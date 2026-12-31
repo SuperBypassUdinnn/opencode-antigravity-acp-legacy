@@ -36,6 +36,8 @@ describe("v2 schema defaults", () => {
     expect(DEFAULT_CONFIG.acp_tool_narration).toBe("summary");
     expect(DEFAULT_CONFIG.acp_aux_requests).toBe("agy");
     expect(DEFAULT_CONFIG.acp_compaction_strategy).toBe("in-place");
+    expect(DEFAULT_CONFIG.acp_native_shell_guard).toBe(true);
+    expect(DEFAULT_CONFIG.acp_native_shell_allowlist).toEqual([]);
     expect(DEFAULT_CONFIG).not.toHaveProperty("acp_auto_compact_override");
     expect(DEFAULT_CONFIG.profiles).toEqual({});
     expect(DEFAULT_CONFIG.default_profile).toBe("system");
@@ -153,6 +155,38 @@ describe("acp_compaction_strategy config", () => {
 
   it("rejects an unknown acp_compaction_strategy value", () => {
     expect(() => AntigravityConfigSchema.parse({ acp_compaction_strategy: "primary" })).toThrow();
+  });
+});
+
+describe("acp_native_shell_guard config", () => {
+  it("defaults acp_native_shell_guard to true and acp_native_shell_allowlist to []", () => {
+    const parsed = AntigravityConfigSchema.parse({});
+    expect(parsed.acp_native_shell_guard).toBe(true);
+    expect(parsed.acp_native_shell_allowlist).toEqual([]);
+  });
+
+  it("accepts explicit guard false and non-empty session ids", () => {
+    const parsed = AntigravityConfigSchema.parse({
+      acp_native_shell_guard: false,
+      acp_native_shell_allowlist: ["ses_1", "ses_2"],
+    });
+    expect(parsed.acp_native_shell_guard).toBe(false);
+    expect(parsed.acp_native_shell_allowlist).toEqual(["ses_1", "ses_2"]);
+  });
+
+  it("rejects non-boolean guard, non-string allowlist, and empty session id strings", () => {
+    expect(() =>
+      AntigravityConfigSchema.parse({ acp_native_shell_guard: "yes" as unknown as boolean }),
+    ).toThrow();
+    expect(() =>
+      AntigravityConfigSchema.parse({ acp_native_shell_allowlist: "ses_1" as unknown as string[] }),
+    ).toThrow();
+    expect(() =>
+      AntigravityConfigSchema.parse({ acp_native_shell_allowlist: [1] as unknown as string[] }),
+    ).toThrow();
+    expect(() =>
+      AntigravityConfigSchema.parse({ acp_native_shell_allowlist: [""] }),
+    ).toThrow();
   });
 });
 

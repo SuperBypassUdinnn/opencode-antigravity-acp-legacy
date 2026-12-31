@@ -52,6 +52,7 @@ import { createProfileHealthStore, ProfileHealthService } from "./plugin/profile
 import { runCommand } from "./plugin/profiles/command-runner"
 import { QuotaService } from "./plugin/profiles/quota"
 import { createAgyAuthService } from "./plugin/profiles/auth"
+import { ProfileModelCatalogService } from "./plugin/profiles/model-catalog"
 import { SettingsService } from "./plugin/settings-service"
 import { registerDashboardRpc } from "./plugin/dashboard-rpc"
 
@@ -255,6 +256,7 @@ export const AntigravityV2Plugin = Plugin.define({
     }
     let exposedToolIds = new Set<string>()
     let nativeSubagentBridged = false
+    let nativeShellBridged = false
     const refreshExposedTools = async (): Promise<string[] | undefined> => {
       if (bridgeServer === undefined || sessionToolAPI === undefined) return undefined
       try {
@@ -271,11 +273,15 @@ export const AntigravityV2Plugin = Plugin.define({
         }
         exposedToolIds = seen
         nativeSubagentBridged = seen.has("subagent")
+        nativeShellBridged = seen.has("shell")
         manager?.setNativeSubagentBridged(nativeSubagentBridged)
+        manager?.setNativeShellBridged(nativeShellBridged)
         return ids
       } catch (error) {
         nativeSubagentBridged = false
+        nativeShellBridged = false
         manager?.setNativeSubagentBridged(false)
+        manager?.setNativeShellBridged(false)
         onDiagnostic("warn", "ACP: failed to refresh exposed tool definitions; keeping Mode B overlay", {
           error: error instanceof Error ? error.name : String(error),
         })
@@ -451,6 +457,17 @@ export const AntigravityV2Plugin = Plugin.define({
       formsAvailable,
       onDiagnostic,
     }
+    let resolveProfileForCatalog: ((profileID: string) => Promise<ProfileInfo>) | undefined
+    const modelCatalogService = new ProfileModelCatalogService({
+      getProfile: (profileID) => {
+        if (resolveProfileForCatalog === undefined) {
+          return Promise.reject(new Error(`profile "${profileID}" not found`))
+        }
+        return resolveProfileForCatalog(profileID)
+      },
+      run: runCommand,
+      agyPath: acpConfig.agy_path,
+    })
     manager = new ProfileRuntimeManager({
       sessionBindings,
       storage: ctx.storage,
@@ -462,6 +479,9 @@ export const AntigravityV2Plugin = Plugin.define({
       mcp: acpMcp,
       forms: acpFormGateway,
       onDiagnostic,
+      onAvailableModels: (profileID, models) => {
+        modelCatalogService.observe(profileID, models)
+      },
       buildProfileRuntimeEnvironment,
       baseEnv: process.env,
       blockedVariables: S1_BLOCKED_ENV_VARIABLES,
@@ -472,8 +492,11 @@ export const AntigravityV2Plugin = Plugin.define({
         enabled: bridgeServer !== undefined,
         provisionHook: true,
         guardEnabled: acpConfig.acp_native_subagent_guard !== false,
+        shellGuardEnabled: acpConfig.acp_native_shell_guard !== false,
         allowlist: acpConfig.acp_native_subagent_allowlist ?? [],
+        shellAllowlist: acpConfig.acp_native_shell_allowlist ?? [],
         subagentBridged: nativeSubagentBridged,
+        shellBridged: nativeShellBridged,
       },
       healthStore,
     })
@@ -547,6 +570,7 @@ export const AntigravityV2Plugin = Plugin.define({
       if (found === undefined) throw new Error(`profile "${profileID}" not found`)
       return found
     }
+    resolveProfileForCatalog = getProfile
     const quotaService = new QuotaService({ getProfile, run: runCommand, agyPath: acpConfig.agy_path })
     const authService = createAgyAuthService({ getProfile, run: runCommand, agyPath: acpConfig.agy_path })
     const settingsService = new SettingsService({
@@ -634,6 +658,7 @@ export const AntigravityV2Plugin = Plugin.define({
       health: healthService,
       quota: quotaService,
       auth: authService,
+      modelCatalog: modelCatalogService,
       settings: settingsService,
       doctor: async () => {
         try {
@@ -741,6 +766,7 @@ export const AntigravityV2Plugin = Plugin.define({
                 overlay = buildAgyOverlay({
                   bridgeActive: true,
                   subagentBridged: exposed.includes("subagent"),
+                  shellBridged: exposed.includes("shell"),
                   exposedToolSummary: exposed,
                 })
               }
@@ -791,6 +817,7 @@ export const AntigravityV2Plugin = Plugin.define({
       // drop it.
       clearActiveRouter(routerGeneration, locationKey)
       lifetime.abort(new Error("Antigravity plugin disposed"))
+      subagentSessions.dispose?.()
       await bridgeServer?.close()
       for (const reg of registrations) {
         await reg.dispose?.().catch((error: unknown) => {
@@ -803,13 +830,14 @@ export const AntigravityV2Plugin = Plugin.define({
       await dashboardRpc.dispose()
     }
 
-    // Session disposal: forget agy-side state and cancel pending forms when an
-    // OpenCode session is deleted or archived.
+    // Session disposal: forget agy-side state, finalize shadow subagents, and
+    // cancel pending forms when an OpenCode session is deleted or archived.
     void (async () => {
       for await (const event of ctx.event.subscribe({ signal: lifetime.signal })) {
         if (event.type !== "session.deleted" && event.type !== "session.archived") continue
         const sessionID = event.data?.sessionID
         if (typeof sessionID !== "string") continue
+        subagentSessions.onParentTurnEnd?.({ openCodeSessionID: sessionID, outcome: "cancelled" })
         await activeManager.clearSession(sessionID)
         await acpFormGateway.cancelAll(sessionID).catch((error) => {
           onDiagnostic("warn", "ACP: failed to cancel pending forms", {

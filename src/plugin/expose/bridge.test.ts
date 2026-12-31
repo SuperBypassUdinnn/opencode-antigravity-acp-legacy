@@ -74,7 +74,7 @@ describe("bridge mode", () => {
     })
     expect(entry).not.toBeNull()
     expect(entry!.env).toEqual([
-      { name: "ACP_TOOL_EXPOSE_ALLOWLIST", value: "subagent,skill" },
+      { name: "ACP_TOOL_EXPOSE_ALLOWLIST", value: "subagent,shell,skill" },
       { name: "ACP_TOOL_BRIDGE_URL", value: BRIDGE_URL },
       { name: "ACP_TOOL_BRIDGE_TOKEN", value: BRIDGE_TOKEN },
     ])
@@ -83,11 +83,25 @@ describe("bridge mode", () => {
   it("returns null when only hard-denylisted tokens remain", () => {
     expect(
       buildBridgeEntry({
-        allowlist: ["read", "shell", "execute", "cancel"],
+        allowlist: ["read", "execute", "cancel"],
         bridgeUrl: BRIDGE_URL,
         bridgeToken: BRIDGE_TOKEN,
       }),
     ).toBeNull()
+  })
+
+  it("keeps shell in bridge mode when allowlisted", () => {
+    const entry = buildBridgeEntry({
+      allowlist: ["shell"],
+      bridgeUrl: BRIDGE_URL,
+      bridgeToken: BRIDGE_TOKEN,
+    })
+    expect(entry).not.toBeNull()
+    expect(entry!.env).toEqual([
+      { name: "ACP_TOOL_EXPOSE_ALLOWLIST", value: "shell" },
+      { name: "ACP_TOOL_BRIDGE_URL", value: BRIDGE_URL },
+      { name: "ACP_TOOL_BRIDGE_TOKEN", value: BRIDGE_TOKEN },
+    ])
   })
 
   it("returns null on stock host when allowlist contains only OpenCode tools or presets", () => {

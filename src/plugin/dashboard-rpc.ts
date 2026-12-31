@@ -40,6 +40,7 @@ import type { ProfileInfo, RenameProfileResult } from "./profiles/service"
 import type { ProfileRequestRouter } from "./profiles/router"
 import type { QuotaService } from "./profiles/quota"
 import type { AgyAuthService } from "./profiles/auth"
+import type { ProfileModelCatalogService } from "./profiles/model-catalog"
 import type { SettingsService, SaveResult, MigrateResult } from "./settings-service"
 import { buildProfileEnvironment, S1_BLOCKED_ENV_VARIABLES } from "./profiles/dotfiles"
 
@@ -191,6 +192,28 @@ export const AntigravityDashboardRpc = Rpc.define({
         accountEmail: z.string().optional(),
       }),
     },
+    profileModels: {
+      input: z.object({
+        profileID: z.string().min(1).optional(),
+        sessionID: z.string().min(1).optional(),
+        force: z.boolean().optional(),
+      }),
+      output: z.object({
+        ok: z.boolean(),
+        profileID: z.string(),
+        available: z.boolean(),
+        models: z.array(
+          z.object({
+            modelId: z.string(),
+            name: z.string(),
+            tiers: z.array(z.string()),
+          }),
+        ),
+        wireModelIds: z.array(z.string()),
+        fetchedAt: z.number(),
+        error: z.string().optional(),
+      }),
+    },
     quotaGet: {
       input: z.object({ profileID: z.string(), force: z.boolean().optional() }),
       output: z.object({
@@ -261,6 +284,7 @@ export interface DashboardRpcServices {
   health: ProfileHealthService
   quota: QuotaService
   auth: AgyAuthService
+  modelCatalog?: ProfileModelCatalogService
   settings: SettingsService
   doctor: () => Promise<DoctorReport>
 }
@@ -273,7 +297,7 @@ export function registerDashboardRpc(
   },
   services: DashboardRpcServices,
 ): Promise<{ dispose(): Promise<void> }> {
-  const { profiles, router, health, quota, auth, settings, doctor } = services
+  const { profiles, router, health, quota, auth, modelCatalog, settings, doctor } = services
 
   const handlers: RpcHandlers<typeof AntigravityDashboardRpc> = {
     status: async (input) => {
@@ -329,6 +353,7 @@ export function registerDashboardRpc(
     profileDelete: async (input) => {
       const result = await profiles.deleteProfile(input.profileID, { deleteHome: input.deleteHome })
       auth.invalidate(input.profileID)
+      modelCatalog?.invalidate(input.profileID)
       return { deleted: true, clearedSessions: result.clearedSessions, homeStatus: result.homeStatus }
     },
 
@@ -339,6 +364,7 @@ export function registerDashboardRpc(
         for (const id of idsToInvalidate) {
           auth.invalidate(id)
           quota.invalidate(id)
+          modelCatalog?.invalidate(id)
         }
       }
       return {
@@ -353,6 +379,7 @@ export function registerDashboardRpc(
     profileRetryAfterReview: async (input) => {
       await health.retryAfterReview(input.profileID)
       auth.invalidate(input.profileID)
+      modelCatalog?.invalidate(input.profileID)
       return { ok: true }
     },
 
@@ -453,6 +480,7 @@ export function registerDashboardRpc(
       }
 
       auth.invalidate(input.profileID)
+      modelCatalog?.invalidate(input.profileID)
       if (exitCode !== 0) {
         return loginFailure(profile.home, `login did not complete for profile ${input.profileID}`)
       }
@@ -478,6 +506,67 @@ export function registerDashboardRpc(
         signedIn: status.signedIn,
         message: status.message,
         ...(status.accountEmail !== undefined ? { accountEmail: status.accountEmail } : {}),
+      }
+    },
+
+    profileModels: async (input) => {
+      let profileID: string
+      if (input.profileID !== undefined) {
+        profileID = input.profileID
+      } else if (input.sessionID !== undefined) {
+        const resolved = await profiles.resolveForSession(input.sessionID)
+        profileID = resolved.id
+      } else {
+        const list = await profiles.list()
+        const target = list.find((p) => p.currentDefault) ?? list.find((p) => p.builtin)
+        if (target === undefined) {
+          return {
+            ok: false,
+            profileID: "",
+            available: false,
+            models: [],
+            wireModelIds: [],
+            fetchedAt: Date.now(),
+            error: "no default profile available",
+          }
+        }
+        profileID = target.id
+      }
+      if (modelCatalog === undefined) {
+        return {
+          ok: false,
+          profileID,
+          available: false,
+          models: [],
+          wireModelIds: [],
+          fetchedAt: Date.now(),
+          error: "model catalog service unavailable",
+        }
+      }
+      const result = await modelCatalog.get(profileID, { force: input.force === true })
+      if (!result.ok) {
+        return {
+          ok: false,
+          profileID: result.profileID,
+          available: false,
+          models: [],
+          wireModelIds: [],
+          fetchedAt: result.fetchedAt,
+          error: result.error,
+        }
+      }
+      const models = result.families.map((family) => ({
+        modelId: family.modelId,
+        name: family.name,
+        tiers: [...family.tiers],
+      }))
+      return {
+        ok: true,
+        profileID: result.profileID,
+        available: models.length > 0,
+        models,
+        wireModelIds: result.models.map((model) => model.modelId),
+        fetchedAt: result.fetchedAt,
       }
     },
 
@@ -545,6 +634,7 @@ export function registerDashboardRpc(
     profileLoginStart: wrap("profileLoginStart"),
     profileLoginComplete: wrap("profileLoginComplete"),
     profileLoginStatus: wrap("profileLoginStatus"),
+    profileModels: wrap("profileModels"),
     quotaGet: wrap("quotaGet"),
     settingsList: wrap("settingsList"),
     settingsSave: wrap("settingsSave"),

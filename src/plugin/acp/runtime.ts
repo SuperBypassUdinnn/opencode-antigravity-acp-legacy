@@ -40,6 +40,7 @@ import { join } from "node:path"
 import { homedir, tmpdir } from "node:os"
 import type {
   AcpInitializeInfo,
+  AcpModelInfo,
   AcpPermissionOption,
   AcpServerRequest,
   AcpSessionInfo,
@@ -190,6 +191,9 @@ export interface AcpRuntimeOptions {
   // quota, security) after classification. Benching kinds (TOS, verification,
   // license) are persisted by the caller; auth/quota/security are non-benching.
   onNotice?: (notice: AcpNotice) => void
+  // Invoked whenever session/new, session/load, or session/fork returns a
+  // non-empty availableModels list. Fail-open: callback errors never fail turns.
+  onAvailableModels?: (models: readonly AcpModelInfo[]) => void
   // Per-model verified-window storage (spec 7.1.1). When present, the runtime
   // persists attributed context occupancy under per-model keys so concurrent
   // sessions for different models never clobber each other.
@@ -435,6 +439,7 @@ export class AcpRuntime {
   private readonly activeCancelByQueueKey = new Map<string, () => void>()
   private readonly onDiagnostic: (level: "warn" | "debug", message: string, fields?: Record<string, unknown>) => void
   private readonly onNotice?: (notice: AcpNotice) => void
+  private readonly onAvailableModels?: (models: readonly AcpModelInfo[]) => void
   // Per-model verified-window storage; undefined when no storage is wired.
   private readonly verifiedWindowStore?: {
     read(modelId: string): Promise<VerifiedWindow | undefined>
@@ -497,6 +502,7 @@ export class AcpRuntime {
     this.registry = opts.registry ?? childRegistry
     this.onDiagnostic = opts.onDiagnostic ?? (() => {})
     this.onNotice = opts.onNotice
+    this.onAvailableModels = opts.onAvailableModels
     this.verifiedWindowStore = opts.verifiedWindowStore
     this.auxiliaryTools = opts.auxiliaryTools
     this.auxGeminiDir = opts.auxGeminiDir
@@ -1381,6 +1387,7 @@ export class AcpRuntime {
               )
               this.markSessionLoaded(conn, info.sessionId)
               this.recordAppliedMcpSignature(conn, info.sessionId, liveMcpSig)
+              this.emitAvailableModels(info.models.availableModels)
               newDeltaModelId = info.models.currentModelId
               availableModels = info.models.availableModels
             } else {
@@ -1407,6 +1414,7 @@ export class AcpRuntime {
                 keepCheckpoint = true
                 this.markSessionLoaded(conn, branchId)
                 this.recordAppliedMcpSignature(conn, branchId, liveMcpSig)
+                this.emitAvailableModels(forked.models.availableModels)
                 newDeltaModelId = forked.models.currentModelId || newDeltaModelId
                 availableModels = forked.models.availableModels ?? availableModels
               } catch (forkErr) {
@@ -1604,6 +1612,7 @@ export class AcpRuntime {
             sessionId = loadedInfo.sessionId
             this.markSessionLoaded(conn, sessionId)
             this.recordAppliedMcpSignature(conn, sessionId, liveMcpSig)
+            this.emitAvailableModels(loadedInfo.models.availableModels)
             await conn.setModel(sessionId, input.modelId, loadedInfo.models.availableModels)
             await this.applyTurnConfig(conn, sessionId, input)
             newDeltaModelId = input.modelId || loadedInfo.models.currentModelId
@@ -1723,6 +1732,7 @@ export class AcpRuntime {
             this.primaryForkCount += 1
             this.markSessionLoaded(conn, snapshot.sessionId)
             this.recordAppliedMcpSignature(conn, snapshot.sessionId, liveMcpSig)
+            this.emitAvailableModels(snapshot.models.availableModels)
             // The frozen snapshot already contains the assistant reply from
             // the previous turn, which OpenCode only echoes back in this delta's
             // request contents (between mapped.fingerprints.length and the new
@@ -2087,6 +2097,17 @@ export class AcpRuntime {
     }
   }
 
+  private emitAvailableModels(models: readonly AcpModelInfo[] | undefined): void {
+    if (this.onAvailableModels === undefined || models === undefined || models.length === 0) return
+    try {
+      this.onAvailableModels(models)
+    } catch (error) {
+      this.onDiagnostic("debug", "ACP: availableModels observation callback failed", {
+        error: error instanceof Error ? error.message : String(error),
+      })
+    }
+  }
+
   private recordConversationMapping(conversationId: string, openCodeSessionID: string): void {
     this.agyToOpenCodeSession.set(conversationId, openCodeSessionID)
     if (this.onConversationMapped === undefined) return
@@ -2333,6 +2354,7 @@ export class AcpRuntime {
       try {
         const snapshot = await conn.forkSession(mapped.agySessionId, sessionCwd, mcpServers)
         this.primaryForkCount += 1
+        this.emitAvailableModels(snapshot.models.availableModels)
         activePending = {
           agySessionID: mapped.agySessionId,
           modelID: mapped.modelId,
@@ -2515,6 +2537,7 @@ export class AcpRuntime {
       const restoredSessionId = info.sessionId
       this.markSessionLoaded(conn, restoredSessionId)
       this.recordAppliedMcpSignature(conn, restoredSessionId, liveMcpSig)
+      this.emitAvailableModels(info.models.availableModels)
       this.recordConversationMapping(restoredSessionId, openCodeSessionID)
       this.unmarkSessionLoaded(conn, pending.agySessionID)
       const mergedPrune = new Set(pending.prePendingPrune ?? [])
@@ -3383,6 +3406,7 @@ export class AcpRuntime {
       const info = await conn.newSession(cwd, meta, mcpServers)
       this.markSessionLoaded(conn, info.sessionId)
       this.recordAppliedMcpSignature(conn, info.sessionId, mcpSignature(mcpServers))
+      this.emitAvailableModels(info.models.availableModels)
       return info
     } catch (err) {
       if (meta !== undefined && !this.systemPromptDegraded) {
@@ -3393,6 +3417,7 @@ export class AcpRuntime {
         const info = await conn.newSession(cwd, undefined, mcpServers)
         this.markSessionLoaded(conn, info.sessionId)
         this.recordAppliedMcpSignature(conn, info.sessionId, mcpSignature(mcpServers))
+        this.emitAvailableModels(info.models.availableModels)
         return info
       }
       throw err

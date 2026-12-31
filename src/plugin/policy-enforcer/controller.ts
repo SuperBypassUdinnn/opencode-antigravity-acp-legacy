@@ -12,7 +12,10 @@ import {
 export interface PolicyEnforcerControllerOptions {
   guardEnabled: boolean
   subagentBridged: boolean
+  shellGuardEnabled?: boolean
+  shellBridged?: boolean
   allowlist?: readonly string[]
+  shellAllowlist?: readonly string[]
   onDiagnostic?: (
     level: "warn" | "debug",
     message: string,
@@ -33,6 +36,9 @@ interface PolicyRoot {
 export class PolicyEnforcerController {
   private guardEnabled: boolean
   private subagentBridged: boolean
+  private shellGuardEnabled: boolean
+  private shellBridged: boolean
+  private readonly shellAllowlist: Set<string>
   private readonly allowlist: Set<string>
   private readonly rootsByStatePath = new Map<string, PolicyRoot>()
   private readonly profileStatePaths = new Map<string, string>()
@@ -41,6 +47,9 @@ export class PolicyEnforcerController {
   constructor(opts: PolicyEnforcerControllerOptions) {
     this.guardEnabled = opts.guardEnabled
     this.subagentBridged = opts.subagentBridged
+    this.shellGuardEnabled = opts.shellGuardEnabled ?? true
+    this.shellBridged = opts.shellBridged === true
+    this.shellAllowlist = new Set((opts.shellAllowlist ?? []).filter((id) => id.length > 0))
     this.allowlist = new Set((opts.allowlist ?? []).filter((id) => id.length > 0))
     this.onDiagnostic = opts.onDiagnostic
   }
@@ -64,6 +73,14 @@ export class PolicyEnforcerController {
   setSubagentBridged(subagentBridged: boolean): void {
     if (this.subagentBridged === subagentBridged) return
     this.subagentBridged = subagentBridged
+    for (const root of this.rootsByStatePath.values()) {
+      this.writeRoot(root)
+    }
+  }
+
+  setShellBridged(shellBridged: boolean): void {
+    if (this.shellBridged === shellBridged) return
+    this.shellBridged = shellBridged
     for (const root of this.rootsByStatePath.values()) {
       this.writeRoot(root)
     }
@@ -98,11 +115,17 @@ export class PolicyEnforcerController {
       conversations[conversationId] = {
         openCodeSessionID,
         allowNativeInvokeSubagent: this.allowlist.has(openCodeSessionID),
+        // Per-conversation shell allowance: never inherited by child/shadow
+        // sessions because each conversation carries its own mapped OpenCode
+        // session id.
+        allowNativeRunCommand: this.shellAllowlist.has(openCodeSessionID),
       }
     }
     return createPolicyEnforcerState({
       guardEnabled: this.guardEnabled,
       subagentBridged: this.subagentBridged,
+      shellGuardEnabled: this.shellGuardEnabled,
+      shellBridged: this.shellBridged,
       conversations,
     })
   }

@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { tmpdir } from "node:os"
+import type { AcpModelInfo } from "../acp/types"
 import type { AcpTransportConfig } from "../acp/transport"
 import { AcpTransport } from "../acp/transport"
 import type { AcpRuntime } from "../acp/runtime"
@@ -95,10 +96,14 @@ function makeManager(overrides: {
     enabled?: boolean
     provisionHook?: boolean
     guardEnabled?: boolean
+    shellGuardEnabled?: boolean
     allowlist?: readonly string[]
+    shellAllowlist?: readonly string[]
     subagentBridged?: boolean
+    shellBridged?: boolean
   }
   onDiagnostic?: (level: "warn" | "debug", message: string, fields?: Record<string, unknown>) => void
+  onAvailableModels?: (profileID: string, models: readonly AcpModelInfo[]) => void
 } = {}): {
   manager: ProfileRuntimeManager
   storage: { get: (key: string) => Promise<unknown>; set: (key: string, value: unknown) => Promise<void>; remove: (key: string) => Promise<void> }
@@ -150,6 +155,7 @@ function makeManager(overrides: {
     buildProfileRuntimeEnvironment,
     ...(overrides.policyEnforcer !== undefined ? { policyEnforcer: overrides.policyEnforcer } : {}),
     onDiagnostic: overrides.onDiagnostic,
+    ...(overrides.onAvailableModels !== undefined ? { onAvailableModels: overrides.onAvailableModels } : {}),
   })
   return {
     manager,
@@ -691,7 +697,7 @@ describe("ProfileRuntimeManager policy-enforcer wiring (P-20261230-01)", () => {
     expect(state.subagentBridged).toBe(true)
     expect(state.guardEnabled).toBe(true)
     expect(Object.values(state.conversations)).toEqual([
-      { openCodeSessionID: "ses_allowed", allowNativeInvokeSubagent: true },
+      { openCodeSessionID: "ses_allowed", allowNativeInvokeSubagent: true, allowNativeRunCommand: false },
     ])
     manager.setNativeSubagentBridged(false)
     const updated = JSON.parse(readFileSync(statePath, "utf8")) as { subagentBridged: boolean }
@@ -724,7 +730,7 @@ describe("ProfileRuntimeManager policy-enforcer wiring (P-20261230-01)", () => {
       conversations: Record<string, { openCodeSessionID: string; allowNativeInvokeSubagent: boolean }>
     }
     expect(Object.values(state.conversations)).toEqual([
-      { openCodeSessionID: "ses_plain", allowNativeInvokeSubagent: false },
+      { openCodeSessionID: "ses_plain", allowNativeInvokeSubagent: false, allowNativeRunCommand: false },
     ])
     await manager.dispose()
   })
@@ -738,6 +744,80 @@ describe("ProfileRuntimeManager policy-enforcer wiring (P-20261230-01)", () => {
     const stack = manager.getStack(stackInfo("alpha", tempProfileHome()))
     await expect(stack.transport.ensureConnection()).rejects.toThrow(/acp_gemini_dir does not exist/)
     expect(existsSync(join(missing, "antigravity-cli", "plugin_data", "policy-enforcer", "state.json"))).toBe(false)
+    await manager.dispose()
+  })
+
+  it("writes shellGuardEnabled, shellBridged, and per-session allowNativeRunCommand into policy state", async () => {
+    const home = tempProfileHome()
+    const { manager } = makeManager({
+      policyEnforcer: {
+        enabled: true,
+        provisionHook: false,
+        guardEnabled: true,
+        shellGuardEnabled: true,
+        allowlist: ["ses_subagent"],
+        shellAllowlist: ["ses_shell"],
+        subagentBridged: true,
+        shellBridged: true,
+      },
+    })
+    const stack = manager.getStack(stackInfo("alpha", home))
+    const handle = await stack.runtime.startTurn(
+      {
+        key: { kind: "primary", openCodeSessionID: "ses_shell" },
+        modelId: "gemini-4-neon-high",
+        contents: [{ role: "user", parts: [{ text: "hello" }] }],
+      },
+      { onUpdate: () => undefined },
+    )
+    await handle.done
+    const statePath = policyStatePath(home)
+    expect(existsSync(statePath)).toBe(true)
+    const state = JSON.parse(readFileSync(statePath, "utf8")) as {
+      shellGuardEnabled: boolean
+      shellBridged: boolean
+      conversations: Record<string, { openCodeSessionID: string; allowNativeRunCommand: boolean }>
+    }
+    expect(state.shellGuardEnabled).toBe(true)
+    expect(state.shellBridged).toBe(true)
+    expect(Object.values(state.conversations)).toEqual([
+      { openCodeSessionID: "ses_shell", allowNativeInvokeSubagent: false, allowNativeRunCommand: true },
+    ])
+    await manager.dispose()
+  })
+
+  it("rewrites every registered root when the shell bridge status changes via setNativeShellBridged", async () => {
+    const home = tempProfileHome()
+    const { manager } = makeManager({
+      policyEnforcer: {
+        enabled: true,
+        provisionHook: false,
+        guardEnabled: true,
+        shellGuardEnabled: true,
+        shellAllowlist: ["ses_shell"],
+        subagentBridged: true,
+        shellBridged: false,
+      },
+    })
+    const stack = manager.getStack(stackInfo("alpha", home))
+    const handle = await stack.runtime.startTurn(
+      {
+        key: { kind: "primary", openCodeSessionID: "ses_shell" },
+        modelId: "gemini-4-neon-high",
+        contents: [{ role: "user", parts: [{ text: "hello" }] }],
+      },
+      { onUpdate: () => undefined },
+    )
+    await handle.done
+    const statePath = policyStatePath(home)
+    expect(JSON.parse(readFileSync(statePath, "utf8")).shellBridged).toBe(false)
+
+    manager.setNativeShellBridged(true)
+    expect(JSON.parse(readFileSync(statePath, "utf8")).shellBridged).toBe(true)
+    manager.setNativeShellBridged(true)
+    expect(JSON.parse(readFileSync(statePath, "utf8")).shellBridged).toBe(true)
+    manager.setNativeShellBridged(false)
+    expect(JSON.parse(readFileSync(statePath, "utf8")).shellBridged).toBe(false)
     await manager.dispose()
   })
 })
@@ -1122,6 +1202,34 @@ describe("ProfileRuntimeManager shared conversations (Batch A Task 2)", () => {
         await manager.dispose()
       }
     })
+  })
+
+  it("forwards onAvailableModels(profileID, models) from each profile stack runtime", async () => {
+    const observed: Array<{ profileID: string; models: readonly AcpModelInfo[] }> = []
+    const { manager } = makeManager({
+      onAvailableModels: (profileID, models) => {
+        observed.push({ profileID, models })
+      },
+    })
+    const stack = manager.getStack(profile("free-tier", tempProfileHome()))
+    try {
+      const handle = await stack.runtime.startTurn(
+        {
+          key: { kind: "primary", openCodeSessionID: "ses_models_obs" },
+          modelId: "gemini-4-neon-high",
+          contents: [{ role: "user", parts: [{ text: "hello" }] }],
+        },
+        { onUpdate: () => undefined },
+      )
+      await handle.done
+      expect(observed.length).toBeGreaterThanOrEqual(1)
+      expect(observed[0]).toEqual({
+        profileID: "free-tier",
+        models: [{ modelId: "gemini-4-neon-high", name: "Gemini 4 Neon (High)" }],
+      })
+    } finally {
+      await manager.dispose()
+    }
   })
 })
 

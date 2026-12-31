@@ -179,6 +179,11 @@ function makeServices() {
     invalidate: vi.fn((_profileID?: string) => undefined),
     login: vi.fn(),
   }
+  const modelCatalog = {
+    get: vi.fn(),
+    observe: vi.fn(),
+    invalidate: vi.fn((_profileID?: string) => undefined),
+  }
   const settings = {
     list: vi.fn(async () => ({ settings: [] as SettingView[], diagnostics: [] as ConfigDiagnostic[], ignoredKeys: [] })),
     save: vi.fn(async (_input: { updates: Record<string, unknown>; confirmRisky: boolean }): Promise<SaveResult> => ({
@@ -208,7 +213,7 @@ function makeServices() {
     renameWarnings: [],
     incidents: [],
   }))
-  return { profiles, router, health, quota, auth, settings, doctor }
+  return { profiles, router, health, quota, auth, modelCatalog, settings, doctor }
 }
 
 function registerRpc(services: ReturnType<typeof makeServices>) {
@@ -262,6 +267,7 @@ describe("AntigravityDashboardRpc surface", () => {
       "profileLoginStart",
       "profileLoginComplete",
       "profileLoginStatus",
+      "profileModels",
       "quotaGet",
       "settingsList",
       "settingsSave",
@@ -446,6 +452,7 @@ describe("registerDashboardRpc routing", () => {
     const result = await call<{ deleted: boolean; clearedSessions: string[]; homeStatus: "removed" | "retained" | "not-owned" }>(handlers, "profileDelete", { profileID: "work", deleteHome: true })
     expect(services.profiles.deleteProfile).toHaveBeenCalledWith("work", { deleteHome: true })
     expect(services.auth.invalidate).toHaveBeenCalledWith("work")
+    expect(services.modelCatalog.invalidate).toHaveBeenCalledWith("work")
     expect(result).toEqual({ deleted: true, clearedSessions: ["s1"], homeStatus: "removed" })
   })
 
@@ -503,6 +510,9 @@ describe("registerDashboardRpc routing", () => {
     expect(services.quota.invalidate).toHaveBeenCalledWith("default")
     expect(services.quota.invalidate).toHaveBeenCalledWith("system")
     expect(services.quota.invalidate).toHaveBeenCalledWith("work-local")
+    expect(services.modelCatalog.invalidate).toHaveBeenCalledWith("default")
+    expect(services.modelCatalog.invalidate).toHaveBeenCalledWith("system")
+    expect(services.modelCatalog.invalidate).toHaveBeenCalledWith("work-local")
     expect(result.previousID).toBe("system")
     expect(result.profile.id).toBe("work-local")
   })
@@ -526,6 +536,7 @@ describe("registerDashboardRpc routing", () => {
     expect(result.updatedSessions).toEqual([])
     expect(services.auth.invalidate).not.toHaveBeenCalled()
     expect(services.quota.invalidate).not.toHaveBeenCalled()
+    expect(services.modelCatalog.invalidate).not.toHaveBeenCalled()
   })
 
   it("profileRename propagates errors from profiles.renameProfile", async () => {
@@ -545,6 +556,7 @@ describe("registerDashboardRpc routing", () => {
     const result = await call<{ ok: boolean }>(handlers, "profileRetryAfterReview", { profileID: "work" })
     expect(services.health.retryAfterReview).toHaveBeenCalledWith("work")
     expect(services.auth.invalidate).toHaveBeenCalledWith("work")
+    expect(services.modelCatalog.invalidate).toHaveBeenCalledWith("work")
     expect(result).toEqual({ ok: true })
   })
 
@@ -693,6 +705,7 @@ describe("registerDashboardRpc routing", () => {
     expect(child.stdin.write).toHaveBeenCalledWith("AUTH-CODE\n")
     expect(child.stdin.write).toHaveBeenCalledBefore(child.stdin.end as unknown as Mock)
     expect(services.auth.invalidate).toHaveBeenCalledWith("pair-single")
+    expect(services.modelCatalog.invalidate).toHaveBeenCalledWith("pair-single")
     expect(services.auth.status).toHaveBeenNthCalledWith(2, "pair-single", { force: true })
     expect(result).toEqual({
       ok: true,
@@ -1114,6 +1127,130 @@ describe("registerDashboardRpc routing", () => {
     expect(services.doctor).toHaveBeenCalled()
     expect(result).toEqual(report)
     expect("token" in result).toBe(false)
+  })
+
+  it("profileModels resolves explicit profileID, sessionID, and default profile in order", async () => {
+    const services = makeServices()
+    services.profiles.list.mockResolvedValue([
+      { id: "system", home: "/real/home", builtin: true, ownership: "builtin", currentDefault: false },
+      { id: "work", home: "/tmp/work", builtin: false, ownership: "plugin", currentDefault: true },
+    ])
+    services.profiles.resolveForSession.mockResolvedValueOnce({
+      id: "free-tier",
+      home: "/tmp/free",
+      builtin: false,
+      ownership: "plugin",
+      currentDefault: false,
+    })
+    services.modelCatalog.get.mockResolvedValue({
+      ok: true,
+      profileID: "free-tier",
+      models: [
+        { modelId: "gemini-helium-low", name: "Gemini Helium (Low)" },
+        { modelId: "gemini-helium-high", name: "Gemini Helium (High)" },
+      ],
+      families: [{ modelId: "gemini-helium", name: "Gemini Helium", tiers: ["low", "high"] }],
+      fetchedAt: 1234,
+    })
+    const ctx = registerRpc(services)
+    const handlers = await handlersOf(ctx)
+
+    // 1. Explicit profileID wins over sessionID and default.
+    const explicit = await call<{
+      ok: boolean
+      profileID: string
+      available: boolean
+      models: Array<{ modelId: string; name: string; tiers: string[] }>
+      wireModelIds: string[]
+      fetchedAt: number
+    }>(handlers, "profileModels", { profileID: "explicit", sessionID: "sess-1", force: true })
+    expect(services.modelCatalog.get).toHaveBeenNthCalledWith(1, "explicit", { force: true })
+    expect(services.profiles.resolveForSession).not.toHaveBeenCalled()
+    expect(explicit).toEqual({
+      ok: true,
+      profileID: "free-tier",
+      available: true,
+      models: [{ modelId: "gemini-helium", name: "Gemini Helium", tiers: ["low", "high"] }],
+      wireModelIds: ["gemini-helium-low", "gemini-helium-high"],
+      fetchedAt: 1234,
+    })
+
+    // 2. sessionID resolves via profiles.resolveForSession.
+    await call(handlers, "profileModels", { sessionID: "sess-1" })
+    expect(services.profiles.resolveForSession).toHaveBeenCalledWith("sess-1")
+    expect(services.modelCatalog.get).toHaveBeenNthCalledWith(2, "free-tier", { force: false })
+
+    // 3. Fallback to currentDefault profile (or builtin when none marked currentDefault).
+    await call(handlers, "profileModels", {})
+    expect(services.modelCatalog.get).toHaveBeenNthCalledWith(3, "work", { force: false })
+  })
+
+  it("profileModels returns available: false on catalog failure or missing modelCatalog service", async () => {
+    const services = makeServices()
+    services.profiles.list.mockResolvedValue([
+      { id: "system", home: "/real/home", builtin: true, ownership: "builtin", currentDefault: true },
+    ])
+    services.modelCatalog.get.mockResolvedValueOnce({
+      ok: false,
+      profileID: "free-tier",
+      error: "agy models failed",
+      fetchedAt: 999,
+    })
+    const ctx = registerRpc(services)
+    const handlers = await handlersOf(ctx)
+    const failed = await call<{
+      ok: boolean
+      profileID: string
+      available: boolean
+      models: unknown[]
+      wireModelIds: string[]
+      fetchedAt: number
+      error?: string
+    }>(handlers, "profileModels", { profileID: "free-tier" })
+    expect(failed).toEqual({
+      ok: false,
+      profileID: "free-tier",
+      available: false,
+      models: [],
+      wireModelIds: [],
+      fetchedAt: 999,
+      error: "agy models failed",
+    })
+
+    const minimalServices = {
+      profiles: services.profiles,
+      router: services.router,
+      health: services.health,
+      quota: services.quota,
+      auth: services.auth,
+      settings: services.settings,
+      doctor: services.doctor,
+    }
+    const minimalCtx = registerRpc(minimalServices as ReturnType<typeof makeServices>)
+    const minimalHandlers = await handlersOf(minimalCtx)
+    const missing = await call<{
+      ok: boolean
+      profileID: string
+      available: boolean
+      models: unknown[]
+      wireModelIds: string[]
+      fetchedAt: number
+      error?: string
+    }>(minimalHandlers, "profileModels", {})
+    expect(missing.ok).toBe(false)
+    expect(missing.profileID).toBe("system")
+    expect(missing.available).toBe(false)
+    expect(missing.models).toEqual([])
+    expect(missing.wireModelIds).toEqual([])
+    expect(missing.error).toBe("model catalog service unavailable")
+  })
+
+  it("profileModels rejects empty profileID and sessionID", () => {
+    const schema = AntigravityDashboardRpc.methods.profileModels.input
+    expect(schema.safeParse({ profileID: "" }).success).toBe(false)
+    expect(schema.safeParse({ sessionID: "" }).success).toBe(false)
+    expect(schema.safeParse({ profileID: "free-tier", force: true }).success).toBe(true)
+    expect(schema.safeParse({}).success).toBe(true)
   })
 })
 

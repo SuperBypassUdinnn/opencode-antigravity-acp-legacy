@@ -39,13 +39,17 @@ describe("policy-enforcer hook main", () => {
   function writeState(overrides: {
     subagentBridged?: boolean
     guardEnabled?: boolean
-    conversations?: Record<string, { openCodeSessionID?: string; allowNativeInvokeSubagent?: boolean }>
+    shellBridged?: boolean
+    shellGuardEnabled?: boolean
+    conversations?: Record<string, { openCodeSessionID?: string; allowNativeInvokeSubagent?: boolean; allowNativeRunCommand?: boolean }>
   } = {}): void {
     writePolicyEnforcerStateAtomic(
       statePath,
       createPolicyEnforcerState({
         subagentBridged: overrides.subagentBridged ?? true,
         guardEnabled: overrides.guardEnabled ?? true,
+        shellBridged: overrides.shellBridged,
+        shellGuardEnabled: overrides.shellGuardEnabled,
         conversations: overrides.conversations ?? {},
       }),
     )
@@ -97,6 +101,77 @@ describe("policy-enforcer hook main", () => {
     const empty = main(["node", "agy-policy-enforcer.js", statePath], "{}")
     expect(empty).toEqual({ stdout: "{}", exitCode: 0 })
     expect(existsSync(logPath)).toBe(false)
+  })
+
+  describe("native run_command guard (Mode A shell bridge)", () => {
+    it("denies run_command in Mode A shell bridge with the shell remediation", () => {
+      writeState({
+        shellBridged: true,
+        shellGuardEnabled: true,
+        conversations: {
+          "conv-primary": { openCodeSessionID: "ses_primary", allowNativeRunCommand: false },
+        },
+      })
+      const decision = run("run_command", "conv-primary") as { decision?: string; reason?: string }
+      expect(decision.decision).toBe("deny")
+      expect(decision.reason).toContain("Native run_command is disabled while OpenCode's shell tool is bridged in Mode A.")
+      expect(decision.reason).toContain('call_mcp_tool(ServerName="opencode-tools", ToolName="shell", Arguments={ command, description, workdir?, timeout? })')
+      expect(decision.reason).toContain("commands appear in OpenCode's Shell tab and can be interrupted individually")
+      expect(decision.reason).toContain("OpenCode session ses_primary")
+      expect(decision.reason).toContain("acp_native_shell_allowlist")
+      expect(decision.reason).toContain("(guard toggle: acp_native_shell_guard)")
+      expect(decision.reason).not.toContain("secret")
+      expect(existsSync(logPath)).toBe(false)
+    })
+
+    it("allows run_command for the allowlisted session and denies unmapped child/shadow sessions", () => {
+      writeState({
+        shellBridged: true,
+        shellGuardEnabled: true,
+        conversations: {
+          "conv-parent": { openCodeSessionID: "ses_parent", allowNativeRunCommand: true },
+        },
+      })
+      expect(run("run_command", "conv-parent")).toEqual({})
+      // Bridged child/shadow conversation ids are not mapped to the parent session.
+      expect(run("run_command", "conv-child")).toMatchObject({ decision: "deny" })
+    })
+
+    it("passes through run_command when shell is not bridged or the guard is disabled", () => {
+      writeState({ shellBridged: false, shellGuardEnabled: true })
+      expect(run("run_command", "conv-1")).toEqual({})
+
+      writeState({ shellBridged: true, shellGuardEnabled: false })
+      expect(run("run_command", "conv-1")).toEqual({})
+    })
+
+    it("fails open with {} and logs when state is missing, corrupt, or invalid", () => {
+      // Missing state.
+      const missing = main(["node", "agy-policy-enforcer.js", statePath], payload("run_command", "conv"))
+      expect(missing).toEqual({ stdout: "{}", exitCode: 0 })
+      const lines = readFileSync(logPath, "utf8").trimEnd().split("\n")
+      expect(JSON.parse(lines[0]!)).toMatchObject({ event: "state-unreadable" })
+
+      // Corrupt state.
+      mkdirSync(dirname(statePath), { recursive: true })
+      writeFileSync(statePath, "{not json", "utf8")
+      expect(main(["node", "agy-policy-enforcer.js", statePath], payload("run_command", "conv"))).toEqual({
+        stdout: "{}",
+        exitCode: 0,
+      })
+
+      // Structurally invalid state: shellGuardEnabled is not a boolean.
+      writeFileSync(statePath, JSON.stringify({ v: 1, shellGuardEnabled: "yes" }), "utf8")
+      expect(main(["node", "agy-policy-enforcer.js", statePath], payload("run_command", "conv"))).toEqual({
+        stdout: "{}",
+        exitCode: 0,
+      })
+      const events = readFileSync(logPath, "utf8")
+        .trimEnd()
+        .split("\n")
+        .map((line) => (JSON.parse(line) as { event: string }).event)
+      expect(events).toContain("state-invalid")
+    })
   })
 
   it("fails open with {} and logs synchronously when state is missing", () => {
