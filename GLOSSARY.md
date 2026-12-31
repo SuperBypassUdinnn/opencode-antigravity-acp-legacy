@@ -17,28 +17,51 @@ binary is meant.
 **Antigravity**: Google's product surface that `agy` signs in to. _Avoid_ using
 it for the binary or for this plugin.
 
-**Profile**: A named account scope with its own home directory owning isolated
-credentials and state under `.gemini`, plus isolated `agy acp` children. ACP
-runtime children keep the real user `HOME` for child shells and isolate via
-`--gemini-dir <profile home>/.gemini`; login/quota commands run with
-`HOME=<profile home>`. _Avoid_ "account" for the profile concept.
+**Account**: A login-created or migrated Antigravity identity stored under
+`accounts` in Config v3 with an opaque internal ID (lowercase UUIDv4 for new
+accounts, existing slug IDs for migrated accounts) and an isolated home
+directory under `<profilesDir>/<storageId>/home` (or `<profilesDir>/builtin/home`
+for migrated `system`). Email is used only in memory for display; there is no
+saved-account cap, and accounts (including migrated `system` outside
+`legacyMode`) can be deleted down to zero. Replaces the user-facing "profile"
+concept from Config v2. _Avoid_ storing plaintext email addresses as account IDs.
 
-**Built-in profile (`system`)**: The default built-in profile named by
-`builtin_profile_name` (default `"system"`, renameable, undeletable, exempt
-from `max_profiles`). Under the default `acp_mcp_scope: "managed"` with empty
-`acp_gemini_dir`, it uses a plugin-owned home (`<profilesDir>/builtin/home`,
-mode `0700`, v2 owner marker) with pinned file-token storage and
-`--gemini-dir <builtinHome>/.gemini`, matching named profiles. Escape hatches
-(`inherit`, `isolated`, `custom`, explicit `acp_gemini_dir`) or a failed legacy
-migration fall back to legacy real-HOME mode (`legacyMode: true`). The legacy
-id `"default"` is reserved (`RESERVED_LEGACY_PROFILE_ID`) and transparently
-aliased to the current built-in profile at read time. _Avoid_ calling it
-`"default (builtin)"`.
+**Email hash**: The lowercase hexadecimal SHA-256 digest of a normalized account
+email (`email.trim().toLowerCase()`), computed by `hashAccountEmail` and stored
+in `ctx.storage` under `account/email-hashes` (`{ v: 1, hashes }`). Enables
+offline duplicate detection during **Add account...** without persisting
+plaintext emails on disk. _Avoid_ writing raw `accountEmail` to config, storage,
+or logs.
 
-**Profile root**: The derived `<profile.home>/.gemini` directory passed via
-`--gemini-dir` for both named profiles and non-legacy built-in profiles,
-isolating per-profile credentials, `conversation_summaries.db`, `aux/`, and hook
-state while keeping the real user `HOME` for child shells.
+**Staging home**: The temporary isolated directory
+`<profilesDir>/.staging-<stagingID>/home` (mode `0700`) created during
+`accountAddStart` to run `agy login --no-browser` without disturbing existing
+accounts. On `accountAddComplete`, it is either promoted atomically to
+`<profilesDir>/<stagingID>` for a new account, stripped of
+`antigravity-oauth-token*` files via atomic `renameSync` into an existing
+account home on duplicate email, or deleted without following symlinks on
+failure, timeout, or cancellation.
+
+**Profile**: Legacy Config v2 name for an **Account** scope. Retained only in
+internal TypeScript module/type identifiers (such as `src/plugin/profiles/` and
+`ProfileService`) and legacy storage migration keys (`profile/session-bindings`,
+`profile/health`). _Avoid_ "profile" in new user-facing prose, docs, or RPC
+names; use **Account**.
+
+**Built-in profile (`system`)**: Legacy Config v2 concept. Under Config v3 with
+derived roots (`acp_mcp_scope: "managed"` and empty `acp_gemini_dir`), migrated
+`system` is a regular, deletable **Account** backed by
+`<profilesDir>/builtin/home` (mode `0700`, v2 owner marker) with pinned
+file-token storage and `--gemini-dir <builtinHome>/.gemini`. `legacyMode: true`
+remains solely as an internal escape hatch for explicit `acp_gemini_dir`,
+non-`managed` `acp_mcp_scope`, or a failed legacy managed-root migration. The
+legacy id `"default"` (`RESERVED_LEGACY_PROFILE_ID`) is still aliased to
+`"system"` at read time for legacy config, bindings, and health records.
+
+**Profile root**: The derived `<account.home>/.gemini` directory passed via
+`--gemini-dir` for derived accounts, isolating per-account credentials,
+`conversation_summaries.db`, `aux/`, and hook state while keeping the real user
+`HOME` for child shells.
 
 **Home mirror**: Idempotent symlinks created by `ensureHomeMirror` inside each
 derived profile root for entries listed in `acp_home_mirror` (default

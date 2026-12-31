@@ -168,12 +168,13 @@ async function startServer(extraConfig) {
     acp_permission_fallback: "deny",
     ...(extraConfig ?? {}),
   }
-  // Owner-driven live mode: point the default profile at a persistent HOME
+  // Owner-driven live mode: point the default account at a persistent HOME
   // the owner signed in to themselves; the harness never copies credentials.
   const profileHome = process.env.ACP_INTEGRATION_PROFILE_HOME
   if (profileHome) {
-    antigravityConfig.profiles = { live: { home: profileHome } }
-    antigravityConfig.default_profile = "live"
+    antigravityConfig.config_version = 3
+    antigravityConfig.accounts = { live: { home: profileHome } }
+    antigravityConfig.default_account = "live"
     antigravityConfig.acp_gemini_dir = profileHome + "/.gemini"
     antigravityConfig.acp_mcp_scope = "inherit"
   }

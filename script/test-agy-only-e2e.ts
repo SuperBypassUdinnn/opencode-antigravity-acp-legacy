@@ -136,13 +136,14 @@ function buildConfigTree(base: string, extraConfig: Record<string, unknown> = {}
     acp_permission_fallback: "deny",
     ...extraConfig,
   }
-  // Owner-run live mode: point the default profile at a persistent, owner-
+  // Owner-run live mode: point the default account at a persistent, owner-
   // authenticated HOME (AGP_E2E_PROFILE_HOME). The owner signs in to agy in
   // that HOME themselves; the harness never copies credentials.
   const profileHome = process.env.AGP_E2E_PROFILE_HOME
   if (profileHome) {
-    antigravityConfig.profiles = { live: { home: profileHome } }
-    antigravityConfig.default_profile = "live"
+    antigravityConfig.config_version = 3
+    antigravityConfig.accounts = { live: { home: profileHome } }
+    antigravityConfig.default_account = "live"
     // --gemini-dir also redirects credential lookup (live-run finding): align the
     // managed state dir with the profile HOME so the owner's login is visible.
     antigravityConfig.acp_gemini_dir = profileHome + "/.gemini"
@@ -337,7 +338,7 @@ async function criterion1(input: CheckInput): Promise<{ status: Status; detail: 
       (base) => {
         const home = join(base, "profile-home-alpha")
         mkdirSync(home, { recursive: true })
-        return { default_profile: "alpha", profiles: { alpha: { home } } }
+        return { config_version: 3, default_account: "alpha", accounts: { alpha: { home } } }
       },
       input.agyPath,
       (record, base) => {
@@ -435,11 +436,11 @@ async function criterion5(input: CheckInput): Promise<{ status: Status; detail: 
 }
 
 /** ------------------------------------------------------------------ */
-/* Criterion 6: config v2 load, per-key fallback, legacy/unknown keys   */
+/* Criterion 6: config v3 load, per-key fallback, legacy/unknown keys   */
 /** ------------------------------------------------------------------ */
 
 async function criterion6(input: CheckInput): Promise<{ status: Status; detail: string }> {
-  const name = "criterion 6: config v2 loads valid keys, falls back per invalid key, reports legacy/unknown keys"
+  const name = "criterion 6: config v3 loads valid keys, falls back per invalid key, reports legacy/unknown keys"
   const base = realpathSync(mkdtempSync(join(tmpdir(), "agy-e2e-c6-")))
   try {
     // Valid config loads and is usable.
@@ -453,7 +454,7 @@ async function criterion6(input: CheckInput): Promise<{ status: Status; detail: 
     const overrideIgnored = invalidContent.acp_auto_compact_override === "85%" // stored verbatim; loader flags legacy-key
     rmSync(base, { recursive: true, force: true })
     if (hasKeys && overrideIgnored) {
-      return record("6", name, "PASS", "v2 config loads valid keys; retired legacy keys are kept verbatim in the file and reported as legacy-key diagnostics by doctor; unit tests cover legacy/unknown key reporting")
+      return record("6", name, "PASS", "v3 config loads valid keys; retired legacy keys are kept verbatim in the file and reported as legacy-key diagnostics by doctor; unit tests cover legacy/unknown key reporting")
     }
     return record("6", name, "FAIL", `config keys present: ${hasKeys}; invalid override stored: ${overrideIgnored}`)
   } catch (error) {
@@ -572,7 +573,7 @@ const NAMES: Record<string, string> = {
   "3": "dotfile allowlist and symlink safety",
   "4": "TOS/verification/license benching",
   "5": "on-demand quota with 60s cache",
-  "6": "v2 config load and per-key fallback",
+  "6": "v3 config load and per-key fallback",
   "7": "legacy account cleanup with verified backup",
   "8": "auxiliary session isolation",
   "9": "compaction validation and soft-failure detection",
