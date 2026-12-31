@@ -112,7 +112,7 @@ src/
 - `ensureSharedConversationsLink(input)` — idempotent symlink migration from `<geminiRoot>/antigravity-cli/conversations` to `sharedConversationsDir`.
 - `ensureHomeMirror(input)`: idempotent realtime symlink mirroring of allowlisted `acp_home_mirror` entries from `<REAL_HOME>/.gemini` into derived profile roots.
 - `migrateLegacyManagedRoot(input)`: one-time rename from legacy `managedGeminiDir()` into `<builtinHome>/.gemini` with fail-open fallback.
-- `analyzeWorkspaceRuleDedupe(systemPrompt, workspaceDirs, readRuleFile?)`: exact `AGENTS.md` deduplication returning structured miss reasons for debug logging without leaking prompt text.
+- `analyzeWorkspaceRuleDedupe(systemPrompt, workspaceDirs, readRuleFile?, maskForMatch?)`: exact `AGENTS.md` deduplication (including fail-closed matching in the masked space when `maskForMatch` is provided from `DeidActivation.maskText`) returning structured miss reasons and `matchedForm` (`exact` or `masked`) for debug logging without leaking prompt text.
 - `ProfileService.renameProfile(input)` — built-in and named profile rename with active-turn guard, idle stack disposal, owner-marker update, and binding/bench migration.
 - `ProfileHealthService.retryAfterReview(profileID)` — explicit bench clearing.
 - `QuotaService.get(profileID, { force? })` — on-demand cached quota.

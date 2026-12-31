@@ -595,6 +595,7 @@ export class ProfileRuntimeManager {
       auxGeminiDir,
       auxCliDirName,
       deid: activation?.transformOutbound,
+      deidMaskText: activation?.maskText,
       inboundTransform: activation?.transformInbound,
       postTurn: activation?.postTurn,
       ...(this.policyController !== undefined

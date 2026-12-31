@@ -219,6 +219,10 @@ export interface AcpRuntimeOptions {
     systemPrompt: string | undefined
     contents: GeminiContent[]
   }
+  // Optional deid text masker used to match workspace AGENTS.md blocks that an
+  // upstream host plugin pseudonymized before reaching the runtime. Never
+  // unmasks the prompt.
+  deidMaskText?: (text: string) => string
   // Inbound deid transform (display restore) applied to every emitted session
   // update inside emitUpdate. Undefined when deid is not active.
   inboundTransform?: (update: AcpUpdate) => AcpUpdate
@@ -460,6 +464,8 @@ export class AcpRuntime {
     systemPrompt: string | undefined
     contents: GeminiContent[]
   }
+  // Optional deid text masker for workspace rule dedupe matching.
+  private readonly deidMaskText?: (text: string) => string
   // Inbound deid transform applied to every emitted session update; undefined
   // when deid is off.
   private readonly inboundTransform?: (update: AcpUpdate) => AcpUpdate
@@ -509,6 +515,7 @@ export class AcpRuntime {
     this.auxCliDirName =
       opts.auxCliDirName && opts.auxCliDirName.length > 0 ? opts.auxCliDirName : "aux"
     this.deid = opts.deid
+    this.deidMaskText = opts.deidMaskText
     this.inboundTransform = opts.inboundTransform
     this.postTurn = opts.postTurn
     this.onConversationMapped = opts.onConversationMapped
@@ -1172,7 +1179,12 @@ export class AcpRuntime {
     if (input.systemPrompt === undefined) {
       systemPrompt = undefined
     } else {
-      const dedupe = analyzeWorkspaceRuleDedupe(input.systemPrompt, [sessionCwd])
+      const dedupe = analyzeWorkspaceRuleDedupe(
+        input.systemPrompt,
+        [sessionCwd],
+        undefined,
+        this.deidMaskText,
+      )
       systemPrompt = dedupe.result
       this.onDiagnostic("debug", "ACP: analyzed workspace rule deduplication", {
         sessionCwd,

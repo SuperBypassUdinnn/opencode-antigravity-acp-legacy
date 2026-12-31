@@ -483,4 +483,59 @@ describe("analyzeWorkspaceRuleDedupe", () => {
     }
     checkEntry?.(entry)
   })
+
+  it("strips a block whose header path and/or body were pseudonymized upstream", () => {
+    const s = "\u00a7"
+    const maskedCwd = "/work/repo"
+    const maskedPath = `/work/${s}owner1${s}/AGENTS.md`
+    const rawBody = "# Repo AGENTS\n- owner alice\n- rule B\n"
+    const mask = (text: string): string =>
+      text.replaceAll("/work/repo/AGENTS.md", maskedPath).replaceAll("alice", `${s}user1${s}`)
+
+    const bothMasked = `Header\n\nInstructions from: ${maskedPath}\n${mask(rawBody)}\n\nFooter`
+    const analyzedBoth = analyzeWorkspaceRuleDedupe(bothMasked, [maskedCwd], () => rawBody, mask)
+    expect(analyzedBoth.result).toBe("Header\n\nFooter")
+    expect(analyzedBoth.entries).toEqual([
+      {
+        dir: maskedCwd,
+        candidate: `${maskedCwd}/AGENTS.md`,
+        reason: "stripped",
+        matchedForm: "masked",
+      },
+    ])
+
+    const bodyOnlyMasked = `Header\n\nInstructions from: ${maskedCwd}/AGENTS.md\n${mask(rawBody)}\n\nFooter`
+    const analyzedBodyOnly = analyzeWorkspaceRuleDedupe(
+      bodyOnlyMasked,
+      [maskedCwd],
+      () => rawBody,
+      mask,
+    )
+    expect(analyzedBodyOnly.result).toBe("Header\n\nFooter")
+    expect(analyzedBodyOnly.entries[0]?.matchedForm).toBe("masked")
+
+    // Without maskForMatch, a masked header reports header-not-found and leaves prompt intact.
+    const withoutMask = analyzeWorkspaceRuleDedupe(bothMasked, [maskedCwd], () => rawBody)
+    expect(withoutMask.result).toBe(bothMasked)
+    expect(withoutMask.entries[0]?.reason).toBe("header-not-found")
+  })
+
+  it("fails closed when a masked block differs from masked disk content or fails boundary checks", () => {
+    const s = "\u00a7"
+    const maskedCwd = "/work/repo"
+    const maskedPath = `/work/${s}owner1${s}/AGENTS.md`
+    const rawBody = "# Repo AGENTS\n- owner alice\n"
+    const mask = (text: string): string =>
+      text.replaceAll("/work/repo/AGENTS.md", maskedPath).replaceAll("alice", `${s}user1${s}`)
+
+    const modified = `Header\n\nInstructions from: ${maskedPath}\n# Repo AGENTS\n- owner ${s}other1${s}\n\nFooter`
+    const mismatch = analyzeWorkspaceRuleDedupe(modified, [maskedCwd], () => rawBody, mask)
+    expect(mismatch.result).toBe(modified)
+    expect(mismatch.entries[0]?.reason).toBe("content-mismatch")
+
+    const longer = `Header\n\nInstructions from: ${maskedPath}\n${mask(rawBody).trimEnd()}\n- extra rule\n\nFooter`
+    const boundary = analyzeWorkspaceRuleDedupe(longer, [maskedCwd], () => rawBody, mask)
+    expect(boundary.result).toBe(longer)
+    expect(boundary.entries[0]?.reason).toBe("boundary-rejected")
+  })
 })
