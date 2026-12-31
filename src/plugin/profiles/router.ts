@@ -1,23 +1,25 @@
-// Purpose: Request router that dispatches ACP fetch calls to the selected profile's isolated runtime stack based on x-opencode-session-id.
-// Data & Logic Flow: fetch reads the session header, binds unmapped sessions to the default profile, rejects benched profiles, resolves the model's stack, and dispatches to that profile's stack only.
-// Key Components: ProfileRequestRouter, ProfileRequestRouterOptions, ProfileSelectResult, DEFAULT_PROFILE_ID, modelIdFromUrl
+// Purpose: Request router that dispatches ACP fetch calls to the selected account's isolated runtime stack based on x-opencode-session-id.
+// Data & Logic Flow: fetch reads the session header, refuses immediately with NO_ACCOUNT_ERROR_MESSAGE when zero accounts exist, binds unmapped sessions to the default account, rejects benched accounts, resolves the model's stack, and dispatches to that account's stack only.
+// Key Components: ProfileRequestRouter, ProfileRequestRouterOptions, ProfileSelectResult, NO_ACCOUNT_ERROR_MESSAGE, modelIdFromUrl
 
 /**
  * Request router that dispatches ACP fetch calls to the selected profile's
  * isolated runtime stack.
  *
  * Routing is driven by the `x-opencode-session-id` header: an unmapped session
- * is bound to the current `default_profile`, headerless requests run on the
- * built-in `default` profile without persisting a binding, and every request
- * dispatches to its selected profile's stack only -- there is never a silent
- * fallback to another profile.
+ * is bound to the current `default_account`, headerless requests run on the
+ * current default account without persisting a binding, and every request
+ * dispatches to its selected account's stack only. When zero accounts exist,
+ * requests fail immediately with `NO_ACCOUNT_ERROR_MESSAGE`.
  */
 
 import type { ProfileInfo } from "./service"
-import { ProfileService } from "./service"
+import { NO_ACCOUNT_ERROR_MESSAGE, ProfileService } from "./service"
 import { ProfileRuntimeManager } from "./runtime-manager"
 import type { SessionProfileStore } from "./store"
 import type { ProfileHealthService } from "./health"
+
+export { NO_ACCOUNT_ERROR_MESSAGE }
 
 function requestHeaders(input: string | URL | Request, init?: RequestInit): Headers {
   if (input instanceof Request) {
@@ -197,13 +199,19 @@ export class ProfileRequestRouter {
   }
 
   private async resolveProfile(sessionID: string | undefined): Promise<ProfileInfo> {
+    const profiles = await this.profileService.list()
+    if (profiles.length === 0) {
+      throw new Error(NO_ACCOUNT_ERROR_MESSAGE)
+    }
     if (sessionID !== undefined) {
       return this.profileService.resolveForSession(sessionID)
     }
-    const profiles = await this.profileService.list()
-    const profile = profiles.find((p) => p.builtin === true)
+    const profile =
+      profiles.find((p) => p.currentDefault) ??
+      profiles.find((p) => p.builtin === true) ??
+      profiles[0]
     if (profile === undefined) {
-      throw new Error("the built-in profile is not available")
+      throw new Error(NO_ACCOUNT_ERROR_MESSAGE)
     }
     return profile
   }

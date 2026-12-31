@@ -1,6 +1,6 @@
-// Purpose: Profile HOME validation, ownership markers, and home removal for opencode-antigravity-acp named profiles.
-// Data & Logic Flow: prepareNamedProfileHome creates plugin-owned managed homes or accepts user-owned custom homes; validateCustomHome rejects reserved/system/symlink/duplicate/nested paths; removeProfileHome deletes only plugin-owned marked homes.
-// Key Components: prepareNamedProfileHome, validateCustomHome, inspectProfileOwnership, removeProfileHome, PreparedProfileHomeResult, OWNER_MARKER_FILENAME
+// Purpose: Profile and account HOME validation, staging home lifecycle, duplicate token swap, ownership markers, and home removal for opencode-antigravity-acp.
+// Data & Logic Flow: createStagingAccountHome/promoteStagingAccountHome manage .staging-<uuid> login dirs; swapStagingTokensIntoHome atomically renames regular antigravity-oauth-token* files without copying; removeStagingAccountHome/pruneStaleStagingHomes clean staging dirs without following symlinks.
+// Key Components: prepareNamedProfileHome, inspectProfileOwnership, removeProfileHome, createStagingAccountHome, promoteStagingAccountHome, swapStagingTokensIntoHome, removeStagingAccountHome, pruneStaleStagingHomes, STAGING_PREFIX
 
 /**
  * Profile HOME validation, ownership markers, and home removal for the
@@ -20,7 +20,7 @@
  */
 
 import { randomUUID } from "node:crypto"
-import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs"
+import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs"
 import type { Stats } from "node:fs"
 import { join } from "node:path"
 
@@ -28,6 +28,10 @@ import type { PluginPaths } from "../paths"
 
 export const BUILTIN_STORAGE_ID = "builtin"
 export const MANAGED_MIGRATION_MARKER = ".migrated-from-managed"
+export const STAGING_PREFIX = ".staging-"
+const TOKEN_FILE_PREFIX = "antigravity-oauth-token"
+const DEFAULT_STAGING_MAX_AGE_MS = 3_600_000
+const STAGING_ID_REGEX = /^[a-z0-9][a-z0-9_-]*$/i
 const OWNER_MARKER_FILENAME = ".opencode-antigravity-acp-owner.json"
 const OWNER_MARKER_VERSION_V1 = 1
 const OWNER_MARKER_VERSION_V2 = 2
@@ -478,4 +482,254 @@ export async function removeProfileHome(home: string, profileID: string): Promis
 
   rmSync(home, { recursive: true, force: true })
   return "removed"
+}
+
+export interface StagingAccountHome {
+  stagingID: string
+  stagingDir: string
+  home: string
+}
+
+/**
+ * Allocate an isolated staging login home under
+ * `<profilesDir>/.staging-<uuid>/home` with mode 0700 on created directories.
+ */
+export function createStagingAccountHome(paths: PluginPaths): StagingAccountHome {
+  const stagingID = randomUUID()
+  const stagingDir = join(paths.profilesDir, `${STAGING_PREFIX}${stagingID}`)
+  const home = join(stagingDir, "home")
+  mkdirSync(home, { recursive: true, mode: 0o700 })
+  chmodSync(paths.profilesDir, 0o700)
+  chmodSync(stagingDir, 0o700)
+  chmodSync(home, 0o700)
+  return { stagingID, stagingDir, home }
+}
+
+const NO_TOKEN_RESULT: SwapStagingTokensResult = {
+  ok: false,
+  code: "no-token",
+  message: "No OAuth token files found in staging account home. Use Re-auth on the existing account instead.",
+}
+
+/**
+ * Atomically promote `<profilesDir>/.staging-<stagingID>` to
+ * `<profilesDir>/<stagingID>` and write a v2 owner marker (mode 0600) inside
+ * the promoted home. Symlinked staging directories are rejected.
+ */
+export function promoteStagingAccountHome(input: {
+  paths: PluginPaths
+  stagingID: string
+}): { accountID: string; home: string } {
+  if (!STAGING_ID_REGEX.test(input.stagingID)) {
+    throw new Error(`invalid staging account id: "${input.stagingID}"`)
+  }
+  const stagingDir = join(input.paths.profilesDir, `${STAGING_PREFIX}${input.stagingID}`)
+  let stat: Stats
+  try {
+    stat = lstatSync(stagingDir)
+  } catch (err) {
+    throw new Error(
+      `staging directory missing for "${input.stagingID}": ${err instanceof Error ? err.message : String(err)}`,
+    )
+  }
+  if (stat.isSymbolicLink() || !stat.isDirectory()) {
+    throw new Error(`staging directory must not be a symlink and must be a directory: ${stagingDir}`)
+  }
+
+  const stagingHome = join(stagingDir, "home")
+  let homeStat: Stats
+  try {
+    homeStat = lstatSync(stagingHome)
+  } catch (err) {
+    throw new Error(
+      `staging home missing for "${input.stagingID}": ${err instanceof Error ? err.message : String(err)}`,
+    )
+  }
+  if (homeStat.isSymbolicLink() || !homeStat.isDirectory()) {
+    throw new Error(`staging home must not be a symlink and must be a directory: ${stagingHome}`)
+  }
+
+  const targetDir = join(input.paths.profilesDir, input.stagingID)
+  renameSync(stagingDir, targetDir)
+  const home = join(targetDir, "home")
+  chmodSync(targetDir, 0o700)
+  chmodSync(home, 0o700)
+  writeMarker(home, input.stagingID, input.stagingID)
+  return { accountID: input.stagingID, home }
+}
+
+export type SwapStagingTokensResult =
+  | { ok: true; moved: string[] }
+  | { ok: false; code: "no-token" | "rename-failed"; message: string }
+
+function assertNotSymlinkDir(dir: string): "ok" | "missing" | "invalid" {
+  let stat: Stats
+  try {
+    stat = lstatSync(dir)
+  } catch {
+    return "missing"
+  }
+  if (stat.isSymbolicLink() || !stat.isDirectory()) {
+    return "invalid"
+  }
+  return "ok"
+}
+
+/**
+ * Move every regular non-symlink file matching `antigravity-oauth-token*` from
+ * `<stagingHome>/.gemini/antigravity-cli/` into
+ * `<targetHome>/.gemini/antigravity-cli/` using `rename` (never copying).
+ */
+export function swapStagingTokensIntoHome(input: {
+  stagingHome: string
+  targetHome: string
+  rename?: typeof renameSync
+}): SwapStagingTokensResult {
+  const stagingGeminiDir = join(input.stagingHome, ".gemini")
+  const stagingCliDir = join(stagingGeminiDir, "antigravity-cli")
+  if (assertNotSymlinkDir(stagingGeminiDir) !== "ok" || assertNotSymlinkDir(stagingCliDir) !== "ok") {
+    return NO_TOKEN_RESULT
+  }
+
+  let entries: string[]
+  try {
+    entries = readdirSync(stagingCliDir)
+  } catch {
+    return NO_TOKEN_RESULT
+  }
+
+  const candidates: string[] = []
+  for (const name of entries) {
+    if (!name.startsWith(TOKEN_FILE_PREFIX)) {
+      continue
+    }
+    const candidatePath = join(stagingCliDir, name)
+    let stat: Stats
+    try {
+      stat = lstatSync(candidatePath)
+    } catch {
+      continue
+    }
+    if (stat.isSymbolicLink() || !stat.isFile()) {
+      continue
+    }
+    candidates.push(name)
+  }
+
+  if (candidates.length === 0) {
+    return NO_TOKEN_RESULT
+  }
+
+  const targetGeminiDir = join(input.targetHome, ".gemini")
+  const targetCliDir = join(targetGeminiDir, "antigravity-cli")
+  const geminiStatus = assertNotSymlinkDir(targetGeminiDir)
+  const cliStatus = assertNotSymlinkDir(targetCliDir)
+  if (geminiStatus === "invalid" || cliStatus === "invalid") {
+    return {
+      ok: false,
+      code: "rename-failed",
+      message: "Target account credential directory is not a regular directory. Use Re-auth on the existing account instead.",
+    }
+  }
+
+  if (cliStatus === "missing") {
+    mkdirSync(targetCliDir, { recursive: true, mode: 0o700 })
+    if (geminiStatus === "missing") {
+      chmodSync(targetGeminiDir, 0o700)
+    }
+    chmodSync(targetCliDir, 0o700)
+  }
+
+  const rename = input.rename ?? renameSync
+  const moved: string[] = []
+  for (const name of candidates) {
+    const src = join(stagingCliDir, name)
+    const dst = join(targetCliDir, name)
+    try {
+      rename(src, dst)
+      moved.push(name)
+    } catch (err) {
+      const code = errnoCode(err)
+      const detail = err instanceof Error ? err.message : String(err)
+      return {
+        ok: false,
+        code: "rename-failed",
+        message: `Failed to move OAuth token into existing account home (${code ?? "unknown"}: ${detail}). Use Re-auth on the existing account instead.`,
+      }
+    }
+  }
+
+  return { ok: true, moved }
+}
+
+/**
+ * Remove a staging account directory without following symlinks. Missing paths
+ * and symlinked paths are ignored safely.
+ */
+export function removeStagingAccountHome(stagingDir: string): void {
+  let stat: Stats
+  try {
+    stat = lstatSync(stagingDir)
+  } catch {
+    return
+  }
+  if (stat.isSymbolicLink() || !stat.isDirectory()) {
+    return
+  }
+  rmSync(stagingDir, { recursive: true, force: true })
+}
+
+/**
+ * Prune stale `<profilesDir>/.staging-*` directories older than `maxAgeMs`
+ * (default 1 hour) that are not in `activeIDs`, never following symlinks.
+ */
+export function pruneStaleStagingHomes(
+  paths: PluginPaths,
+  options?: { activeIDs?: ReadonlySet<string>; maxAgeMs?: number; nowMs?: number },
+): number {
+  if (assertNotSymlinkDir(paths.profilesDir) !== "ok") {
+    return 0
+  }
+  let entries: string[]
+  try {
+    entries = readdirSync(paths.profilesDir)
+  } catch {
+    return 0
+  }
+
+  const maxAgeMs = options?.maxAgeMs ?? DEFAULT_STAGING_MAX_AGE_MS
+  const nowMs = options?.nowMs ?? Date.now()
+  const activeIDs = options?.activeIDs
+  let pruned = 0
+
+  for (const entry of entries) {
+    if (!entry.startsWith(STAGING_PREFIX)) {
+      continue
+    }
+    const stagingID = entry.slice(STAGING_PREFIX.length)
+    if (activeIDs?.has(stagingID)) {
+      continue
+    }
+    const fullPath = join(paths.profilesDir, entry)
+    let stat: Stats
+    try {
+      stat = lstatSync(fullPath)
+    } catch {
+      continue
+    }
+    if (stat.isSymbolicLink() || !stat.isDirectory()) {
+      continue
+    }
+    if (nowMs - stat.mtimeMs < maxAgeMs) {
+      continue
+    }
+    try {
+      rmSync(fullPath, { recursive: true, force: true })
+      pruned += 1
+    } catch {
+      continue
+    }
+  }
+
+  return pruned
 }

@@ -2,7 +2,7 @@
 // Data & Logic Flow: vitest suites create temp roots and PluginPaths, call the home functions, and assert plugin/user ownership, error codes, marker files, and mode 0700.
 // Key Components: prepareNamedProfileHome, validateCustomHome, inspectProfileOwnership, removeProfileHome, PreparedProfileHome
 
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { tmpdir } from "node:os";
 import { afterEach, describe, expect, it } from "vitest";
@@ -11,12 +11,18 @@ import type { PluginPaths } from "../paths";
 import {
   BUILTIN_STORAGE_ID,
   MANAGED_MIGRATION_MARKER,
+  STAGING_PREFIX,
   builtinProfileHome,
+  createStagingAccountHome,
   ensureBuiltinProfileHome,
   inspectProfileOwnership,
   migrateLegacyManagedRoot,
   prepareNamedProfileHome,
+  promoteStagingAccountHome,
+  pruneStaleStagingHomes,
   removeProfileHome,
+  removeStagingAccountHome,
+  swapStagingTokensIntoHome,
   updateOwnerMarkerProfileId,
   type PreparedProfileHome,
   type PrepareProfileHomeResult,
@@ -701,5 +707,255 @@ describe("removeProfileHome", () => {
 
     expect(await removeProfileHome(join(root, "link-home"), "alpha")).toBe("not-owned");
     expect(existsSync(join(targetDir, "kept.txt"))).toBe(true);
+  });
+});
+
+const UUID_V4_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+
+describe("staging account home lifecycle", () => {
+  it("createStagingAccountHome creates <profilesDir>/.staging-<uuid>/home with mode 0700", () => {
+    const root = makeRoot();
+    const paths = makePaths(join(root, "state"));
+
+    const result = createStagingAccountHome(paths);
+
+    expect(result.stagingID).toMatch(UUID_V4_RE);
+    expect(STAGING_PREFIX).toBe(".staging-");
+    expect(result.stagingDir).toBe(join(paths.profilesDir, `${STAGING_PREFIX}${result.stagingID}`));
+    expect(result.home).toBe(join(result.stagingDir, "home"));
+    expect(statSync(paths.profilesDir).mode & 0o777).toBe(0o700);
+    expect(statSync(result.stagingDir).mode & 0o777).toBe(0o700);
+    expect(statSync(result.home).mode & 0o777).toBe(0o700);
+  });
+
+  it("promoteStagingAccountHome atomically renames staging dir and writes v2 owner marker 0600", async () => {
+    const root = makeRoot();
+    const paths = makePaths(join(root, "state"));
+    const staging = createStagingAccountHome(paths);
+    writeFileSync(join(staging.home, "sentinel.txt"), "keep", "utf8");
+
+    const promoted = promoteStagingAccountHome({ paths, stagingID: staging.stagingID });
+
+    expect(promoted.accountID).toBe(staging.stagingID);
+    expect(promoted.home).toBe(join(paths.profilesDir, staging.stagingID, "home"));
+    expect(existsSync(staging.stagingDir)).toBe(false);
+    expect(readFileSync(join(promoted.home, "sentinel.txt"), "utf8")).toBe("keep");
+
+    const markerPath = join(promoted.home, ".opencode-antigravity-acp-owner.json");
+    expect(statSync(markerPath).mode & 0o777).toBe(0o600);
+    expect(JSON.parse(readFileSync(markerPath, "utf8"))).toEqual({
+      version: 2,
+      storageId: staging.stagingID,
+      profileId: staging.stagingID,
+    });
+    expect(await inspectProfileOwnership(promoted.home, staging.stagingID)).toBe("plugin");
+  });
+
+  it("promoteStagingAccountHome rejects a missing staging dir", () => {
+    const root = makeRoot();
+    const paths = makePaths(join(root, "state"));
+    const stagingID = "33333333-3333-4333-8333-333333333333";
+
+    expect(() => promoteStagingAccountHome({ paths, stagingID })).toThrow(/staging directory missing/i);
+  });
+
+  it("promoteStagingAccountHome rejects a symlinked staging dir", () => {
+    const root = makeRoot();
+    const paths = makePaths(join(root, "state"));
+    mkdirSync(paths.profilesDir, { recursive: true });
+    const outside = join(root, "outside");
+    mkdirSync(outside, { recursive: true });
+    const stagingID = "11111111-1111-4111-8111-111111111111";
+    symlinkSync(outside, join(paths.profilesDir, `${STAGING_PREFIX}${stagingID}`));
+
+    expect(() => promoteStagingAccountHome({ paths, stagingID })).toThrow(/symlink/i);
+    expect(existsSync(outside)).toBe(true);
+  });
+
+  it("removeStagingAccountHome deletes a staging directory, is a no-op when missing, and never follows symlinks", () => {
+    const root = makeRoot();
+    const paths = makePaths(join(root, "state"));
+    const staging = createStagingAccountHome(paths);
+    writeFileSync(join(staging.home, "data.txt"), "temp", "utf8");
+
+    removeStagingAccountHome(staging.stagingDir);
+    expect(existsSync(staging.stagingDir)).toBe(false);
+
+    // Missing path is a no-op.
+    expect(() => removeStagingAccountHome(staging.stagingDir)).not.toThrow();
+
+    // Symlink target must never be deleted.
+    const targetDir = join(root, "outside-target");
+    mkdirSync(targetDir, { recursive: true });
+    writeFileSync(join(targetDir, "kept.txt"), "kept", "utf8");
+    const linkDir = join(paths.profilesDir, `${STAGING_PREFIX}link`);
+    symlinkSync(targetDir, linkDir);
+
+    removeStagingAccountHome(linkDir);
+    expect(existsSync(join(targetDir, "kept.txt"))).toBe(true);
+  });
+
+  it("pruneStaleStagingHomes removes only stale non-active non-symlink staging directories", () => {
+    const root = makeRoot();
+    const paths = makePaths(join(root, "state"));
+    const stale = createStagingAccountHome(paths);
+    const active = createStagingAccountHome(paths);
+    const fresh = createStagingAccountHome(paths);
+    const regular = join(paths.profilesDir, "22222222-2222-4222-8222-222222222222");
+    mkdirSync(join(regular, "home"), { recursive: true });
+    const outside = join(root, "outside");
+    mkdirSync(outside, { recursive: true });
+    writeFileSync(join(outside, "kept.txt"), "kept", "utf8");
+    const symStaging = join(paths.profilesDir, `${STAGING_PREFIX}sym-old`);
+    symlinkSync(outside, symStaging);
+
+    const nowMs = Date.now();
+    const twoHoursAgo = new Date(nowMs - 2 * 3_600_000);
+    utimesSync(stale.stagingDir, twoHoursAgo, twoHoursAgo);
+    utimesSync(active.stagingDir, twoHoursAgo, twoHoursAgo);
+    utimesSync(regular, twoHoursAgo, twoHoursAgo);
+
+    const pruned = pruneStaleStagingHomes(paths, {
+      activeIDs: new Set([active.stagingID]),
+      maxAgeMs: 3_600_000,
+      nowMs,
+    });
+
+    expect(pruned).toBe(1);
+    expect(existsSync(stale.stagingDir)).toBe(false);
+    expect(existsSync(active.stagingDir)).toBe(true);
+    expect(existsSync(fresh.stagingDir)).toBe(true);
+    expect(existsSync(regular)).toBe(true);
+    expect(existsSync(join(outside, "kept.txt"))).toBe(true);
+  });
+});
+
+describe("swapStagingTokensIntoHome", () => {
+  it("moves only regular non-symlink antigravity-oauth-token* files via rename and creates target dir 0700", () => {
+    const root = makeRoot();
+    const stagingHome = join(root, "staging-home");
+    const targetHome = join(root, "target-home");
+    const stagingCli = join(stagingHome, ".gemini", "antigravity-cli");
+    mkdirSync(stagingCli, { recursive: true });
+
+    const externalSecret = join(root, "external-token");
+    writeFileSync(externalSecret, "do-not-move", "utf8");
+    writeFileSync(join(stagingCli, "antigravity-oauth-token"), "new-token-a", "utf8");
+    writeFileSync(join(stagingCli, "antigravity-oauth-token.bak"), "new-token-b", "utf8");
+    writeFileSync(join(stagingCli, "other.json"), "ignore", "utf8");
+    symlinkSync(externalSecret, join(stagingCli, "antigravity-oauth-token-link"));
+
+    const result = swapStagingTokensIntoHome({ stagingHome, targetHome });
+
+    expect(result.ok).toBe(true);
+    if (result.ok) {
+      expect(result.moved.sort()).toEqual([
+        "antigravity-oauth-token",
+        "antigravity-oauth-token.bak",
+      ]);
+    }
+    const targetCli = join(targetHome, ".gemini", "antigravity-cli");
+    expect(statSync(targetCli).mode & 0o777).toBe(0o700);
+    expect(readFileSync(join(targetCli, "antigravity-oauth-token"), "utf8")).toBe("new-token-a");
+    expect(readFileSync(join(targetCli, "antigravity-oauth-token.bak"), "utf8")).toBe("new-token-b");
+    expect(existsSync(join(stagingCli, "antigravity-oauth-token"))).toBe(false);
+    expect(existsSync(join(targetCli, "other.json"))).toBe(false);
+    expect(existsSync(join(targetCli, "antigravity-oauth-token-link"))).toBe(false);
+    expect(readFileSync(externalSecret, "utf8")).toBe("do-not-move");
+  });
+
+  it("returns no-token when staging has no regular antigravity-oauth-token* file", () => {
+    const root = makeRoot();
+    const stagingHome = join(root, "staging-home");
+    const targetHome = join(root, "target-home");
+    const stagingCli = join(stagingHome, ".gemini", "antigravity-cli");
+    mkdirSync(stagingCli, { recursive: true });
+    writeFileSync(join(stagingCli, "unrelated.txt"), "nope", "utf8");
+
+    const externalSecret = join(root, "external");
+    writeFileSync(externalSecret, "ext", "utf8");
+    symlinkSync(externalSecret, join(stagingCli, "antigravity-oauth-token"));
+
+    const result = swapStagingTokensIntoHome({ stagingHome, targetHome });
+
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.code).toBe("no-token");
+    }
+    expect(existsSync(targetHome)).toBe(false);
+  });
+
+  it("returns rename-failed on EXDEV without modifying existing target files", () => {
+    const root = makeRoot();
+    const stagingHome = join(root, "staging-home");
+    const targetHome = join(root, "target-home");
+    const stagingCli = join(stagingHome, ".gemini", "antigravity-cli");
+    const targetCli = join(targetHome, ".gemini", "antigravity-cli");
+    mkdirSync(stagingCli, { recursive: true });
+    mkdirSync(targetCli, { recursive: true });
+    writeFileSync(join(stagingCli, "antigravity-oauth-token"), "new", "utf8");
+    writeFileSync(join(targetCli, "antigravity-oauth-token"), "existing", "utf8");
+
+    const result = swapStagingTokensIntoHome({
+      stagingHome,
+      targetHome,
+      rename: () => {
+        const err = new Error("cross-device link") as NodeJS.ErrnoException;
+        err.code = "EXDEV";
+        throw err;
+      },
+    });
+
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.code).toBe("rename-failed");
+      expect(result.message).toMatch(/EXDEV/);
+    }
+    expect(readFileSync(join(targetCli, "antigravity-oauth-token"), "utf8")).toBe("existing");
+    expect(readFileSync(join(stagingCli, "antigravity-oauth-token"), "utf8")).toBe("new");
+  });
+
+  it("returns rename-failed when targetHome/.gemini is a symlink without touching the link target", () => {
+    const root = makeRoot();
+    const stagingHome = join(root, "staging-home");
+    const targetHome = join(root, "target-home");
+    const externalGemini = join(root, "external-gemini");
+    const stagingCli = join(stagingHome, ".gemini", "antigravity-cli");
+    mkdirSync(stagingCli, { recursive: true });
+    mkdirSync(targetHome, { recursive: true });
+    mkdirSync(join(externalGemini, "antigravity-cli"), { recursive: true });
+    writeFileSync(join(stagingCli, "antigravity-oauth-token"), "new", "utf8");
+    symlinkSync(externalGemini, join(targetHome, ".gemini"));
+
+    const result = swapStagingTokensIntoHome({ stagingHome, targetHome });
+
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.code).toBe("rename-failed");
+    }
+    expect(existsSync(join(externalGemini, "antigravity-cli", "antigravity-oauth-token"))).toBe(false);
+    expect(readFileSync(join(stagingCli, "antigravity-oauth-token"), "utf8")).toBe("new");
+  });
+
+  it("returns rename-failed when targetHome/.gemini/antigravity-cli is a symlink without touching the link target", () => {
+    const root = makeRoot();
+    const stagingHome = join(root, "staging-home");
+    const targetHome = join(root, "target-home");
+    const externalCli = join(root, "external-cli");
+    const stagingCli = join(stagingHome, ".gemini", "antigravity-cli");
+    mkdirSync(stagingCli, { recursive: true });
+    mkdirSync(join(targetHome, ".gemini"), { recursive: true });
+    mkdirSync(externalCli, { recursive: true });
+    writeFileSync(join(stagingCli, "antigravity-oauth-token"), "new", "utf8");
+    symlinkSync(externalCli, join(targetHome, ".gemini", "antigravity-cli"));
+
+    const result = swapStagingTokensIntoHome({ stagingHome, targetHome });
+
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.code).toBe("rename-failed");
+    }
+    expect(existsSync(join(externalCli, "antigravity-oauth-token"))).toBe(false);
+    expect(readFileSync(join(stagingCli, "antigravity-oauth-token"), "utf8")).toBe("new");
   });
 });
