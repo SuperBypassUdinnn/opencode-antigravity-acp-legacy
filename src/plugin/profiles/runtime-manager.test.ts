@@ -1497,5 +1497,48 @@ describe("ProfileRuntimeManager bridge mirror handling", () => {
       await manager.dispose()
     }
   })
+
+  describe("refreshMcpCatalog", () => {
+    it("calls requestMcpRefresh on every stack and counts successes", async () => {
+      const { manager } = makeManager()
+      const stackA = manager.getStack(stackInfo("alpha", tempProfileHome()))
+      const stackB = manager.getStack(stackInfo("beta", tempProfileHome()))
+      const aRefresh = vi.spyOn(stackA.runtime, "requestMcpRefresh")
+      const bRefresh = vi.spyOn(stackB.runtime, "requestMcpRefresh")
+      try {
+        const result = manager.refreshMcpCatalog()
+        expect(result).toEqual({ refreshed: 2, failed: 0 })
+        expect(aRefresh).toHaveBeenCalledTimes(1)
+        expect(bRefresh).toHaveBeenCalledTimes(1)
+      } finally {
+        await manager.dispose()
+        aRefresh.mockRestore()
+        bRefresh.mockRestore()
+      }
+    })
+
+    it("counts a throwing stack as failed and does not abort the remaining stacks", async () => {
+      const onDiagnostic = vi.fn()
+      const { manager } = makeManager({ onDiagnostic })
+      const stackA = manager.getStack(stackInfo("alpha", tempProfileHome()))
+      const stackB = manager.getStack(stackInfo("beta", tempProfileHome()))
+      vi.spyOn(stackA.runtime, "requestMcpRefresh").mockImplementation(() => {
+        throw new Error("down")
+      })
+      const bRefresh = vi.spyOn(stackB.runtime, "requestMcpRefresh")
+      try {
+        const result = manager.refreshMcpCatalog()
+        expect(result).toEqual({ refreshed: 1, failed: 1 })
+        expect(bRefresh).toHaveBeenCalledTimes(1)
+        expect(onDiagnostic).toHaveBeenCalledWith(
+          "warn",
+          "ACP: failed to request MCP catalog refresh on a profile stack",
+          expect.objectContaining({ error: "Error" }),
+        )
+      } finally {
+        await manager.dispose()
+      }
+    })
+  })
 })
 

@@ -30,6 +30,11 @@ import { AGY_OVERLAY_TEXT, buildAgyOverlay } from "./plugin/acp/agy-overlay"
 import { createPromptPolicy } from "./plugin/acp/prompt-policy"
 import { filterExposedTools, isHardDenylisted, isToolAllowlisted } from "./plugin/expose/allowlist"
 import { isRecord } from "./plugin/expose/guards"
+import { computeBridgeCatalogSignature } from "./plugin/expose/catalog-signature"
+import {
+  createMcpCatalogRefreshController,
+  type McpCatalogRefreshController,
+} from "./plugin/expose/catalog-refresh"
 import { CAPABILITIES } from "./plugin/expose/capabilities/gamepad-list"
 import {
   createBridgedCallTracker,
@@ -39,6 +44,7 @@ import {
   type LocalToolBridgeServerHandle,
 } from "./plugin/expose/host-server"
 import { detectMcpHostAPI } from "./plugin/expose/mcp-host"
+import type { McpHostPrompt, McpHostResource, McpHostResourceTemplate } from "./plugin/expose/mcp-host"
 import { planBridge, type McpBridgeRuntimeStatus } from "./plugin/expose/bridge-plan"
 import { configureFileSink, createLogger } from "./plugin/logger"
 import { loadConfigState } from "./plugin/config/index"
@@ -231,6 +237,14 @@ export const AntigravityV2Plugin = Plugin.define({
       }) => Promise<void>
     }
     const lifetime = new AbortController()
+    // Task 8: sessions observed through model.request hooks in bridge mode,
+    // used to anchor the catalog signature to a live OpenCode session.
+    let lastObservedSessionID: string | undefined
+    const observedSessionIDs = new Set<string>()
+    const observeSession = (sessionID: string): void => {
+      observedSessionIDs.add(sessionID)
+      if (lastObservedSessionID === undefined) lastObservedSessionID = sessionID
+    }
     const sessionForm = (ctx.session as unknown as { form?: unknown } | undefined)?.form
     const formAPI: AcpFormAPI | undefined =
       sessionForm !== null && typeof sessionForm === "object"
@@ -276,6 +290,7 @@ export const AntigravityV2Plugin = Plugin.define({
     const exposeEnabled = acpConfig.acp_tool_expose === true
     const exposeAllowlist = acpConfig.acp_tool_expose_allowlist ?? []
     const mcpTransport = acpConfig.acp_mcp_transport
+    const isBridgeMode = mcpTransport === "bridge"
     const mcpHostDetection = detectMcpHostAPI(ctx.mcp)
     const plan = planBridge({
       transport: mcpTransport,
@@ -656,6 +671,95 @@ export const AntigravityV2Plugin = Plugin.define({
     // The manager resolves session -> profile -> persistent gemini root, so it
     // backs the shadow bridge's events lookups from here on.
     const activeManager = manager
+    // Task 8: debounced bridge MCP catalog refresh (bridge mode only). Created
+    // after the manager and bridge status are available; disposed in cleanup.
+    let refresher: McpCatalogRefreshController | undefined
+    if (isBridgeMode && bridgeRuntimeStatus !== undefined) {
+      const computeSignature = async (): Promise<string | undefined> => {
+        if (lastObservedSessionID === undefined) return undefined
+        const ids = await refreshExposedTools()
+        if (ids === undefined) {
+          throw new Error("ACP: bridge exposed tool refresh unavailable; deferring catalog signature")
+        }
+        const selectedServers = await mcpSelection.names()
+        let resources: McpHostResource[] = []
+        let templates: McpHostResourceTemplate[] = []
+        let prompts: McpHostPrompt[] = []
+        if (mcpHostDetection.api !== undefined) {
+          try {
+            const resourceData = await mcpHostDetection.api.resources({ sessionID: lastObservedSessionID })
+            resources = resourceData.resources ?? []
+          } catch (error) {
+            onDiagnostic("debug", "ACP: bridge catalog signature: host resources metadata unavailable", {
+              error: error instanceof Error ? error.name : String(error),
+            })
+          }
+          try {
+            const promptData = await mcpHostDetection.api.prompts({ sessionID: lastObservedSessionID })
+            prompts = promptData ?? []
+          } catch (error) {
+            onDiagnostic("debug", "ACP: bridge catalog signature: host prompts metadata unavailable", {
+              error: error instanceof Error ? error.name : String(error),
+            })
+          }
+        }
+        return computeBridgeCatalogSignature({
+          servers: selectedServers,
+          toolIds: ids,
+          resources,
+          templates,
+          prompts,
+        })
+      }
+
+      const onChanged = async (signature: string): Promise<void> => {
+        const selectedServers = await mcpSelection.names()
+        onDiagnostic("debug", "ACP: bridge catalog signature changed; refreshing agy MCP descriptors", {
+          serverCount: selectedServers.length,
+        })
+        try {
+          await activeManager.refreshMcpCatalog()
+        } catch (error) {
+          const message = "bridge MCP catalog refresh failed"
+          bridgeRuntimeStatus.reloadFailures?.push(message)
+          onDiagnostic("warn", `ACP: ${message}`, {
+            error: error instanceof Error ? error.name : String(error),
+          })
+        }
+      }
+
+      refresher = createMcpCatalogRefreshController({
+        computeSignature,
+        onChanged,
+        onDiagnostic,
+        onReloadFailure: (message: string): void => {
+          bridgeRuntimeStatus.reloadFailures?.push(message)
+        },
+      })
+    }
+    // Task 8: observe tool transforms in bridge mode and trigger a catalog
+    // refresh check. The callback never mutates tools; it only asks the
+    // refresher to recompute the catalog signature on the next debounce tick.
+    if (isBridgeMode && refresher !== undefined && typeof ctx.tool.transform === "function") {
+      try {
+        const reg = await ctx.tool.transform(() => {
+          try {
+            refresher.trigger("tool-transform")
+          } catch (error) {
+            onDiagnostic("warn", "ACP: bridge catalog refresh trigger failed", {
+              error: error instanceof Error ? error.name : String(error),
+            })
+          }
+        })
+        if (typeof reg.dispose === "function") {
+          registrations.push(reg)
+        }
+      } catch (error) {
+        onDiagnostic("warn", "ACP: failed to register bridge tool transform observer", {
+          error: error instanceof Error ? error.name : String(error),
+        })
+      }
+    }
     resolveSubagentEvents = (sessionID) => activeManager.subagentEventsPath(sessionID)
     const profileService = new ProfileService({
       paths,
@@ -959,6 +1063,15 @@ export const AntigravityV2Plugin = Plugin.define({
         async (event) => {
           event.headers["x-opencode-session-id"] = event.sessionID
           event.headers["x-opencode-acp-kind"] = event.kind
+          if (isBridgeMode) {
+            const sessionID = event.sessionID
+            if (typeof sessionID === "string") {
+              observeSession(sessionID)
+              if (refresher !== undefined && refresher.baselineSignature() === undefined) {
+                refresher.trigger("session-observed")
+              }
+            }
+          }
           const modelRef = (event as { model?: { variant?: string } }).model
           const variant = modelRef?.variant
           if (variant) {
@@ -1038,6 +1151,7 @@ export const AntigravityV2Plugin = Plugin.define({
       clearActiveRouter(routerGeneration, locationKey)
       lifetime.abort(new Error("Antigravity plugin disposed"))
       subagentSessions.dispose?.()
+      refresher?.dispose()
       await bridgeServer?.close()
       for (const reg of registrations) {
         await reg.dispose?.().catch((error: unknown) => {
@@ -1054,9 +1168,26 @@ export const AntigravityV2Plugin = Plugin.define({
     // cancel pending forms when an OpenCode session is deleted or archived.
     void (async () => {
       for await (const event of ctx.event.subscribe({ signal: lifetime.signal })) {
+        // Task 8: host-emitted MCP surface changes trigger a debounced catalog
+        // refresh check (bridge mode only). Older hosts may never emit these;
+        // read the shape structurally.
+        const eventType = (event as { type?: unknown }).type
+        if (eventType === "mcp.resources.changed" || eventType === "mcp.prompts.changed") {
+          if (isBridgeMode) {
+            refresher?.trigger(eventType as string)
+          }
+          continue
+        }
         if (event.type !== "session.deleted" && event.type !== "session.archived") continue
         const sessionID = event.data?.sessionID
         if (typeof sessionID !== "string") continue
+        if (observedSessionIDs.has(sessionID)) {
+          observedSessionIDs.delete(sessionID)
+          if (lastObservedSessionID === sessionID) {
+            lastObservedSessionID =
+              observedSessionIDs.size > 0 ? [...observedSessionIDs][0]! : undefined
+          }
+        }
         subagentSessions.onParentTurnEnd?.({ openCodeSessionID: sessionID, outcome: "cancelled" })
         await activeManager.clearSession(sessionID)
         await acpFormGateway.cancelAll(sessionID).catch((error) => {

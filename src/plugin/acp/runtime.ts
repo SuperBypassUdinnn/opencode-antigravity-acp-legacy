@@ -430,6 +430,14 @@ export class AcpRuntime {
   // Last applied MCP server signature per connection and agy session id, used
   // to detect drift on already-loaded primary sessions and trigger reload.
   private readonly appliedMcpSignature = new WeakMap<AcpConnection, Map<string, string>>()
+  // Monotonic generation bumped by `requestMcpRefresh()`. A session whose
+  // applied generation differs from the current generation is treated as MCP
+  // drifted even when the signature is unchanged, forcing the next primary
+  // turn to reload descriptors via session/load.
+  private mcpRefreshGeneration = 0
+  // Applied generation per connection and agy session id, recorded alongside
+  // the applied signature on session/new, session/load, and session/fork.
+  private readonly appliedMcpGeneration = new WeakMap<AcpConnection, Map<string, number>>()
   private readonly systemPromptAppendCache = new Map<
     AcpConnection,
     { supported: boolean; shape: "session-new-param" | "prompt-param" | "unsupported" } | null
@@ -593,6 +601,17 @@ export class AcpRuntime {
 
   getFlags(): { tosDisabled: boolean; verificationRequired: boolean; licenseRequired: boolean } {
     return { ...this.flags }
+  }
+
+  /**
+   * Bump the MCP refresh generation so the next primary turn on an already
+   * loaded session reloads its MCP descriptors via session/load (best-effort,
+   * never throws; no work while disposed). The reload happens lazily on the
+   * next turn and records the new generation alongside the applied signature.
+   */
+  requestMcpRefresh(): void {
+    if (this.disposed) return
+    this.mcpRefreshGeneration += 1
   }
 
   /**
@@ -1393,7 +1412,9 @@ export class AcpRuntime {
           try {
             const alreadyLoaded = this.loadedSet(conn).has(cp.agySessionID)
             const appliedSig = this.appliedMcpSignature.get(conn)?.get(cp.agySessionID)
-            const mcpDrifted = primary && alreadyLoaded && appliedSig !== liveMcpSig
+            const appliedGen = this.appliedMcpGeneration.get(conn)?.get(cp.agySessionID)
+            const mcpDrifted =
+              primary && alreadyLoaded && (appliedSig !== liveMcpSig || appliedGen !== this.mcpRefreshGeneration)
             let availableModels: AcpSessionInfo["models"]["availableModels"] | undefined
             if (!alreadyLoaded || mcpDrifted) {
               const info = await conn.loadSession(
@@ -1414,6 +1435,7 @@ export class AcpRuntime {
               )
               this.markSessionLoaded(conn, info.sessionId)
               this.recordAppliedMcpSignature(conn, info.sessionId, liveMcpSig)
+              this.recordAppliedMcpGeneration(conn, info.sessionId, this.mcpRefreshGeneration)
               this.emitAvailableModels(info.models.availableModels)
               newDeltaModelId = info.models.currentModelId
               availableModels = info.models.availableModels
@@ -1441,6 +1463,7 @@ export class AcpRuntime {
                 keepCheckpoint = true
                 this.markSessionLoaded(conn, branchId)
                 this.recordAppliedMcpSignature(conn, branchId, liveMcpSig)
+                this.recordAppliedMcpGeneration(conn, branchId, this.mcpRefreshGeneration)
                 this.emitAvailableModels(forked.models.availableModels)
                 newDeltaModelId = forked.models.currentModelId || newDeltaModelId
                 availableModels = forked.models.availableModels ?? availableModels
@@ -1518,7 +1541,9 @@ export class AcpRuntime {
         const mapped = this.sessionMap.get(key)
         const alreadyLoaded = mapped !== undefined && this.loadedSet(conn).has(mapped.agySessionId)
         const appliedSig = mapped ? this.appliedMcpSignature.get(conn)?.get(mapped.agySessionId) : undefined
-        const mcpDrifted = primary && alreadyLoaded && appliedSig !== liveMcpSig
+        const appliedGen = mapped ? this.appliedMcpGeneration.get(conn)?.get(mapped.agySessionId) : undefined
+        const mcpDrifted =
+          primary && alreadyLoaded && (appliedSig !== liveMcpSig || appliedGen !== this.mcpRefreshGeneration)
         if (mapped && alreadyLoaded && !mcpDrifted) {
           sessionId = mapped.agySessionId
           if (input.modelId !== mapped.modelId) {
@@ -1639,6 +1664,7 @@ export class AcpRuntime {
             sessionId = loadedInfo.sessionId
             this.markSessionLoaded(conn, sessionId)
             this.recordAppliedMcpSignature(conn, sessionId, liveMcpSig)
+            this.recordAppliedMcpGeneration(conn, sessionId, this.mcpRefreshGeneration)
             this.emitAvailableModels(loadedInfo.models.availableModels)
             await conn.setModel(sessionId, input.modelId, loadedInfo.models.availableModels)
             await this.applyTurnConfig(conn, sessionId, input)
@@ -1759,6 +1785,7 @@ export class AcpRuntime {
             this.primaryForkCount += 1
             this.markSessionLoaded(conn, snapshot.sessionId)
             this.recordAppliedMcpSignature(conn, snapshot.sessionId, liveMcpSig)
+            this.recordAppliedMcpGeneration(conn, snapshot.sessionId, this.mcpRefreshGeneration)
             this.emitAvailableModels(snapshot.models.availableModels)
             // The frozen snapshot already contains the assistant reply from
             // the previous turn, which OpenCode only echoes back in this delta's
@@ -2568,6 +2595,7 @@ export class AcpRuntime {
       const restoredSessionId = info.sessionId
       this.markSessionLoaded(conn, restoredSessionId)
       this.recordAppliedMcpSignature(conn, restoredSessionId, liveMcpSig)
+      this.recordAppliedMcpGeneration(conn, restoredSessionId, this.mcpRefreshGeneration)
       this.emitAvailableModels(info.models.availableModels)
       this.recordConversationMapping(restoredSessionId, openCodeSessionID)
       this.unmarkSessionLoaded(conn, pending.agySessionID)
@@ -3339,6 +3367,7 @@ export class AcpRuntime {
     this.loadedSessions.get(conn)?.delete(sessionId)
     this.appliedConfig.get(conn)?.delete(sessionId)
     this.appliedMcpSignature.get(conn)?.delete(sessionId)
+    this.appliedMcpGeneration.get(conn)?.delete(sessionId)
   }
 
   private mcpSignatureMap(conn: AcpConnection): Map<string, string> {
@@ -3352,6 +3381,19 @@ export class AcpRuntime {
 
   private recordAppliedMcpSignature(conn: AcpConnection, sessionId: string, signature: string): void {
     this.mcpSignatureMap(conn).set(sessionId, signature)
+  }
+
+  private mcpGenerationMap(conn: AcpConnection): Map<string, number> {
+    let map = this.appliedMcpGeneration.get(conn)
+    if (!map) {
+      map = new Map()
+      this.appliedMcpGeneration.set(conn, map)
+    }
+    return map
+  }
+
+  private recordAppliedMcpGeneration(conn: AcpConnection, sessionId: string, generation: number): void {
+    this.mcpGenerationMap(conn).set(sessionId, generation)
   }
 
   private unmarkSessionLoadedEverywhere(sessionId: string): void {
@@ -3373,6 +3415,7 @@ export class AcpRuntime {
     this.loadedSessions.delete(conn)
     this.appliedConfig.delete(conn)
     this.appliedMcpSignature.delete(conn)
+    this.appliedMcpGeneration.delete(conn)
   }
 
   /**
@@ -3456,6 +3499,7 @@ export class AcpRuntime {
       const info = await conn.newSession(cwd, meta, mcpServers)
       this.markSessionLoaded(conn, info.sessionId)
       this.recordAppliedMcpSignature(conn, info.sessionId, mcpSignature(mcpServers))
+      this.recordAppliedMcpGeneration(conn, info.sessionId, this.mcpRefreshGeneration)
       this.emitAvailableModels(info.models.availableModels)
       return info
     } catch (err) {
@@ -3467,6 +3511,7 @@ export class AcpRuntime {
         const info = await conn.newSession(cwd, undefined, mcpServers)
         this.markSessionLoaded(conn, info.sessionId)
         this.recordAppliedMcpSignature(conn, info.sessionId, mcpSignature(mcpServers))
+        this.recordAppliedMcpGeneration(conn, info.sessionId, this.mcpRefreshGeneration)
         this.emitAvailableModels(info.models.availableModels)
         return info
       }

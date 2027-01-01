@@ -3855,6 +3855,112 @@ describe("Dynamic per-turn MCP reload (R8)", () => {
     }
   })
 
+  it("requestMcpRefresh forces session/load on the next primary turn even when the MCP signature is unchanged", async () => {
+    const stored = new Map<string, AcpSessionRecord>()
+    const store: SessionStore = {
+      load: vi.fn().mockImplementation(async (keyID: string) => stored.get(keyID)),
+      save: vi.fn().mockImplementation(async (record: AcpSessionRecord) => {
+        stored.set(record.keyID, record)
+      }),
+      remove: vi.fn().mockResolvedValue(undefined),
+    }
+    const mcp: McpCatalog = {
+      list: vi.fn().mockResolvedValue([serverA]),
+      signature: mcpSignature,
+    }
+    const loadSpy = vi.spyOn(AcpConnection.prototype, "loadSession")
+    const newSessionSpy = vi.spyOn(AcpConnection.prototype, "newSession")
+    const { fake } = spawnSpy("pong")
+    const runtime = buildRuntime(fake, { mcp, store })
+    const sink = { onUpdate: (_update: AcpUpdate): void => {} }
+    try {
+      const first = await (await runtime.startTurn(
+        { key, modelId, contents: [{ role: "user", parts: [{ text: "u1" }] }] },
+        sink,
+      )).done
+      expect(newSessionSpy).toHaveBeenCalledTimes(1)
+      expect(loadSpy).not.toHaveBeenCalled()
+
+      runtime.requestMcpRefresh()
+
+      const second = await (await runtime.startTurn(
+        {
+          key,
+          modelId,
+          contents: [
+            { role: "user", parts: [{ text: "u1" }] },
+            { role: "user", parts: [{ text: "u2" }] },
+          ],
+        },
+        sink,
+      )).done
+
+      expect(second.sessionId).toBe(first.sessionId)
+      expect(newSessionSpy).toHaveBeenCalledTimes(1)
+      expect(loadSpy).toHaveBeenCalledTimes(1)
+      expect(loadSpy).toHaveBeenCalledWith(
+        first.sessionId,
+        expect.any(String),
+        expect.any(Function),
+        [serverA],
+      )
+      expect(stored.get("primary:ses_1")?.mcpSignature).toBe(mcpSignature([serverA]))
+    } finally {
+      await runtime.dispose()
+      loadSpy.mockRestore()
+      newSessionSpy.mockRestore()
+    }
+  })
+
+  it("stays warm on subsequent turns after recording the refresh generation", async () => {
+    const stored = new Map<string, AcpSessionRecord>()
+    const store: SessionStore = {
+      load: vi.fn().mockImplementation(async (keyID: string) => stored.get(keyID)),
+      save: vi.fn().mockImplementation(async (record: AcpSessionRecord) => {
+        stored.set(record.keyID, record)
+      }),
+      remove: vi.fn().mockResolvedValue(undefined),
+    }
+    const mcp: McpCatalog = {
+      list: vi.fn().mockResolvedValue([serverA]),
+      signature: mcpSignature,
+    }
+    const loadSpy = vi.spyOn(AcpConnection.prototype, "loadSession")
+    const newSessionSpy = vi.spyOn(AcpConnection.prototype, "newSession")
+    const { fake } = spawnSpy("pong", { sessionCount: 8 })
+    const runtime = buildRuntime(fake, { mcp, store })
+    const sink = { onUpdate: (_update: AcpUpdate): void => {} }
+    try {
+      const u1: GeminiContent = { role: "user", parts: [{ text: "u1" }] }
+      const u2: GeminiContent = { role: "user", parts: [{ text: "u2" }] }
+      const u3: GeminiContent = { role: "user", parts: [{ text: "u3" }] }
+      const first = await (await runtime.startTurn(
+        { key, modelId, contents: [u1] },
+        sink,
+      )).done
+
+      runtime.requestMcpRefresh()
+      const second = await (await runtime.startTurn(
+        { key, modelId, contents: [u1, u2] },
+        sink,
+      )).done
+      expect(loadSpy).toHaveBeenCalledTimes(1)
+      expect(second.sessionId).toBe(first.sessionId)
+
+      const third = await (await runtime.startTurn(
+        { key, modelId, contents: [u1, u2, u3] },
+        sink,
+      )).done
+      expect(loadSpy).toHaveBeenCalledTimes(1)
+      expect(third.sessionId).toBe(first.sessionId)
+      expect(newSessionSpy).toHaveBeenCalledTimes(1)
+    } finally {
+      await runtime.dispose()
+      loadSpy.mockRestore()
+      newSessionSpy.mockRestore()
+    }
+  })
+
   it("passes empty MCP servers on auxiliary turns without calling mcp.list() or injecting opencode-tools", async () => {
     const auxGeminiDir = mkdtempSync(join(tmpdir(), "agy-acp-aux-mcp-"))
     const primaryFake = createFakeAgy("pong", { sessionCount: 2, distinctSessionIds: true })

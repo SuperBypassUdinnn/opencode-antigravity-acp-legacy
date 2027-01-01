@@ -252,6 +252,28 @@ export class ProfileRuntimeManager {
   }
 
   /**
+   * Best-effort MCP catalog refresh across every live stack: bumps the refresh
+   * generation on each runtime so the next primary turn reloads descriptors.
+   * Failures on one stack are logged and never abort the refresh of the rest.
+   */
+  refreshMcpCatalog(): { refreshed: number; failed: number } {
+    let refreshed = 0
+    let failed = 0
+    for (const stack of this.stacks.values()) {
+      try {
+        stack.runtime.requestMcpRefresh()
+        refreshed += 1
+      } catch (error) {
+        failed += 1
+        this.onDiagnostic("warn", "ACP: failed to request MCP catalog refresh on a profile stack", {
+          error: error instanceof Error ? error.name : String(error),
+        })
+      }
+    }
+    return { refreshed, failed }
+  }
+
+  /**
    * Dispose an idle runtime stack for `profileID` (and clean its stack map
    * entry) without clearing session bindings or persisted session records.
    */
