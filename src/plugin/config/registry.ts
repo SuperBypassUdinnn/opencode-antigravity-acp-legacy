@@ -308,7 +308,7 @@ export const SETTINGS: readonly SettingDefinition[] = [
     status: "verified",
     since: "1.6.5",
     scope: "both",
-    description: "Single explicit MCP transport switch. native (default) keeps the existing home mirror and ACP mcpServers behavior; bridge routes OpenCode MCP tools, resources, and prompts only through the opencode-tools loopback bridge and ignores the home mirror and ACP MCP paths. Default stays native until live end-to-end parity proves bridge mode.",
+    description: "Single explicit MCP transport switch. native (default) keeps the existing home mirror and ACP mcpServers behavior; bridge routes OpenCode MCP tools, resources, and prompts only through the opencode-tools loopback bridge, ignores the config/mcp_config.json entry in acp_home_mirror, and suppresses ACP native mcpServers. Default stays native until live end-to-end parity proves bridge mode.",
   },
   {
     key: "acp_gemini_dir",
