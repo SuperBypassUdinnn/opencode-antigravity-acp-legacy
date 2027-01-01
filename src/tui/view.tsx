@@ -1,12 +1,29 @@
-// Purpose: Render custom TUI dialog content, view-only keyed info dialogs (Quota/Status), and footer badge elements as host-native OpenTUI elements.
-// Data & Logic Flow: formatDoctorReport enters renderWideContent, Quota/Status view state enters renderInfoView (binding plain single-key shortcuts via useKeyboard), and formatted badge props enter renderProfileBadge, all returning JSX via the @opentui/solid jsx runtime.
-// Key Components: renderWideContent, renderInfoView, resolveInfoKeyAction, renderProfileBadge
+// Purpose: Render custom TUI dialog cards matching OpenCode's DialogLayout, pure keyboard dispatchers, and footer badge elements as host-native OpenTUI elements.
+// Data & Logic Flow: Panel flows pass props and theme tokens into renderInfoView/renderAlertView/renderConfirmView/renderPromptView/renderLoginCodeView (all sharing renderDialogCardShell with inset 3 and a raised edge-to-edge footer band without negative margins), while keyboard events flow through resolve*KeyAction pure dispatchers.
+// Key Components: DIALOG_CARD_INSET, DialogCardTheme, DialogFooterActionItem, InfoViewKeyEvent, resolveInfoKeyAction, resolveConfirmKeyAction, resolveLoginCodeKeyAction, resolveAlertKeyAction, renderWideContent, renderInfoView, renderAlertView, renderConfirmView, renderPromptView, renderLoginCodeView, renderProfileBadge
 /** @jsxImportSource @opentui/solid */
 
-import { useKeyboard } from "@opentui/solid"
+import { createSignal } from "solid-js"
+import { useKeyboard, type JSX } from "@opentui/solid"
 import type { Plugin } from "@opencode/plugin/tui"
 
 type BadgeColor = Plugin.Context["theme"]["text"]["muted"]
+
+export const DIALOG_CARD_INSET = 3
+
+export interface DialogCardTheme {
+  readonly textBase?: BadgeColor
+  readonly textMuted?: BadgeColor
+  readonly footerBg?: BadgeColor
+  readonly actionPrimaryBg?: BadgeColor
+  readonly actionPrimaryText?: BadgeColor
+}
+
+export interface DialogFooterActionItem {
+  readonly title: string
+  readonly key: string
+  readonly onTrigger?: () => void
+}
 
 export interface InfoViewKeyEvent {
   readonly name: string
@@ -14,6 +31,25 @@ export interface InfoViewKeyEvent {
   readonly meta?: boolean
   readonly option?: boolean
   readonly super?: boolean
+  readonly shift?: boolean
+}
+
+type HandledKeyEvent = InfoViewKeyEvent & {
+  readonly defaultPrevented?: boolean
+  preventDefault(): void
+  stopPropagation(): void
+}
+
+function hasModifier(key: InfoViewKeyEvent): boolean {
+  return key.ctrl === true || key.meta === true || key.option === true || key.super === true
+}
+
+function isCopyShortcut(key: InfoViewKeyEvent): boolean {
+  if (key.name.toLowerCase() !== "c") return false
+  const isAltC = (key.meta === true || key.option === true) && key.ctrl !== true && key.super !== true
+  const isCtrlShiftC =
+    key.ctrl === true && key.shift === true && key.meta !== true && key.option !== true && key.super !== true
+  return isAltC || isCtrlShiftC
 }
 
 /** Pure key dispatcher for view-only info dialogs; ignores modified keys. */
@@ -21,8 +57,127 @@ export function resolveInfoKeyAction<Action extends string>(
   key: InfoViewKeyEvent,
   bindings: Readonly<Record<string, Action>>,
 ): Action | undefined {
-  if (key.ctrl === true || key.meta === true || key.option === true || key.super === true) return undefined
+  if (hasModifier(key)) return undefined
   return Object.prototype.hasOwnProperty.call(bindings, key.name) ? bindings[key.name] : undefined
+}
+
+/** Pure key dispatcher for two-button confirmation cards. */
+export function resolveConfirmKeyAction(
+  key: InfoViewKeyEvent,
+  focused: "cancel" | "confirm",
+): { action?: "confirm" | "cancel"; nextFocused?: "cancel" | "confirm" } {
+  if (hasModifier(key)) return {}
+  const name = key.name.toLowerCase()
+  if (name === "left" || name === "h") return { nextFocused: "cancel" }
+  if (name === "right" || name === "l") return { nextFocused: "confirm" }
+  if (name === "tab") return { nextFocused: focused === "confirm" ? "cancel" : "confirm" }
+  if (name === "return") return { action: focused }
+  if (name === "escape") return { action: "cancel" }
+  if (name === "y") return { action: "confirm" }
+  if (name === "n") return { action: "cancel" }
+  return {}
+}
+
+/** Pure key dispatcher for the combined login URL and authorization code card. */
+export function resolveLoginCodeKeyAction(
+  key: InfoViewKeyEvent,
+): "copy" | "submit" | "cancel" | undefined {
+  if (isCopyShortcut(key)) return "copy"
+  if (hasModifier(key)) return undefined
+  const name = key.name.toLowerCase()
+  if (name === "return") return "submit"
+  if (name === "escape") return "cancel"
+  return undefined
+}
+
+/** Pure key dispatcher for alert cards with optional copy and single-key bindings. */
+export function resolveAlertKeyAction(
+  key: InfoViewKeyEvent,
+  extraBindings?: Readonly<Record<string, string>>,
+): string | undefined {
+  if (isCopyShortcut(key)) {
+    if (extraBindings === undefined) return undefined
+    if (Object.prototype.hasOwnProperty.call(extraBindings, "alt+c")) return extraBindings["alt+c"]
+    if (Object.prototype.hasOwnProperty.call(extraBindings, "ctrl+shift+c")) return extraBindings["ctrl+shift+c"]
+    if (Object.values(extraBindings).includes("copy")) return "copy"
+    return undefined
+  }
+  if (hasModifier(key)) return undefined
+  const name = key.name.toLowerCase()
+  if (name === "return" || name === "escape") return "ok"
+  if (extraBindings === undefined) return undefined
+  return resolveInfoKeyAction(key, extraBindings)
+}
+
+function renderFooterActionItem(item: DialogFooterActionItem, theme?: DialogCardTheme) {
+  return (
+    <box
+      flexDirection="row"
+      paddingLeft={1}
+      paddingRight={1}
+      flexShrink={0}
+      onMouseUp={item.onTrigger}
+    >
+      <text fg={theme?.textBase}>{item.title}</text>
+      <text fg={theme?.textMuted}>{" " + item.key}</text>
+    </box>
+  )
+}
+
+function renderDialogCardShell(props: {
+  readonly title: string
+  readonly subtitle?: string
+  readonly theme?: DialogCardTheme
+  readonly onClose?: () => void
+  readonly footerActions?: readonly DialogFooterActionItem[]
+  readonly footerHint?: string
+  readonly footerChildren?: JSX.Element
+  readonly children: JSX.Element
+}) {
+  const hasActions = props.footerActions !== undefined && props.footerActions.length > 0
+  const hasHint = props.footerHint !== undefined && props.footerHint !== ""
+  const hasFooterChildren = props.footerChildren !== undefined
+  const hasFooter = hasActions || hasHint || hasFooterChildren
+  const footerContent = hasFooterChildren
+    ? props.footerChildren
+    : hasActions
+      ? props.footerActions!.map((item) => renderFooterActionItem(item, props.theme))
+      : <text fg={props.theme?.textMuted}>{props.footerHint}</text>
+
+  return (
+    <box flexDirection="column" paddingTop={1} gap={1}>
+      <box
+        flexDirection="column"
+        paddingLeft={DIALOG_CARD_INSET}
+        paddingRight={DIALOG_CARD_INSET}
+        gap={1}
+      >
+        <box flexDirection="row" justifyContent="space-between" gap={1}>
+          <text fg={props.theme?.textBase}>{props.title}</text>
+          <text fg={props.theme?.textMuted} flexShrink={0} onMouseUp={props.onClose}>esc</text>
+        </box>
+        {props.subtitle !== undefined ? (
+          <text fg={props.theme?.textMuted} wrapMode="word">{props.subtitle}</text>
+        ) : null}
+        {props.children}
+      </box>
+      {hasFooter ? (
+        <box
+          flexDirection="row"
+          justifyContent="flex-end"
+          flexWrap="wrap"
+          columnGap={2}
+          paddingLeft={DIALOG_CARD_INSET - 1}
+          paddingRight={DIALOG_CARD_INSET - 1}
+          paddingTop={1}
+          paddingBottom={1}
+          backgroundColor={props.theme?.footerBg}
+        >
+          {footerContent}
+        </box>
+      ) : null}
+    </box>
+  )
 }
 
 // Renders custom dialog content as an OpenTUI text element. OpenTUI rejects a
@@ -31,20 +186,23 @@ export function resolveInfoKeyAction<Action extends string>(
 // pass this adapter for the doctor data view.
 export function renderWideContent(content: string) {
   return (
-    <box flexDirection="column" paddingLeft={2} paddingRight={2}>
+    <box flexDirection="column" paddingLeft={DIALOG_CARD_INSET} paddingRight={DIALOG_CARD_INSET}>
       <text>{content}</text>
     </box>
   )
 }
 
-/** Renders a view-only dialog (no Search bar, no selectable list rows) with
- * plain single-key footer shortcuts and `esc` handled by the host modal layer. */
+/** Renders a view-only dialog card (no Search bar, no selectable list rows) with
+ * plain single-key shortcuts and a right-aligned edge-to-edge footer band. */
 export function renderInfoView<Action extends string>(props: {
   readonly title: string
   readonly subtitle?: string
   readonly lines: readonly string[]
   readonly bindings: Readonly<Record<string, Action>>
-  readonly footerHint: string
+  readonly footerHint?: string
+  readonly footerActions?: readonly DialogFooterActionItem[]
+  readonly theme?: DialogCardTheme
+  readonly onClose?: () => void
   readonly onAction: (action: Action) => void
 }) {
   useKeyboard((key) => {
@@ -54,17 +212,249 @@ export function renderInfoView<Action extends string>(props: {
     key.stopPropagation()
     props.onAction(action)
   })
-  return (
-    <box flexDirection="column" paddingLeft={2} paddingRight={2} paddingBottom={1} gap={1}>
-      <box flexDirection="row" justifyContent="space-between">
-        <text>{props.title}</text>
-        <text>esc</text>
-      </box>
-      {props.subtitle !== undefined ? <text>{props.subtitle}</text> : null}
-      <text>{props.lines.join("\n")}</text>
-      <text>{props.footerHint}</text>
-    </box>
-  )
+  return renderDialogCardShell({
+    title: props.title,
+    subtitle: props.subtitle,
+    theme: props.theme,
+    onClose: props.onClose,
+    footerActions: props.footerActions,
+    footerHint: props.footerHint,
+    children: <text fg={props.theme?.textMuted} wrapMode="word">{props.lines.join("\n")}</text>,
+  })
+}
+
+/** Renders an alert dialog card with optional extra footer actions and copy/single-key bindings. */
+export function renderAlertView(props: {
+  readonly title: string
+  readonly message: string
+  readonly okLabel?: string
+  readonly extraActions?: readonly DialogFooterActionItem[]
+  readonly bindings?: Readonly<Record<string, string>>
+  readonly theme?: DialogCardTheme
+  readonly onOk: () => void
+  readonly onExtraAction?: (action: string) => void
+}) {
+  useKeyboard((key) => {
+    const action = resolveAlertKeyAction(key, props.bindings)
+    if (action === undefined) return
+    key.preventDefault()
+    key.stopPropagation()
+    if (action === "ok") {
+      props.onOk()
+      return
+    }
+    props.onExtraAction?.(action)
+  })
+  const footerActions: DialogFooterActionItem[] = [
+    ...(props.extraActions ?? []),
+    { title: props.okLabel ?? "ok", key: "enter", onTrigger: props.onOk },
+  ]
+  return renderDialogCardShell({
+    title: props.title,
+    theme: props.theme,
+    onClose: props.onOk,
+    footerActions,
+    children: <text fg={props.theme?.textMuted} wrapMode="word">{props.message}</text>,
+  })
+}
+
+/** Renders a two-button confirmation dialog card with focus highlighting and keyboard navigation. */
+export function renderConfirmView(props: {
+  readonly title: string
+  readonly message: string
+  readonly confirmLabel?: string
+  readonly cancelLabel?: string
+  readonly defaultFocused?: "confirm" | "cancel"
+  readonly theme?: DialogCardTheme
+  readonly onResult: (confirmed: boolean) => void
+}) {
+  const [focused, setFocused] = createSignal<"confirm" | "cancel">(props.defaultFocused ?? "confirm")
+  useKeyboard((key) => {
+    const result = resolveConfirmKeyAction(key, focused())
+    if (result.nextFocused !== undefined) {
+      key.preventDefault()
+      key.stopPropagation()
+      setFocused(result.nextFocused)
+      return
+    }
+    if (result.action !== undefined) {
+      key.preventDefault()
+      key.stopPropagation()
+      props.onResult(result.action === "confirm")
+    }
+  })
+  const footerChildren = [
+    <box
+      paddingLeft={1}
+      paddingRight={1}
+      flexShrink={0}
+      backgroundColor={focused() === "cancel" ? props.theme?.actionPrimaryBg : undefined}
+      onMouseUp={() => props.onResult(false)}
+    >
+      <text fg={focused() === "cancel" ? props.theme?.actionPrimaryText : props.theme?.textMuted}>
+        {props.cancelLabel ?? "Cancel"}
+      </text>
+    </box>,
+    <box
+      paddingLeft={1}
+      paddingRight={1}
+      flexShrink={0}
+      backgroundColor={focused() === "confirm" ? props.theme?.actionPrimaryBg : undefined}
+      onMouseUp={() => props.onResult(true)}
+    >
+      <text fg={focused() === "confirm" ? props.theme?.actionPrimaryText : props.theme?.textMuted}>
+        {props.confirmLabel ?? "Confirm"}
+      </text>
+    </box>,
+  ]
+  return renderDialogCardShell({
+    title: props.title,
+    theme: props.theme,
+    onClose: () => props.onResult(false),
+    footerChildren,
+    children: <text fg={props.theme?.textMuted} wrapMode="word">{props.message}</text>,
+  })
+}
+
+/** Renders a single-line prompt dialog card with a focused input and submit footer action. */
+export function renderPromptView(props: {
+  readonly title: string
+  readonly description?: string
+  readonly placeholder?: string
+  readonly initialValue?: string
+  readonly theme?: DialogCardTheme
+  readonly onSubmit: (value: string) => void
+  readonly onCancel: () => void
+}) {
+  const [value, setValue] = createSignal(props.initialValue ?? "")
+  const submit = (raw?: string) => {
+    props.onSubmit(raw ?? value())
+  }
+  const handleKey = (key: HandledKeyEvent) => {
+    if (hasModifier(key)) return
+    const name = key.name.toLowerCase()
+    if (name === "escape") {
+      key.preventDefault()
+      key.stopPropagation()
+      props.onCancel()
+      return
+    }
+    if (name === "return") {
+      key.preventDefault()
+      key.stopPropagation()
+      submit()
+    }
+  }
+  useKeyboard((key) => {
+    if (key.defaultPrevented) return
+    handleKey(key)
+  })
+  const children = [
+    ...(props.description !== undefined
+      ? [<text fg={props.theme?.textMuted} wrapMode="word">{props.description}</text>]
+      : []),
+    <input
+      focused={true}
+      placeholder={props.placeholder}
+      value={value()}
+      onInput={(next) => setValue(next)}
+      onSubmit={(next) => {
+        setValue(next)
+        submit(next)
+      }}
+      onKeyDown={handleKey}
+    />,
+  ]
+  return renderDialogCardShell({
+    title: props.title,
+    theme: props.theme,
+    onClose: props.onCancel,
+    footerActions: [{ title: "submit", key: "enter", onTrigger: () => submit() }],
+    children,
+  })
+}
+
+/** Renders the combined sign-in URL and authorization code input card with copy/submit/cancel bindings. */
+export function renderLoginCodeView(props: {
+  readonly title: string
+  readonly intro: string
+  readonly url: string
+  readonly codePrompt?: string
+  readonly placeholder?: string
+  readonly statusMessage?: string
+  readonly copyHint?: string
+  readonly theme?: DialogCardTheme
+  readonly onCopyUrl: () => boolean | void
+  readonly onSubmit: (code: string) => void
+  readonly onCancel: () => void
+}) {
+  const [code, setCode] = createSignal("")
+  const [copyFeedback, setCopyFeedback] = createSignal<string | undefined>(undefined)
+  const triggerCopy = () => {
+    const copied = props.onCopyUrl()
+    if (copied === true) {
+      setCopyFeedback("Copied URL to clipboard.")
+    } else if (copied === false) {
+      setCopyFeedback("Clipboard unavailable; copy the URL manually.")
+    }
+  }
+  const submit = (raw?: string) => {
+    const trimmed = (raw ?? code()).trim()
+    if (trimmed === "") return
+    props.onSubmit(trimmed)
+  }
+  const handleKey = (key: HandledKeyEvent) => {
+    const action = resolveLoginCodeKeyAction(key)
+    if (action === undefined) return
+    key.preventDefault()
+    key.stopPropagation()
+    if (action === "copy") {
+      triggerCopy()
+      return
+    }
+    if (action === "cancel") {
+      props.onCancel()
+      return
+    }
+    submit()
+  }
+  useKeyboard((key) => {
+    if (key.defaultPrevented) return
+    handleKey(key)
+  })
+  const displayedStatus = () => copyFeedback() ?? props.statusMessage
+  const children = [
+    <text fg={props.theme?.textMuted} wrapMode="word">{props.intro}</text>,
+    <text fg={props.theme?.textBase} wrapMode="char">{props.url}</text>,
+    ...(displayedStatus() !== undefined && displayedStatus() !== ""
+      ? [<text fg={props.theme?.textMuted} wrapMode="word">{displayedStatus()}</text>]
+      : []),
+    <text fg={props.theme?.textMuted} wrapMode="word">
+      {props.codePrompt ?? "Paste the authorization code below:"}
+    </text>,
+    <input
+      id="antigravity-login-code"
+      focused={true}
+      placeholder={props.placeholder ?? "Authorization code"}
+      value={code()}
+      onInput={(next) => setCode(next)}
+      onSubmit={(next) => {
+        setCode(next)
+        submit(next)
+      }}
+      onKeyDown={handleKey}
+    />,
+  ]
+  return renderDialogCardShell({
+    title: props.title,
+    theme: props.theme,
+    onClose: props.onCancel,
+    footerActions: [
+      { title: "copy url", key: props.copyHint ?? "alt+c", onTrigger: triggerCopy },
+      { title: "submit", key: "enter", onTrigger: () => submit() },
+    ],
+    children,
+  })
 }
 
 /** Renders the clickable active-account footer badge and optional clickable

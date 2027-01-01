@@ -19,7 +19,7 @@ confirmation before saving in the settings editor.
 | `default_account` | `""` | dashboard | dashboard | verified | 1.6.0 | user | - | Account id used for new or unmapped sessions. Empty string when no accounts are configured; otherwise references a key in accounts. User-config only. |
 | `acp_aux_requests` | `"agy"` | acp-config | spawn | verified | 1.6.0 | both | - | How auxiliary OpenCode requests (title, compaction, generate) are handled: agy routes them through isolated agy ACP sessions; skip fails them locally without spawning agy. |
 | `acp_compaction_strategy` | `"in-place"` | acp-config | turn | verified | 1.6.4 | both | - | Where eligible compaction requests run: in-place reuses the warm loaded primary agy session with three-layer tool-free gating and automatic aux fallback; aux always uses the isolated auxiliary child. Ignored when acp_aux_requests is skip. |
-| `agy_path` | `"agy"` | spawn-flag | spawn | verified | 1.6.0 | both | - | Executable name or path of the agy binary used for all agy subprocesses. |
+| `agy_path` | `"agy"` | spawn-flag | spawn | verified | 1.6.0 | both | - | Executable name in PATH (default: agy) or absolute path to the agy binary used for all agy subprocesses. |
 | `acp_min_version` | `"1.5.22"` | spawn-flag | spawn | verified | 1.5.22 | both | - | Minimum agy protocol version accepted by the presence probe; models are hidden when agy reports an older version. |
 | `acp_sandbox` | `false` | spawn-flag | spawn | verified | 1.6.0 | both | - | Pass --sandbox to agy: run tools in a sandbox with terminal restrictions enabled. |
 | `acp_idle_ms` | `600000` | spawn-flag | spawn | verified | 1.6.0 | both | - | Idle timeout in milliseconds before the ACP transport session is closed. Positive integer. |

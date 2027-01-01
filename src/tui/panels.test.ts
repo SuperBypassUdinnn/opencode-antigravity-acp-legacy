@@ -10,6 +10,7 @@ type MockKeyHandler = (key: {
   meta?: boolean
   option?: boolean
   super?: boolean
+  shift?: boolean
   preventDefault: () => void
   stopPropagation: () => void
 }) => void
@@ -140,6 +141,11 @@ describe("formatQuotaCacheState", () => {
     expect(state.fresh).toBe(true)
     expect(state.ageSeconds).toBe(0)
   })
+
+  it("keeps cache labels within the 54-column medium dialog content width", () => {
+    expect(formatQuotaCacheState(now, now).label.length).toBeLessThanOrEqual(54)
+    expect(formatQuotaCacheState(now - 604_800_000, now).label.length).toBeLessThanOrEqual(54)
+  })
 })
 
 describe("formatResetStamp", () => {
@@ -173,12 +179,12 @@ describe("quotaRows", () => {
     const fixedNow = Date.parse("2026-12-25T16:54:41Z")
     expect(quotaRows(buckets, { timeZone: "UTC", now: fixedNow })).toEqual([
       "Gemini Models",
-      "  1w: 95.00% remaining, resets 28 Dec 06:29 (2d 13h 35m)",
-      "  5h: 100.00% remaining, resets 24 Dec 09:44 (ready)",
+      "  1w: 95.00% left · resets 28 Dec 06:29 (2d 13h 35m)",
+      "  5h: 100.00% left · resets 24 Dec 09:44 (ready)",
       "",
       "Claude and GPT models",
-      "  1w: 50.00% remaining, resets 27 Dec 01:36 (1d 8h 42m)",
-      "  5h: 100.00% remaining, timer not started",
+      "  1w: 50.00% left · resets 27 Dec 01:36 (1d 8h 42m)",
+      "  5h: 100.00% left · timer not started",
     ])
   })
 
@@ -191,7 +197,7 @@ describe("quotaRows", () => {
 
   it("falls back to the bucket label as tier and marks unknown percents", () => {
     expect(quotaRows([{ label: "6-hour", remainingPercent: undefined, resetsAt: undefined }])).toEqual([
-      "  6-hour: unknown remaining, reset time unknown",
+      "  6-hour: unknown remaining · reset time unknown",
     ])
   })
 
@@ -203,15 +209,27 @@ describe("quotaRows", () => {
         { label: "5h", window: "5h", remainingPercent: 80 },
       ]),
     ).toEqual([
-      "  5h: 100.00% remaining, timer not started",
-      "  5h: 80.00% remaining, reset time unknown",
-      "  5h: 80.00% remaining, reset time unknown",
+      "  5h: 100.00% left · timer not started",
+      "  5h: 80.00% left · reset time unknown",
+      "  5h: 80.00% left · reset time unknown",
     ])
   })
 
   it("handles empty and unloaded states", () => {
     expect(quotaRows([])).toEqual(["No quota buckets reported by agy usage."])
     expect(quotaRows(undefined)).toEqual(["Quota has not been loaded yet."])
+  })
+
+  it("keeps every quota row within the 54-column medium dialog content width", () => {
+    const fixedNow = Date.parse("2026-09-20T16:54:41Z")
+    const rows = quotaRows(
+      [
+        { label: "Weekly", group: "Gemini Models", window: "weekly", remainingPercent: 100, resetsAt: "2026-09-28T06:29:41Z" },
+        { label: "Weekly", group: "Claude and GPT models", window: "weekly", remainingPercent: 50, resetsAt: "2026-09-27T01:36:41Z" },
+      ],
+      { timeZone: "UTC", now: fixedNow },
+    )
+    expect(Math.max(...rows.map((row) => row.length))).toBeLessThanOrEqual(54)
   })
 })
 
@@ -319,7 +337,7 @@ describe("dashboardMenuOptions", () => {
     expect(options[0]?.description).toContain("default: system (plugin)")
     expect(options[0]?.description).not.toContain("/tmp/work-home")
     expect(options[0]?.description).not.toContain("/real/home")
-    expect(options[0]?.description).toContain("login: signed in")
+    expect(options[0]?.description).not.toContain("login")
     for (const area of DASHBOARD_AREAS) {
       if (area.id === "status") continue
       const option = options.find((entry) => entry.value === area.id)
@@ -348,7 +366,7 @@ describe("statusDescription", () => {
     expect(result.toLowerCase()).toContain("no account")
   })
 
-  it("reports session account, global default, login state, and bench when present", () => {
+  it("reports session account, global default, and bench when present", () => {
     const result = statusDescription({
       available: true,
       accountCount: 2,
@@ -361,7 +379,7 @@ describe("statusDescription", () => {
     expect(result).toContain("default: system (plugin)")
     expect(result).not.toContain("/tmp/work-home")
     expect(result).not.toContain("/real/home")
-    expect(result).toContain("login: signed in")
+    expect(result).not.toContain("login")
     expect(result).toContain("bench: verification_required: waiting for identity verification")
   })
 
@@ -375,7 +393,7 @@ describe("statusDescription", () => {
     expect(result).toContain("session: 550e8400 (plugin)")
     expect(result).toContain("default: 550e8400 (plugin)")
     expect(result).not.toContain("/tmp/a-home")
-    expect(result).toContain("login: not signed in")
+    expect(result).not.toContain("login")
     expect(result).not.toContain("bench")
   })
 })
@@ -386,7 +404,7 @@ describe("formatDoctorReport", () => {
       {
         agy: { path: "/usr/bin/agy", reachable: true, version: "1.6.0" },
         acp: { available: true, capabilities: ["tools", "forms"] },
-        activeProfile: { id: "work", home: "/tmp/work-home", ownership: "plugin" },
+        activeProfile: { id: "work", home: "/tmp/work-home", ownership: "plugin", accountEmail: "alice@example.com" },
         benches: [{ profileID: "work", record: { kind: "license_required", message: "license rejected", appealUrl: "https://example.com/appeal", recordedAt: new Date(now).toISOString() } }],
         config: {
           usable: true,
@@ -430,7 +448,7 @@ describe("formatDoctorReport", () => {
     expect(output).toContain("agy: /usr/bin/agy")
     expect(output).toContain("reachable")
     expect(output).toContain("ACP: available (tools, forms)")
-    expect(output).toContain("Active account: work (plugin)")
+    expect(output).toContain("Active account: alice@example.com (plugin)")
     expect(output).not.toContain("/tmp/work-home")
     expect(output).toContain("Bench on work: license_required")
     expect(output).toContain("https://example.com/appeal")
@@ -443,6 +461,35 @@ describe("formatDoctorReport", () => {
     expect(output).toContain("https://example.com/incident")
     expect(output).toContain("copy-only")
     expect(output).toContain("Tool exposure: disabled")
+  })
+
+  it("falls back to the short account ID when no active account email is attached", () => {
+    const output = formatDoctorReport({
+      agy: { path: "agy", reachable: true },
+      acp: { available: true, capabilities: [] },
+      activeProfile: { id: "work", home: "/tmp/work-home", ownership: "plugin" },
+      benches: [],
+      config: { usable: true, diagnostics: [], ignoredKeys: [], provenance: {} },
+      deid: {
+        integration: false,
+        mode: "partial",
+        active: false,
+        vaultDetected: false,
+        vaultReadable: false,
+        hooks: [],
+        diagnostics: [],
+        strict: { denyRulesArmed: false, mediaListSource: "off", mediaExtensionCount: 0, inboundScan: "off" },
+      },
+      migrationBackups: [],
+      legacyArtifacts: [],
+      compaction: { configured: "opencode-managed", bounds: { percentMin: 50, percentMax: 95, tokenFloor: 131072 } },
+      toolParts: { mode: "narration", narration: "summary" },
+      expose: { enabled: false, allowlist: [], bridgeInjected: false, capabilities: [] },
+      staleSessionMappings: [],
+      renameWarnings: [],
+      incidents: [],
+    })
+    expect(output).toContain("Active account: work (plugin)")
   })
 
   it("states staleness even when no timestamp is provided", () => {
@@ -528,6 +575,92 @@ describe("paginateDoctorReport", () => {
   })
 })
 
+type DialogAction =
+  | { kind: "close" }
+  | { kind: "cancel" }
+  | { kind: "confirm" }
+  | { kind: "input"; value: string }
+  | { kind: "click"; label: string }
+  | { kind: "run"; fn: () => void }
+  | { kind: "key"; key: string; ctrl?: boolean; meta?: boolean; option?: boolean; super?: boolean; shift?: boolean }
+
+type DialogStep = DialogAction | { kind: "sequence"; actions: DialogAction[] }
+
+interface MockDialogNode {
+  type?: unknown
+  props?: Record<string, unknown> & { children?: unknown }
+}
+
+function collectDialogNodes(
+  value: unknown,
+  predicate: (node: MockDialogNode) => boolean,
+  out: MockDialogNode[] = [],
+): MockDialogNode[] {
+  if (Array.isArray(value)) {
+    for (const item of value) collectDialogNodes(item, predicate, out)
+    return out
+  }
+  if (value !== null && typeof value === "object" && "props" in value) {
+    const node = value as MockDialogNode
+    if (predicate(node)) out.push(node)
+    collectDialogNodes(node.props?.children, predicate, out)
+  }
+  return out
+}
+
+function dialogNodeText(node: MockDialogNode | undefined): string {
+  if (node === undefined) return ""
+  const children = node.props?.children
+  if (typeof children === "string" || typeof children === "number") return String(children)
+  if (Array.isArray(children)) {
+    return children
+      .map((child) =>
+        child !== null && typeof child === "object"
+          ? dialogNodeText(child as MockDialogNode)
+          : String(child ?? ""),
+      )
+      .join("")
+  }
+  return ""
+}
+
+function pressMockKey(
+  name: string,
+  modifiers: { ctrl?: boolean; meta?: boolean; option?: boolean; super?: boolean; shift?: boolean } = {},
+): void {
+  const handler = mockKeyboardHandlers.at(-1)
+  if (handler === undefined) throw new Error(`no keyboard handler registered for key ${name}`)
+  handler({
+    name,
+    ctrl: modifiers.ctrl,
+    meta: modifiers.meta,
+    option: modifiers.option,
+    super: modifiers.super,
+    shift: modifiers.shift,
+    preventDefault: vi.fn(),
+    stopPropagation: vi.fn(),
+  })
+}
+
+function clickDialogLabel(root: unknown, label: string): void {
+  const boxes = collectDialogNodes(root, (node) => node.type === "box" && typeof node.props?.onMouseUp === "function")
+  const box = boxes.find((candidate) =>
+    collectDialogNodes(candidate, (node) => node.type === "text").some((node) => dialogNodeText(node) === label),
+  )
+  if (box === undefined) throw new Error(`dialog action not found: ${label}`)
+  ;(box.props?.onMouseUp as () => void)()
+}
+
+function submitDialogInput(root: unknown, value: string): void {
+  const input = collectDialogNodes(root, (node) => node.type === "input")[0]
+  if (input === undefined) throw new Error("dialog input not found")
+  const onInput = input.props?.onInput as ((next: string) => void) | undefined
+  if (typeof onInput === "function") onInput(value)
+  const onSubmit = input.props?.onSubmit as ((next: string) => void) | undefined
+  if (typeof onSubmit !== "function") throw new Error("dialog input has no onSubmit")
+  onSubmit(value)
+}
+
 function makePanelHarness(overrides: {
   rpc?: Partial<Record<keyof RpcClient<typeof AntigravityDashboardRpc>, ReturnType<typeof vi.fn>>>
   currentSessionID?: string
@@ -556,9 +689,42 @@ function makePanelHarness(overrides: {
     doctor: vi.fn(),
     ...overrides.rpc,
   }
+  const dialogSteps: DialogStep[] = []
+  const dialogSnapshots: string[] = []
   const ui = {
     dialog: {
-      show: vi.fn((_render: () => unknown, onClose?: () => void) => { onClose?.() }),
+      show: vi.fn((render: () => unknown, onClose?: () => void) => {
+        queueMicrotask(() => {
+          mockKeyboardHandlers.length = 0
+          const node = render()
+          dialogSnapshots.push(JSON.stringify(node))
+          const step = dialogSteps.shift() ?? { kind: "close" }
+          const actions = step.kind === "sequence" ? step.actions : [step]
+          for (const action of actions) {
+            if (action.kind === "close" || action.kind === "cancel") {
+              onClose?.()
+              return
+            }
+            if (action.kind === "confirm") {
+              pressMockKey("y")
+              continue
+            }
+            if (action.kind === "key") {
+              pressMockKey(action.key, action)
+              continue
+            }
+            if (action.kind === "run") {
+              action.fn()
+              continue
+            }
+            if (action.kind === "input") {
+              submitDialogInput(node, action.value)
+              continue
+            }
+            clickDialogLabel(node, action.label)
+          }
+        })
+      }),
       set: vi.fn(),
       clear: vi.fn(),
       select: vi.fn(),
@@ -574,6 +740,8 @@ function makePanelHarness(overrides: {
     set: vi.fn((id: string | undefined) => { pending = id }),
   }
   const onStateChanged = vi.fn()
+  const openUrl = vi.fn((_url: string) => true)
+  const copyText = vi.fn((_text: string) => true)
   const ctx: DashboardContext = {
     rpc: rpc as unknown as RpcClient<typeof AntigravityDashboardRpc>,
     ui: ui as unknown as DashboardContext["ui"],
@@ -583,8 +751,10 @@ function makePanelHarness(overrides: {
     pendingProfile,
     onStateChanged,
     onQuotaUpdated: overrides.onQuotaUpdated,
+    openUrl,
+    copyText,
   }
-  return { ctx, rpc, ui, pendingProfile, onStateChanged }
+  return { ctx, rpc, ui, pendingProfile, onStateChanged, dialogSteps, dialogSnapshots, openUrl, copyText }
 }
 
 function makeAccount(
@@ -610,8 +780,8 @@ function makeAccount(
 }
 
 describe("showAddAccount (staging login flow)", () => {
-  it("calls accountAddStart -> prompts code -> calls accountAddComplete and shows added toast", async () => {
-    const { ctx, rpc, ui, onStateChanged } = makePanelHarness({
+  it("calls accountAddStart -> renders combined login card -> calls accountAddComplete and shows added toast", async () => {
+    const { ctx, rpc, ui, onStateChanged, dialogSteps, dialogSnapshots, openUrl } = makePanelHarness({
       rpc: {
         accountAddStart: vi.fn().mockResolvedValueOnce({
           ok: true,
@@ -628,14 +798,15 @@ describe("showAddAccount (staging login flow)", () => {
         }),
       },
     })
-    ui.dialog.prompt.mockResolvedValueOnce("auth-code-1")
+    dialogSteps.push({ kind: "input", value: "auth-code-1" })
 
     await showAddAccount(ctx)
 
     expect(rpc.accountAddStart).toHaveBeenCalledWith({})
-    expect(ui.dialog.alert).toHaveBeenCalledWith(expect.objectContaining({
-      message: expect.stringContaining("https://accounts.google.com/o/oauth2/auth?add=1"),
-    }))
+    expect(openUrl).toHaveBeenCalledWith("https://accounts.google.com/o/oauth2/auth?add=1")
+    expect(dialogSnapshots[0]).toContain("https://accounts.google.com/o/oauth2/auth?add=1")
+    expect(dialogSnapshots[0]).toContain("copy url")
+    expect(ui.dialog.set).toHaveBeenCalledWith({ size: "large", centered: true })
     expect(rpc.accountAddComplete).toHaveBeenCalledWith({ pendingID: "stage-1", code: "auth-code-1" })
     expect(onStateChanged).toHaveBeenCalledTimes(1)
     expect(ui.toast.show).toHaveBeenCalledWith(expect.objectContaining({
@@ -645,8 +816,41 @@ describe("showAddAccount (staging login flow)", () => {
     }))
   })
 
+  it("supports alt+c and ctrl+shift+c URL copy shortcuts on the login card", async () => {
+    const { ctx, rpc, dialogSteps, copyText } = makePanelHarness({
+      rpc: {
+        accountAddStart: vi.fn().mockResolvedValueOnce({
+          ok: true,
+          pendingID: "stage-copy",
+          url: "https://accounts.google.com/o/oauth2/auth?copy=1",
+          message: "open url",
+        }),
+        accountAddComplete: vi.fn().mockResolvedValueOnce({
+          ok: true,
+          accountID: UUID_A,
+          action: "added",
+          accountEmail: "alice@example.com",
+        }),
+      },
+    })
+    dialogSteps.push({
+      kind: "sequence",
+      actions: [
+        { kind: "key", key: "c", meta: true },
+        { kind: "key", key: "c", ctrl: true, shift: true },
+        { kind: "input", value: "auth-code-copy" },
+      ],
+    })
+
+    await showAddAccount(ctx)
+
+    expect(copyText).toHaveBeenNthCalledWith(1, "https://accounts.google.com/o/oauth2/auth?copy=1")
+    expect(copyText).toHaveBeenNthCalledWith(2, "https://accounts.google.com/o/oauth2/auth?copy=1")
+    expect(rpc.accountAddComplete).toHaveBeenCalledWith({ pendingID: "stage-copy", code: "auth-code-copy" })
+  })
+
   it("distinguishes duplicate account refresh toast from newly added account", async () => {
-    const { ctx, rpc, ui, onStateChanged } = makePanelHarness({
+    const { ctx, rpc, ui, onStateChanged, dialogSteps } = makePanelHarness({
       rpc: {
         accountAddStart: vi.fn().mockResolvedValueOnce({
           ok: true,
@@ -663,7 +867,7 @@ describe("showAddAccount (staging login flow)", () => {
         }),
       },
     })
-    ui.dialog.prompt.mockResolvedValueOnce("auth-code-2")
+    dialogSteps.push({ kind: "input", value: "auth-code-2" })
 
     await showAddAccount(ctx)
 
@@ -676,7 +880,7 @@ describe("showAddAccount (staging login flow)", () => {
   })
 
   it("falls back to short UUID label when email is missing on add completion", async () => {
-    const { ctx, rpc, ui } = makePanelHarness({
+    const { ctx, rpc, ui, dialogSteps } = makePanelHarness({
       rpc: {
         accountAddStart: vi.fn().mockResolvedValueOnce({
           ok: true,
@@ -692,7 +896,7 @@ describe("showAddAccount (staging login flow)", () => {
         }),
       },
     })
-    ui.dialog.prompt.mockResolvedValueOnce("auth-code-3")
+    dialogSteps.push({ kind: "input", value: "auth-code-3" })
 
     await showAddAccount(ctx)
 
@@ -703,7 +907,7 @@ describe("showAddAccount (staging login flow)", () => {
   })
 
   it("surfaces failure alert without calling accountAddComplete when start fails or returns no URL", async () => {
-    const { ctx, rpc, ui, onStateChanged } = makePanelHarness({
+    const { ctx, rpc, ui, onStateChanged, dialogSnapshots } = makePanelHarness({
       rpc: {
         accountAddStart: vi.fn().mockResolvedValueOnce({
           ok: false,
@@ -716,14 +920,13 @@ describe("showAddAccount (staging login flow)", () => {
 
     expect(rpc.accountAddComplete).not.toHaveBeenCalled()
     expect(onStateChanged).not.toHaveBeenCalled()
-    expect(ui.dialog.alert).toHaveBeenCalledWith(expect.objectContaining({
-      title: "Add account failed",
-      message: expect.stringContaining("failed to capture sign-in URL"),
-    }))
+    expect(ui.dialog.alert).not.toHaveBeenCalled()
+    expect(dialogSnapshots[0]).toContain("Add account failed")
+    expect(dialogSnapshots[0]).toContain("failed to capture sign-in URL")
   })
 
-  it("calls accountAddCancel when the authorization code prompt is cancelled or empty", async () => {
-    const { ctx, rpc, ui } = makePanelHarness({
+  it("calls accountAddCancel when the login card is cancelled", async () => {
+    const { ctx, rpc, dialogSteps, openUrl } = makePanelHarness({
       rpc: {
         accountAddStart: vi.fn()
           .mockResolvedValueOnce({
@@ -741,19 +944,60 @@ describe("showAddAccount (staging login flow)", () => {
         accountAddCancel: vi.fn().mockResolvedValue({ ok: true }),
       },
     })
-    ui.dialog.prompt.mockResolvedValueOnce(undefined).mockResolvedValueOnce("")
+    dialogSteps.push(
+      { kind: "key", key: "escape" },
+      { kind: "key", key: "escape" },
+    )
 
     expect(await showAddAccount(ctx)).toBeUndefined()
     expect(await showAddAccount(ctx)).toBeUndefined()
+    expect(openUrl).toHaveBeenCalledTimes(2)
     expect(rpc.accountAddCancel).toHaveBeenNthCalledWith(1, { pendingID: "stage-cancel-1" })
     expect(rpc.accountAddCancel).toHaveBeenNthCalledWith(2, { pendingID: "stage-cancel-2" })
     expect(rpc.accountAddComplete).not.toHaveBeenCalled()
   })
+
+  it("renders a verification card with the server URL and supports copy on complete failure", async () => {
+    const { ctx, rpc, ui, dialogSteps, dialogSnapshots, openUrl, copyText } = makePanelHarness({
+      rpc: {
+        accountAddStart: vi.fn().mockResolvedValueOnce({
+          ok: true,
+          pendingID: "stage-verify",
+          url: "https://accounts.google.com/o/oauth2/auth?verify=1",
+          message: "open url",
+        }),
+        accountAddComplete: vi.fn().mockResolvedValueOnce({
+          ok: false,
+          errorKind: "tos_disabled",
+          message: "appeal required",
+          verificationUrl: "https://example.com/appeal",
+        }),
+      },
+    })
+    dialogSteps.push(
+      { kind: "input", value: "auth-code-verify" },
+      { kind: "key", key: "c", meta: true },
+      { kind: "close" },
+    )
+
+    await showAddAccount(ctx)
+
+    expect(openUrl).toHaveBeenNthCalledWith(1, "https://accounts.google.com/o/oauth2/auth?verify=1")
+    expect(openUrl).toHaveBeenNthCalledWith(2, "https://example.com/appeal")
+    expect(dialogSnapshots[1]).toContain("Account appeal required")
+    expect(dialogSnapshots[1]).toContain("https://example.com/appeal")
+    expect(copyText).toHaveBeenCalledWith("https://example.com/appeal")
+    expect(ui.toast.show).toHaveBeenCalledWith(expect.objectContaining({
+      title: "Copied URL",
+      variant: "info",
+    }))
+    expect(rpc.accountAddComplete).toHaveBeenCalledTimes(1)
+  })
 })
 
 describe("showReauth (single-stage + overwrite)", () => {
-  it("runs single-stage re-auth and notifies state change on success", async () => {
-    const { ctx, rpc, ui, onStateChanged } = makePanelHarness({
+  it("runs single-stage re-auth through the combined login card and notifies state change on success", async () => {
+    const { ctx, rpc, ui, onStateChanged, dialogSteps, dialogSnapshots, openUrl } = makePanelHarness({
       rpc: {
         accountReauthStart: vi.fn().mockResolvedValueOnce({
           ok: true,
@@ -767,11 +1011,13 @@ describe("showReauth (single-stage + overwrite)", () => {
         }),
       },
     })
-    ui.dialog.prompt.mockResolvedValueOnce("auth-code")
+    dialogSteps.push({ kind: "input", value: "auth-code" })
 
     await showReauth(ctx, "work")
 
     expect(rpc.accountReauthStart).toHaveBeenCalledWith({ accountID: "work" })
+    expect(openUrl).toHaveBeenCalledWith("https://accounts.google.com/o/oauth2/auth?x=1")
+    expect(dialogSnapshots[0]).toContain("Re-auth account work")
     expect(rpc.accountReauthComplete).toHaveBeenCalledWith({ accountID: "work", code: "auth-code" })
     expect(ui.dialog.confirm).not.toHaveBeenCalled()
     expect(onStateChanged).toHaveBeenCalledTimes(1)
@@ -779,7 +1025,7 @@ describe("showReauth (single-stage + overwrite)", () => {
   })
 
   it("asks confirmation before overwriting an already-signed-in account and retries with force: true", async () => {
-    const { ctx, rpc, ui, onStateChanged } = makePanelHarness({
+    const { ctx, rpc, ui, onStateChanged, dialogSteps, dialogSnapshots } = makePanelHarness({
       rpc: {
         accountReauthStart: vi.fn()
           .mockResolvedValueOnce({
@@ -796,15 +1042,17 @@ describe("showReauth (single-stage + overwrite)", () => {
         accountReauthComplete: vi.fn().mockResolvedValueOnce({
           ok: true,
           message: "signed in",
+          replacementEmail: "replacement@example.com",
           accountEmail: "replacement@example.com",
         }),
       },
     })
-    ui.dialog.confirm.mockResolvedValueOnce(true)
-    ui.dialog.prompt.mockResolvedValueOnce("overwrite-code")
+    dialogSteps.push({ kind: "confirm" }, { kind: "input", value: "overwrite-code" })
 
     await showReauth(ctx, "work")
 
+    expect(dialogSnapshots[0]).toContain("Overwrite credentials for work?")
+    expect(dialogSnapshots[0]).toContain("already signed in as old@example.com")
     expect(rpc.accountReauthStart).toHaveBeenNthCalledWith(1, { accountID: "work" })
     expect(rpc.accountReauthStart).toHaveBeenNthCalledWith(2, { accountID: "work", force: true })
     expect(rpc.accountReauthComplete).toHaveBeenCalledWith({ accountID: "work", code: "overwrite-code" })
@@ -812,6 +1060,43 @@ describe("showReauth (single-stage + overwrite)", () => {
     const lastToast = ui.toast.show.mock.calls.at(-1)?.[0] as { message?: string; variant?: string }
     expect(lastToast.variant).toBe("success")
     expect(lastToast.message).toContain("replacement@example.com")
+  })
+
+  it("omits duplicate accountEmail in the overwrite confirmation and renders verification card on failure", async () => {
+    const { ctx, rpc, dialogSteps, dialogSnapshots, openUrl } = makePanelHarness({
+      rpc: {
+        accountReauthStart: vi.fn()
+          .mockResolvedValueOnce({
+            ok: true,
+            message: "already signed in",
+            alreadySignedIn: true,
+            accountEmail: "work@example.com",
+          })
+          .mockResolvedValueOnce({
+            ok: true,
+            message: "ready",
+            url: "https://accounts.google.com/o/oauth2/auth?license=1",
+          }),
+        accountReauthComplete: vi.fn().mockResolvedValueOnce({
+          ok: false,
+          errorKind: "license_required",
+          message: "license required",
+          verificationUrl: "https://example.com/license",
+        }),
+      },
+    })
+    dialogSteps.push(
+      { kind: "confirm" },
+      { kind: "input", value: "license-code" },
+      { kind: "close" },
+    )
+
+    await showReauth(ctx, "work@example.com", "work@example.com")
+
+    expect(dialogSnapshots[0]).not.toContain("as work@example.com")
+    expect(dialogSnapshots[2]).toContain("Account license required")
+    expect(dialogSnapshots[2]).toContain("https://example.com/license")
+    expect(openUrl).toHaveBeenLastCalledWith("https://example.com/license")
   })
 })
 
@@ -922,7 +1207,7 @@ describe("showAccounts (Accounts UI, no Create/Rename, zero-account empty state,
   })
 
   it("shows toast naming newDefaultEmail when deleting the default account", async () => {
-    const { ctx, rpc, ui, onStateChanged } = makePanelHarness({
+    const { ctx, rpc, ui, onStateChanged, dialogSteps, dialogSnapshots } = makePanelHarness({
       rpc: {
         accounts: vi.fn().mockResolvedValue({
           accounts: [
@@ -943,7 +1228,7 @@ describe("showAccounts (Accounts UI, no Create/Rename, zero-account empty state,
       .mockResolvedValueOnce(UUID_A)
       .mockResolvedValueOnce("delete")
       .mockResolvedValueOnce(undefined)
-    ui.dialog.confirm.mockResolvedValueOnce(true).mockResolvedValueOnce(true)
+    dialogSteps.push({ kind: "confirm" }, { kind: "confirm" })
 
     await showAccounts(ctx)
 
@@ -952,13 +1237,15 @@ describe("showAccounts (Accounts UI, no Create/Rename, zero-account empty state,
     const toast = ui.toast.show.mock.calls.at(-1)?.[0] as { message?: string; variant?: string }
     expect(toast.variant).toBe("success")
     expect(toast.message).toContain("second@example.com")
+    expect(dialogSnapshots[0]).toContain("Delete account")
+    expect(dialogSnapshots[0]).toContain("Remove first@example.com from the configuration?")
     // Raw home path is allowed in the second delete confirmation dialog.
-    const secondConfirm = ui.dialog.confirm.mock.calls[1]?.[0] as { message?: string }
-    expect(secondConfirm.message).toContain(`/tmp/${UUID_A}-home`)
+    expect(dialogSnapshots[1]).toContain("Delete account home")
+    expect(dialogSnapshots[1]).toContain(`/tmp/${UUID_A}-home`)
   })
 
   it("falls back to short ID when newDefaultEmail is absent after deleting default", async () => {
-    const { ctx, rpc, ui } = makePanelHarness({
+    const { ctx, rpc, ui, dialogSteps } = makePanelHarness({
       rpc: {
         accounts: vi.fn().mockResolvedValue({
           accounts: [
@@ -978,7 +1265,7 @@ describe("showAccounts (Accounts UI, no Create/Rename, zero-account empty state,
       .mockResolvedValueOnce(UUID_A)
       .mockResolvedValueOnce("delete")
       .mockResolvedValueOnce(undefined)
-    ui.dialog.confirm.mockResolvedValueOnce(true)
+    dialogSteps.push({ kind: "confirm" })
 
     await showAccounts(ctx)
 
@@ -988,7 +1275,7 @@ describe("showAccounts (Accounts UI, no Create/Rename, zero-account empty state,
   })
 
   it("notifies onStateChanged({ accountCount: 0 }) immediately when deleting the last account", async () => {
-    const { ctx, rpc, ui, onStateChanged } = makePanelHarness({
+    const { ctx, rpc, ui, onStateChanged, dialogSteps } = makePanelHarness({
       rpc: {
         accounts: vi.fn().mockResolvedValue({
           accounts: [makeAccount(UUID_A, { currentDefault: true, ownership: "plugin" })],
@@ -1004,7 +1291,7 @@ describe("showAccounts (Accounts UI, no Create/Rename, zero-account empty state,
       .mockResolvedValueOnce(UUID_A)
       .mockResolvedValueOnce("delete")
       .mockResolvedValueOnce(undefined)
-    ui.dialog.confirm.mockResolvedValueOnce(true).mockResolvedValueOnce(false)
+    dialogSteps.push({ kind: "confirm" }, { kind: "cancel" })
 
     await showAccounts(ctx)
 
@@ -1043,7 +1330,7 @@ describe("showAccounts (Accounts UI, no Create/Rename, zero-account empty state,
   })
 
   it("refuses queuing a benched account on Home with stored message and appeal URL", async () => {
-    const { ctx, rpc, ui, pendingProfile, onStateChanged } = makePanelHarness({
+    const { ctx, rpc, ui, pendingProfile, onStateChanged, dialogSnapshots } = makePanelHarness({
       currentSessionID: undefined,
       rpc: {
         accounts: vi.fn().mockResolvedValue({
@@ -1067,18 +1354,16 @@ describe("showAccounts (Accounts UI, no Create/Rename, zero-account empty state,
     expect(rpc.accountSelect).not.toHaveBeenCalled()
     expect(pendingProfile.set).not.toHaveBeenCalled()
     expect(onStateChanged).not.toHaveBeenCalled()
-    const alert = ui.dialog.alert.mock.calls[0]?.[0] as { title?: string; message?: string }
-    expect(alert.title).toBe("Account selection refused")
-    expect(alert.message).toContain("tos_disabled")
-    expect(alert.message).toContain("account suspended")
-    expect(alert.message).toContain("https://example.com/tos-appeal")
+    expect(dialogSnapshots[0]).toContain("Account selection refused")
+    expect(dialogSnapshots[0]).toContain("tos_disabled")
+    expect(dialogSnapshots[0]).toContain("account suspended")
+    expect(dialogSnapshots[0]).toContain("https://example.com/tos-appeal")
   })
 })
 
 describe("showStatus (view-only dialog, zero-account empty state, r/x/esc)", () => {
   it("displays explicit empty state instructing user to select Add account... when accountCount is 0", async () => {
-    mockKeyboardHandlers.length = 0
-    const { ctx, rpc, ui } = makePanelHarness({
+    const { ctx, rpc, ui, dialogSnapshots } = makePanelHarness({
       currentSessionID: "sess-1",
       rpc: {
         status: vi.fn().mockResolvedValueOnce({
@@ -1086,65 +1371,52 @@ describe("showStatus (view-only dialog, zero-account empty state, r/x/esc)", () 
         }),
       },
     })
-    let rendered = ""
-    ui.dialog.show.mockImplementationOnce((render: () => unknown, onClose?: () => void) => {
-      rendered = JSON.stringify(render())
-      onClose?.()
-    })
 
     await showStatus(ctx)
 
     expect(rpc.status).toHaveBeenCalledWith({ sessionID: "sess-1" })
-    expect(rendered).toContain("No Antigravity accounts configured")
-    expect(rendered).toContain("Add account...")
-    expect(rendered).not.toContain("x retry after review")
+    expect(dialogSnapshots[0]).toContain("No Antigravity accounts configured")
+    expect(dialogSnapshots[0]).toContain("Add account...")
+    expect(dialogSnapshots[0]).not.toContain("retry after review")
+    expect(dialogSnapshots[0]).not.toContain("esc close")
+    expect(ui.dialog.set).toHaveBeenCalledWith({ size: "medium", centered: true })
   })
 
-  it("displays accountEmail and refreshes on r with force: true without opening dialog.select", async () => {
-    mockKeyboardHandlers.length = 0
-    const { ctx, rpc, ui } = makePanelHarness({
+  it("displays accountEmail on the account label and refreshes on r with force: true without opening dialog.select", async () => {
+    const { ctx, rpc, ui, dialogSteps, dialogSnapshots } = makePanelHarness({
       currentSessionID: "sess-1",
       rpc: {
         status: vi.fn()
           .mockResolvedValueOnce({
             accountCount: 1,
-            defaultAccount: makeAccount("system", { currentDefault: true }),
+            defaultAccount: makeAccount("system", { currentDefault: true, accountEmail: "me@example.com" }),
             login: { signedIn: true, message: "signed in", accountEmail: "me@example.com" },
           })
           .mockResolvedValueOnce({
             accountCount: 1,
-            defaultAccount: makeAccount("system", { currentDefault: true }),
+            defaultAccount: makeAccount("system", { currentDefault: true, accountEmail: "fresh@example.com" }),
             login: { signedIn: true, message: "signed in (fresh)", accountEmail: "fresh@example.com" },
           }),
       },
     })
-
-    const renderedTexts: string[] = []
-    ui.dialog.show
-      .mockImplementationOnce((render: () => unknown) => {
-        mockKeyboardHandlers.length = 0
-        renderedTexts.push(JSON.stringify(render()))
-        mockKeyboardHandlers[0]!({ name: "r", preventDefault: vi.fn(), stopPropagation: vi.fn() })
-      })
-      .mockImplementationOnce((render: () => unknown, onClose?: () => void) => {
-        renderedTexts.push(JSON.stringify(render()))
-        onClose?.()
-      })
+    dialogSteps.push({ kind: "key", key: "r" })
 
     await showStatus(ctx)
 
     expect(ui.dialog.select).not.toHaveBeenCalled()
-    expect(ui.dialog.set).toHaveBeenCalledWith({ size: "medium", centered: false })
-    expect(renderedTexts[0]).toContain("me@example.com")
-    expect(renderedTexts[0]).toContain("r refresh   esc close")
-    expect(renderedTexts[1]).toContain("fresh@example.com")
+    expect(ui.dialog.set).toHaveBeenCalledWith({ size: "medium", centered: true })
+    expect(dialogSnapshots[0]).toContain("Global default: me@example.com (plugin)")
+    expect(dialogSnapshots[0]).not.toContain("Login:")
+    expect(dialogSnapshots[0]).not.toContain("login:")
+    expect(dialogSnapshots[0]).toContain("refresh")
+    expect(dialogSnapshots[0]).not.toContain("esc close")
+    expect(dialogSnapshots[1]).toContain("Global default: fresh@example.com (plugin)")
     expect(rpc.status).toHaveBeenNthCalledWith(1, { sessionID: "sess-1" })
     expect(rpc.status).toHaveBeenNthCalledWith(2, { sessionID: "sess-1", force: true })
   })
 
   it("offers Retry after review via x when benched and notifies state change", async () => {
-    mockKeyboardHandlers.length = 0
-    const { ctx, rpc, ui, onStateChanged } = makePanelHarness({
+    const { ctx, rpc, onStateChanged, dialogSteps, dialogSnapshots } = makePanelHarness({
       currentSessionID: "sess-1",
       rpc: {
         status: vi.fn()
@@ -1164,28 +1436,22 @@ describe("showStatus (view-only dialog, zero-account empty state, r/x/esc)", () 
         accountRetryAfterReview: vi.fn().mockResolvedValueOnce({ ok: true }),
       },
     })
-    ui.dialog.show
-      .mockImplementationOnce((render: () => unknown) => {
-        mockKeyboardHandlers.length = 0
-        expect(JSON.stringify(render())).toContain("x retry after review")
-        mockKeyboardHandlers[0]!({ name: "x", preventDefault: vi.fn(), stopPropagation: vi.fn() })
-      })
-      .mockImplementationOnce((render: () => unknown, onClose?: () => void) => {
-        expect(JSON.stringify(render())).not.toContain("x retry after review")
-        onClose?.()
-      })
-    ui.dialog.confirm.mockResolvedValueOnce(true)
+    dialogSteps.push({ kind: "key", key: "x" }, { kind: "confirm" })
 
     await showStatus(ctx)
 
+    expect(dialogSnapshots[0]).toContain("retry after review")
+    expect(dialogSnapshots[0]).toContain("x")
+    expect(dialogSnapshots[1]).toContain("Retry after review")
+    expect(dialogSnapshots[1]).toContain("session account work")
+    expect(dialogSnapshots[2]).not.toContain("retry after review")
     expect(rpc.accountRetryAfterReview).toHaveBeenCalledWith({ accountID: "work" })
     expect(onStateChanged).toHaveBeenCalledTimes(1)
     expect(rpc.status).toHaveBeenNthCalledWith(2, { sessionID: "sess-1", force: true })
   })
 
   it("offers Retry after review via x when only defaultAccount is returned and benched", async () => {
-    mockKeyboardHandlers.length = 0
-    const { ctx, rpc, ui, onStateChanged } = makePanelHarness({
+    const { ctx, rpc, ui, onStateChanged, dialogSteps, dialogSnapshots } = makePanelHarness({
       currentSessionID: "sess-1",
       rpc: {
         status: vi.fn()
@@ -1203,23 +1469,14 @@ describe("showStatus (view-only dialog, zero-account empty state, r/x/esc)", () 
         accountRetryAfterReview: vi.fn().mockResolvedValueOnce({ ok: true }),
       },
     })
-    ui.dialog.show
-      .mockImplementationOnce((render: () => unknown) => {
-        mockKeyboardHandlers.length = 0
-        expect(JSON.stringify(render())).toContain("x retry after review")
-        mockKeyboardHandlers[0]!({ name: "x", preventDefault: vi.fn(), stopPropagation: vi.fn() })
-      })
-      .mockImplementationOnce((render: () => unknown, onClose?: () => void) => {
-        expect(JSON.stringify(render())).not.toContain("x retry after review")
-        onClose?.()
-      })
-    ui.dialog.confirm.mockResolvedValueOnce(true)
+    dialogSteps.push({ kind: "key", key: "x" }, { kind: "confirm" })
 
     await showStatus(ctx)
 
-    expect(ui.dialog.confirm).toHaveBeenCalledWith(expect.objectContaining({
-      message: expect.stringContaining("default account system"),
-    }))
+    expect(dialogSnapshots[0]).toContain("retry after review")
+    expect(dialogSnapshots[1]).toContain("default account system")
+    expect(dialogSnapshots[2]).not.toContain("retry after review")
+    expect(ui.dialog.confirm).not.toHaveBeenCalled()
     expect(rpc.accountRetryAfterReview).toHaveBeenCalledWith({ accountID: "system" })
     expect(onStateChanged).toHaveBeenCalledTimes(1)
     expect(rpc.status).toHaveBeenNthCalledWith(2, { sessionID: "sess-1", force: true })
@@ -1228,8 +1485,7 @@ describe("showStatus (view-only dialog, zero-account empty state, r/x/esc)", () 
 
 describe("showQuota (view-only dialog with r/s/esc)", () => {
   it("renders view-only quota via dialog.show and refreshes on r without opening dialog.select", async () => {
-    mockKeyboardHandlers.length = 0
-    const { ctx, rpc, ui } = makePanelHarness({
+    const { ctx, rpc, ui, dialogSteps, dialogSnapshots } = makePanelHarness({
       currentSessionID: "sess-1",
       now: () => now,
       rpc: {
@@ -1253,34 +1509,24 @@ describe("showQuota (view-only dialog with r/s/esc)", () => {
           }),
       },
     })
-
-    const renderedTexts: string[] = []
-    ui.dialog.show
-      .mockImplementationOnce((render: () => unknown) => {
-        mockKeyboardHandlers.length = 0
-        renderedTexts.push(JSON.stringify(render()))
-        mockKeyboardHandlers[0]!({ name: "r", preventDefault: vi.fn(), stopPropagation: vi.fn() })
-      })
-      .mockImplementationOnce((render: () => unknown, onClose?: () => void) => {
-        renderedTexts.push(JSON.stringify(render()))
-        onClose?.()
-      })
+    dialogSteps.push({ kind: "key", key: "r" })
 
     await showQuota(ctx)
 
     expect(ui.dialog.select).not.toHaveBeenCalled()
     expect(ui.dialog.clear).toHaveBeenCalledTimes(1)
-    expect(ui.dialog.set).toHaveBeenCalledWith({ size: "medium", centered: false })
-    expect(renderedTexts[0]).toContain("80.00%")
-    expect(renderedTexts[0]).toContain("r refresh   s switch account   esc close")
-    expect(renderedTexts[1]).toContain("75.00%")
+    expect(ui.dialog.set).toHaveBeenCalledWith({ size: "medium", centered: true })
+    expect(dialogSnapshots[0]).toContain("80.00% left")
+    expect(dialogSnapshots[0]).toContain("refresh")
+    expect(dialogSnapshots[0]).toContain("switch account")
+    expect(dialogSnapshots[0]).not.toContain("esc close")
+    expect(dialogSnapshots[1]).toContain("75.00%")
     expect(rpc.quotaGet).toHaveBeenNthCalledWith(1, { accountID: "system", force: false })
     expect(rpc.quotaGet).toHaveBeenNthCalledWith(2, { accountID: "system", force: true })
   })
 
   it("switches account on s key without calling accountSelect", async () => {
-    mockKeyboardHandlers.length = 0
-    const { ctx, rpc, ui } = makePanelHarness({
+    const { ctx, rpc, ui, dialogSteps, dialogSnapshots } = makePanelHarness({
       currentSessionID: "sess-1",
       now: () => now,
       rpc: {
@@ -1297,29 +1543,20 @@ describe("showQuota (view-only dialog with r/s/esc)", () => {
           .mockResolvedValueOnce({ ok: true, accountID: "work", buckets: [{ label: "5h", window: "5h", remainingPercent: 99 }], fetchedAt: now + 1_000 }),
       },
     })
-    ui.dialog.show
-      .mockImplementationOnce((render: () => unknown) => {
-        mockKeyboardHandlers.length = 0
-        render()
-        mockKeyboardHandlers[0]!({ name: "s", preventDefault: vi.fn(), stopPropagation: vi.fn() })
-      })
-      .mockImplementationOnce((render: () => unknown, onClose?: () => void) => {
-        expect(JSON.stringify(render())).toContain("99.00%")
-        onClose?.()
-      })
+    dialogSteps.push({ kind: "key", key: "s" })
     ui.dialog.select.mockResolvedValueOnce("work")
 
     await showQuota(ctx)
 
     expect(rpc.accountSelect).not.toHaveBeenCalled()
+    expect(dialogSnapshots[1]).toContain("99.00%")
     expect(rpc.quotaGet).toHaveBeenNthCalledWith(1, { accountID: "system", force: false })
     expect(rpc.quotaGet).toHaveBeenNthCalledWith(2, { accountID: "work", force: false })
   })
 
   it("emits onQuotaUpdated with accountID snapshots on ok responses and skips failures", async () => {
-    mockKeyboardHandlers.length = 0
     const onQuotaUpdated = vi.fn()
-    const { ctx, ui } = makePanelHarness({
+    const { ctx, dialogSteps } = makePanelHarness({
       currentSessionID: "sess-1",
       now: () => now,
       onQuotaUpdated,
@@ -1345,16 +1582,7 @@ describe("showQuota (view-only dialog with r/s/esc)", () => {
           }),
       },
     })
-    ui.dialog.show
-      .mockImplementationOnce((render: () => unknown) => {
-        mockKeyboardHandlers.length = 0
-        render()
-        mockKeyboardHandlers[0]!({ name: "r", preventDefault: vi.fn(), stopPropagation: vi.fn() })
-      })
-      .mockImplementationOnce((render: () => unknown, onClose?: () => void) => {
-        render()
-        onClose?.()
-      })
+    dialogSteps.push({ kind: "key", key: "r" })
 
     await showQuota(ctx)
 
@@ -1367,7 +1595,7 @@ describe("showQuota (view-only dialog with r/s/esc)", () => {
   })
 
   it("alerts empty state without calling quotaGet when accountCount is 0", async () => {
-    const { ctx, rpc, ui } = makePanelHarness({
+    const { ctx, rpc, ui, dialogSnapshots } = makePanelHarness({
       currentSessionID: "sess-1",
       rpc: {
         status: vi.fn().mockResolvedValueOnce({ accountCount: 0 }),
@@ -1377,10 +1605,9 @@ describe("showQuota (view-only dialog with r/s/esc)", () => {
     await showQuota(ctx)
 
     expect(rpc.quotaGet).not.toHaveBeenCalled()
-    expect(ui.dialog.alert).toHaveBeenCalledWith(expect.objectContaining({
-      title: "Quota",
-      message: expect.stringContaining("Add account..."),
-    }))
+    expect(ui.dialog.alert).not.toHaveBeenCalled()
+    expect(dialogSnapshots[0]).toContain("Quota")
+    expect(dialogSnapshots[0]).toContain("Add account...")
   })
 })
 
@@ -1413,7 +1640,7 @@ describe("showQuickAccountPicker", () => {
   })
 
   it("shows Add account... instead of Create profile... and clears pending account", async () => {
-    const { ctx, rpc, ui, pendingProfile, onStateChanged } = makePanelHarness({
+    const { ctx, rpc, ui, pendingProfile, onStateChanged, dialogSnapshots } = makePanelHarness({
       currentSessionID: undefined,
       pendingAccountID: "work",
       rpc: {
@@ -1430,9 +1657,8 @@ describe("showQuickAccountPicker", () => {
     ui.dialog.select.mockResolvedValueOnce("bad")
     await showQuickAccountPicker(ctx)
     expect(pendingProfile.set).not.toHaveBeenCalled()
-    expect(ui.dialog.alert).toHaveBeenCalledWith(expect.objectContaining({
-      title: "Account selection refused",
-    }))
+    expect(ui.dialog.alert).not.toHaveBeenCalled()
+    expect(dialogSnapshots[0]).toContain("Account selection refused")
 
     ui.dialog.select.mockImplementationOnce(async (opts: { options: Array<{ title: string; value: string }> }) => {
       expect(opts.options.some((o) => o.title === "Clear pending account")).toBe(true)
@@ -1553,9 +1779,7 @@ describe("showSettings (nested ESC + typed editors + multiline prompts)", () => 
       actions?: Array<{ bind: string; title: string; selection?: string }>
     }
     expect(listCall.options.map((o) => o.value)).toEqual([boolSetting.key])
-    expect(listCall.actions?.map((a) => ({ bind: a.bind, title: a.title, selection: a.selection }))).toEqual([
-      { bind: "escape", title: "Close", selection: "none" },
-    ])
+    expect(listCall.actions ?? []).toEqual([])
     const editorCall = ui.dialog.select.mock.calls[1]?.[0] as {
       current?: string
       options: Array<{ title: string; value: string }>
@@ -1619,7 +1843,7 @@ describe("showSettings (nested ESC + typed editors + multiline prompts)", () => 
       defaultValue: [],
       applies: "turn",
     })
-    const { ctx, rpc, ui } = makePanelHarness({
+    const { ctx, rpc, ui, dialogSteps, dialogSnapshots } = makePanelHarness({
       rpc: {
         settingsList: vi.fn().mockResolvedValue({
           settings: [arrSetting],
@@ -1636,9 +1860,10 @@ describe("showSettings (nested ESC + typed editors + multiline prompts)", () => 
       .mockResolvedValueOnce(arrSetting.key)
       .mockResolvedValueOnce(arrSetting.key)
       .mockResolvedValueOnce(undefined)
-    ui.dialog.prompt
-      .mockResolvedValueOnce('["alpha", "beta"]')
-      .mockResolvedValueOnce("one, two,  three ")
+    dialogSteps.push(
+      { kind: "input", value: '["alpha", "beta"]' },
+      { kind: "input", value: "one, two,  three " },
+    )
 
     await showSettings(ctx)
 
@@ -1650,9 +1875,11 @@ describe("showSettings (nested ESC + typed editors + multiline prompts)", () => 
       updates: { [arrSetting.key]: ["one", "two", "three"] },
       confirmRisky: false,
     })
-    const promptCall = ui.dialog.prompt.mock.calls[0]?.[0] as { description?: string }
-    expect(promptCall.description).not.toContain("provenance")
-    expect(promptCall.description).not.toContain("/tmp/cfg")
+    expect(ui.dialog.prompt).not.toHaveBeenCalled()
+    expect(dialogSnapshots[0]).toContain("Default: []")
+    expect(dialogSnapshots[0]).toContain('Enter a JSON array (e.g. [\\"a\\",\\"b\\"]) or comma-separated values.')
+    expect(dialogSnapshots[0]).not.toContain("provenance")
+    expect(dialogSnapshots[0]).not.toContain("/tmp/cfg")
   })
 
   it("confirms risky saves, writes nothing on cancel, and reports restart pending for spawn-time keys", async () => {
@@ -1665,7 +1892,7 @@ describe("showSettings (nested ESC + typed editors + multiline prompts)", () => 
       risk: "risky",
       reason: "Automatic tool approval removes per-turn consent",
     })
-    const { ctx, rpc, ui, onStateChanged } = makePanelHarness({
+    const { ctx, rpc, ui, onStateChanged, dialogSteps, dialogSnapshots } = makePanelHarness({
       rpc: {
         settingsList: vi.fn().mockResolvedValue({
           settings: [riskySetting],
@@ -1688,12 +1915,16 @@ describe("showSettings (nested ESC + typed editors + multiline prompts)", () => 
       .mockResolvedValueOnce("acp_auto_approve")
       .mockResolvedValueOnce("true")
       .mockResolvedValueOnce(undefined)
-    ui.dialog.confirm.mockResolvedValueOnce(false).mockResolvedValueOnce(true)
+    dialogSteps.push({ kind: "cancel" }, { kind: "confirm" })
 
     await showSettings(ctx)
 
-    const confirmCall = ui.dialog.confirm.mock.calls[0]?.[0] as { message?: string }
-    expect(confirmCall.message).toContain("automatically approves every tool call")
+    expect(dialogSnapshots[0]).toContain("Confirm risky change to acp_auto_approve")
+    expect(dialogSnapshots[0]).toContain("automatically approves every tool call")
+    expect(dialogSnapshots[2]).toContain("Spawn-time setting pending")
+    expect(dialogSnapshots[2]).toContain("stays pending")
+    expect(ui.dialog.confirm).not.toHaveBeenCalled()
+    expect(ui.dialog.alert).not.toHaveBeenCalled()
     expect(rpc.settingsSave).toHaveBeenCalledTimes(1)
     expect(rpc.settingsSave).toHaveBeenCalledWith({
       updates: { acp_auto_approve: true },
@@ -1704,16 +1935,12 @@ describe("showSettings (nested ESC + typed editors + multiline prompts)", () => 
       title: "Save cancelled",
       variant: "info",
     }))
-    expect(ui.dialog.alert).toHaveBeenCalledWith(expect.objectContaining({
-      title: "Spawn-time setting pending",
-      message: expect.stringContaining("stays pending"),
-    }))
   })
 
   it("rejects invalid number and invalid JSON string-array inputs without saving", async () => {
     const numSetting = view({ key: "acp_idle_ms", valueType: "number", effective: 600000 })
     const arrSetting = view({ key: "acp_mcp_include", valueType: "string-array", effective: [] })
-    const { ctx, rpc, ui } = makePanelHarness({
+    const { ctx, rpc, ui, dialogSteps, dialogSnapshots } = makePanelHarness({
       rpc: {
         settingsList: vi.fn().mockResolvedValue({
           settings: [numSetting, arrSetting],
@@ -1728,15 +1955,101 @@ describe("showSettings (nested ESC + typed editors + multiline prompts)", () => 
       .mockResolvedValueOnce("acp_idle_ms")
       .mockResolvedValueOnce(arrSetting.key)
       .mockResolvedValueOnce(undefined)
-    ui.dialog.prompt
-      .mockResolvedValueOnce("not-a-number")
-      .mockResolvedValueOnce('["ok", 42]')
+    dialogSteps.push(
+      { kind: "input", value: "not-a-number" },
+      { kind: "close" },
+      { kind: "input", value: '["ok", 42]' },
+      { kind: "close" },
+    )
 
     await showSettings(ctx)
 
     expect(rpc.settingsSave).not.toHaveBeenCalled()
-    expect(ui.dialog.alert).toHaveBeenCalledWith(expect.objectContaining({ title: "Invalid number" }))
-    expect(ui.dialog.alert).toHaveBeenCalledWith(expect.objectContaining({ title: "Invalid string list" }))
+    expect(ui.dialog.alert).not.toHaveBeenCalled()
+    expect(dialogSnapshots.some((rendered) => rendered.includes("Invalid number"))).toBe(true)
+    expect(dialogSnapshots.some((rendered) => rendered.includes("Invalid string list"))).toBe(true)
+  })
+
+  it("hides advanced keys under Advanced settings... and edits them in the submenu", async () => {
+    const normalSetting = view({ key: "acp_sandbox", valueType: "boolean", effective: true })
+    const advancedSetting = view({
+      key: "acp_tool_narration",
+      valueType: "enum",
+      enumValues: ["summary", "full", "off"],
+      effective: "summary",
+      defaultValue: "summary",
+      applies: "turn",
+    })
+    const { ctx, rpc, ui } = makePanelHarness({
+      rpc: {
+        settingsList: vi.fn().mockResolvedValue({
+          settings: [normalSetting, advancedSetting],
+          diagnostics: [],
+          ignoredKeys: [],
+        }),
+        settingsSave: vi.fn().mockResolvedValueOnce({
+          ok: true,
+          value: { path: "/tmp/cfg/antigravity.json", removedKeys: [], preservedUnknownKeys: [] },
+          config: {},
+        }),
+      },
+    })
+
+    ui.dialog.select
+      .mockResolvedValueOnce("__advanced_settings__")
+      .mockResolvedValueOnce("acp_tool_narration")
+      .mockResolvedValueOnce("full")
+      .mockResolvedValueOnce(undefined)
+      .mockResolvedValueOnce(undefined)
+
+    await showSettings(ctx)
+
+    const mainList = ui.dialog.select.mock.calls[0]?.[0] as {
+      title: string
+      options: Array<{ title: string; value: string }>
+    }
+    expect(mainList.title).toBe("Settings")
+    expect(mainList.options.map((option) => option.value)).toEqual([normalSetting.key, "__advanced_settings__"])
+    expect(mainList.options.find((option) => option.value === "__advanced_settings__")?.title).toBe("Advanced settings...")
+    const advancedList = ui.dialog.select.mock.calls[1]?.[0] as {
+      title: string
+      options: Array<{ value: string }>
+    }
+    expect(advancedList.title).toBe("Advanced settings")
+    expect(advancedList.options.map((option) => option.value)).toEqual(["acp_tool_narration"])
+    expect(rpc.settingsSave).toHaveBeenCalledWith({
+      updates: { acp_tool_narration: "full" },
+      confirmRisky: false,
+    })
+  })
+
+  it("shows PATH or absolute-path guidance in the agy_path prompt", async () => {
+    const agySetting = view({
+      key: "agy_path",
+      valueType: "string",
+      effective: "agy",
+      defaultValue: "agy",
+      applies: "spawn",
+    })
+    const { ctx, ui, dialogSnapshots } = makePanelHarness({
+      rpc: {
+        settingsList: vi.fn().mockResolvedValue({
+          settings: [agySetting],
+          diagnostics: [],
+          ignoredKeys: [],
+        }),
+        settingsSave: vi.fn(),
+      },
+    })
+
+    ui.dialog.select
+      .mockResolvedValueOnce("agy_path")
+      .mockResolvedValueOnce(undefined)
+
+    await showSettings(ctx)
+
+    expect(ui.dialog.prompt).not.toHaveBeenCalled()
+    expect(dialogSnapshots[0]).toContain("Enter an executable name in PATH (e.g. agy) or an absolute path.")
   })
 })
 
@@ -1793,7 +2106,7 @@ describe("restored regression suites (panels)", () => {
   })
 
   it("showReauth aborts on cancel when account is already signed in", async () => {
-    const { ctx, rpc, ui, onStateChanged } = makePanelHarness({
+    const { ctx, rpc, ui, onStateChanged, dialogSteps, dialogSnapshots } = makePanelHarness({
       rpc: {
         accountReauthStart: vi.fn().mockResolvedValueOnce({
           ok: true,
@@ -1803,18 +2116,19 @@ describe("restored regression suites (panels)", () => {
         }),
       },
     })
-    ui.dialog.confirm.mockResolvedValueOnce(false)
+    dialogSteps.push({ kind: "cancel" })
 
     await showReauth(ctx, "work")
 
-    expect(ui.dialog.confirm).toHaveBeenCalledTimes(1)
+    expect(ui.dialog.confirm).not.toHaveBeenCalled()
+    expect(dialogSnapshots[0]).toContain("Overwrite credentials for work?")
     expect(rpc.accountReauthStart).toHaveBeenCalledTimes(1)
     expect(rpc.accountReauthComplete).not.toHaveBeenCalled()
     expect(onStateChanged).not.toHaveBeenCalled()
   })
 
   it("clears a matching pending account when that account is deleted", async () => {
-    const { ctx, rpc, ui, pendingProfile, onStateChanged } = makePanelHarness({
+    const { ctx, rpc, ui, pendingProfile, onStateChanged, dialogSteps } = makePanelHarness({
       currentSessionID: undefined,
       pendingAccountID: "work",
       rpc: {
@@ -1828,7 +2142,7 @@ describe("restored regression suites (panels)", () => {
       .mockResolvedValueOnce("work")
       .mockResolvedValueOnce("delete")
       .mockResolvedValueOnce(undefined)
-    ui.dialog.confirm.mockResolvedValueOnce(true)
+    dialogSteps.push({ kind: "confirm" })
 
     await showAccounts(ctx)
 
@@ -1867,7 +2181,7 @@ describe("restored regression suites (panels)", () => {
       legacyArtifacts: Array.from({ length: 18 }, (_, i) => `${prefix}-artifact-${i + 1}`),
     })
     let tick = now
-    const { ctx, rpc, ui } = makePanelHarness({
+    const { ctx, rpc, ui, dialogSteps, dialogSnapshots } = makePanelHarness({
       now: () => tick,
       rpc: {
         doctor: vi.fn()
@@ -1875,39 +2189,31 @@ describe("restored regression suites (panels)", () => {
           .mockResolvedValueOnce(longReport("v2")),
       },
     })
-    const renders: string[] = []
-    ui.dialog.show
-      .mockImplementationOnce((render: () => unknown) => {
-        mockKeyboardHandlers.length = 0
-        renders.push(JSON.stringify(render()))
-        mockKeyboardHandlers[0]!({ name: "n", preventDefault: vi.fn(), stopPropagation: vi.fn() })
-      })
-      .mockImplementationOnce((render: () => unknown) => {
-        mockKeyboardHandlers.length = 0
-        renders.push(JSON.stringify(render()))
-        mockKeyboardHandlers[0]!({ name: "p", preventDefault: vi.fn(), stopPropagation: vi.fn() })
-      })
-      .mockImplementationOnce((render: () => unknown) => {
-        mockKeyboardHandlers.length = 0
-        renders.push(JSON.stringify(render()))
-        tick = now + 5_000
-        mockKeyboardHandlers[0]!({ name: "r", preventDefault: vi.fn(), stopPropagation: vi.fn() })
-      })
-      .mockImplementationOnce((render: () => unknown, onClose?: () => void) => {
-        renders.push(JSON.stringify(render()))
-        onClose?.()
-      })
+
+    dialogSteps.push(
+      { kind: "key", key: "n" },
+      { kind: "key", key: "p" },
+      {
+        kind: "sequence",
+        actions: [
+          { kind: "run", fn: () => { tick = now + 5_000 } },
+          { kind: "key", key: "r" },
+        ],
+      },
+    )
 
     await showDoctor(ctx)
 
     expect(rpc.doctor).toHaveBeenCalledTimes(2)
     expect(ui.dialog.select).not.toHaveBeenCalled()
-    expect(renders[0]).toContain("Doctor (1/3)")
-    expect(renders[0]).toContain("r refresh   n next   esc close")
-    expect(renders[1]).toContain("Doctor (2/3)")
-    expect(renders[1]).toContain("p prev")
-    expect(renders[2]).toContain("Doctor (1/3)")
-    expect(renders[3]).toContain("v2-artifact-1")
-    expect(renders[3]).toContain(new Date(now + 5_000).toISOString())
+    expect(dialogSnapshots[0]).toContain("Doctor (1/3)")
+    expect(dialogSnapshots[0]).toContain("refresh")
+    expect(dialogSnapshots[0]).toContain("next")
+    expect(dialogSnapshots[0]).not.toContain("esc close")
+    expect(dialogSnapshots[1]).toContain("Doctor (2/3)")
+    expect(dialogSnapshots[1]).toContain("prev")
+    expect(dialogSnapshots[2]).toContain("Doctor (1/3)")
+    expect(dialogSnapshots[3]).toContain("v2-artifact-1")
+    expect(dialogSnapshots[3]).toContain(new Date(now + 5_000).toISOString())
   })
 })

@@ -1,26 +1,29 @@
 // Purpose: Dashboard panel helpers and action flows for the /antigravity TUI that run pure logic over an injected context and call v3 dashboard RPC methods only.
-// Data & Logic Flow: each panel action (status, accounts, add account, re-auth, quick picker, quota, settings, doctor, migrate) reads rpc/ui/location from the context, invokes AntigravityDashboardRpc v3 methods, and renders results through host dialogs and toasts.
-// Key Components: DashboardContext, FooterQuotaBucket, FooterQuotaSnapshot, DashboardArea, DASHBOARD_AREAS, formatAccountShortID, showDashboard, showStatus, showAccounts, showAddAccount, showQuickAccountPicker, showReauth, showQuota, showSettings, showDoctor, showMigrate, quotaRows, formatSettingProvenance, formatSettingPromptDescription, paginateDoctorReport
+// Data & Logic Flow: each panel action (status, accounts, add account, re-auth, quick picker, quota, settings, advanced settings, doctor, migrate) reads rpc/ui/location/dialogTheme/desktop helpers from the context, invokes AntigravityDashboardRpc v3 methods, and renders results through centered custom dialog cards (with native fallbacks) and toasts.
+// Key Components: DashboardContext, FooterQuotaBucket, FooterQuotaSnapshot, DashboardArea, DASHBOARD_AREAS, ADVANCED_SETTING_KEYS, formatAccountShortID, showDashboard, showStatus, showAccounts, showAddAccount, showQuickAccountPicker, showReauth, showQuota, showSettings, showDoctor, showMigrate, quotaRows, formatSettingProvenance, formatSettingPromptDescription, paginateDoctorReport
 
 /**
  * Dashboard panel helpers and action flows for the `/antigravity` TUI (Config v3).
  *
  * Everything here is pure over an injected context `{ rpc; ui; location;
- * currentSessionID?; now?; pendingProfile?; onStateChanged?; onQuotaUpdated? }`: host dialogs
- * and toasts plus the text view adapter in `./view`, no web UI, no client-side
- * credential or token storage.
+ * currentSessionID?; now?; pendingProfile?; onStateChanged?; onQuotaUpdated?;
+ * dialogTheme?; openUrl?; copyText? }`: host dialogs and toasts plus the custom
+ * card views in `./view` and desktop helpers in `./desktop-helpers`, no web UI,
+ * no client-side credential or token storage.
  * Every panel action calls dashboard RPC methods only and never imports native
  * account modules.
  */
 
 import type { AntigravityDashboardRpc } from "../plugin/dashboard-rpc"
 import type { RpcClient } from "@opencode/client"
-import type { UI } from "@opencode/plugin/tui/context"
+import type { DialogOptions, DialogSelectOptions, UI } from "@opencode/plugin/tui/context"
 import type { ConfigDiagnostic, LoadedConfig } from "../plugin/config/loader"
 import type { DoctorReport } from "../plugin/doctor"
 import type { BackupInfo } from "../plugin/config/writer"
 import type { SettingView } from "../plugin/settings-service"
 import { pickCompatibleFallbackModel } from "../plugin/profiles/model-catalog"
+import { copyTextToClipboard, openUrlInBrowser } from "./desktop-helpers"
+import type { DialogCardTheme, DialogFooterActionItem } from "./view"
 
 export type DashboardArea = "status" | "accounts" | "quota" | "settings" | "doctor" | "migrate"
 
@@ -68,18 +71,32 @@ export interface DashboardContext {
   }
   onStateChanged?: (info?: { readonly accountCount?: number }) => void
   onQuotaUpdated?: (snapshot: FooterQuotaSnapshot) => void
+  dialogTheme?: DialogCardTheme
+  openUrl?: (url: string) => boolean
+  copyText?: (text: string) => boolean
 }
 
 const ACP_PROVIDER_ID = "antigravity-acp"
 const QUOTA_CACHE_TTL_MS = 60_000
 const CLEAR_PENDING_VALUE = "__clear_pending__"
 const ADD_ACCOUNT_VALUE = "__add_account__"
+const ADVANCED_SETTINGS_VALUE = "__advanced_settings__"
 const UNSET_SENTINEL = "__unset__"
 const ACCOUNT_ADD_BIND = "ctrl+g"
 const ACCOUNT_CLEAR_PENDING_BIND = "ctrl+y"
-const DIALOG_CLOSE_BIND = "escape"
 const UUIDV4_ID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
 const NO_ACCOUNT_EMPTY_MESSAGE = "No Antigravity accounts configured. Select Add account... to sign in."
+
+/** Rarely edited settings grouped under the `Advanced settings...` submenu. */
+const ADVANCED_SETTING_KEYS: ReadonlySet<string> = new Set([
+  "acp_min_version",
+  "acp_tool_narration",
+  "acp_mcp_scope",
+  "acp_gemini_dir",
+  "acp_native_subagent_allowlist",
+  "acp_native_shell_allowlist",
+  "acp_revert_max_forks_per_process",
+])
 
 type AccountEntry = Awaited<ReturnType<DashboardContext["rpc"]["accounts"]>>["accounts"][number]
 
@@ -99,9 +116,10 @@ export function formatQuotaCacheState(fetchedAt: number, now: number): { fresh: 
   const ageMs = now - fetchedAt
   const ageSeconds = Math.max(0, Math.floor(ageMs / 1_000))
   const fresh = ageMs < QUOTA_CACHE_TTL_MS
+  const ttlSeconds = QUOTA_CACHE_TTL_MS / 1_000
   const label = fresh
-    ? `quota cache fresh (${ageSeconds} second(s) old, valid for ${QUOTA_CACHE_TTL_MS / 1_000} seconds)`
-    : `quota cache stale (${ageSeconds} second(s) old, older than the ${QUOTA_CACHE_TTL_MS / 1_000}-second cache); refresh manually`
+    ? `quota cache fresh · ${ageSeconds}s old (${ttlSeconds}s TTL)`
+    : `quota cache stale · ${ageSeconds}s old (${ttlSeconds}s TTL, press r)`
   return { fresh, ageSeconds, label }
 }
 
@@ -160,14 +178,15 @@ export function quotaRows(
       lastGroup = bucket.group
     }
     const tier = bucket.window === "weekly" ? "1w" : bucket.window === "5h" ? "5h" : bucket.label
-    const remaining = bucket.remainingPercent === undefined ? "unknown" : `${bucket.remainingPercent.toFixed(2)}%`
+    const remaining =
+      bucket.remainingPercent === undefined ? "unknown remaining" : `${bucket.remainingPercent.toFixed(2)}% left`
     const missingReset = bucket.resetsAt === undefined || bucket.resetsAt === ""
     const reset = missingReset
       ? bucket.remainingPercent === 100
         ? "timer not started"
         : "reset time unknown"
       : `${formatResetStamp(bucket.resetsAt, opts)}${opts.now !== undefined ? formatResetCountdown(bucket.resetsAt, opts.now) : ""}`
-    rows.push(`  ${tier}: ${remaining} remaining, ${reset}`)
+    rows.push(`  ${tier}: ${remaining} · ${reset}`)
   }
   return rows
 }
@@ -222,6 +241,9 @@ export function formatSettingPromptDescription(view: SettingView): string {
     `Default: ${formatSettingValue(view.defaultValue)}`,
     `Current: ${formatSettingValue(view.effective)}`,
   ]
+  if (view.key === "agy_path") {
+    lines.push("Enter an executable name in PATH (e.g. agy) or an absolute path.")
+  }
   if (view.valueType === "string-array") {
     lines.push('Enter a JSON array (e.g. ["a","b"]) or comma-separated values.')
   }
@@ -280,18 +302,343 @@ interface WideContentDialog<Content> {
   set(options: Parameters<UI["dialog"]["set"]>[0]): void
 }
 
-async function alertFailure(ui: DashboardContext["ui"], title: string, error: unknown): Promise<void> {
-  await ui.dialog.alert({ title, message: String(error ?? "an unexpected error occurred") })
+type DialogSize = NonNullable<DialogOptions["size"]>
+
+function applyDialogOptions(dialog: Pick<UI["dialog"], "set">, options: DialogOptions): void {
+  if (typeof dialog.set !== "function") return
+  try {
+    dialog.set(options)
+  } catch (error) {
+    // Host mocks or older hosts may reject set() on certain dialog kinds.
+    void error
+  }
+}
+
+function openSelectDialog<Value>(
+  dialog: DashboardContext["ui"]["dialog"],
+  options: DialogSelectOptions<Value>,
+  size: DialogSize = "medium",
+): Promise<Value | undefined> {
+  const pending = dialog.select(options)
+  applyDialogOptions(dialog, { size, centered: true })
+  return pending
+}
+
+function hasCustomDialog(ui: DashboardContext["ui"]): boolean {
+  return typeof ui.dialog.show === "function" && typeof ui.dialog.set === "function"
+}
+
+async function showCustomDialog<Result, Content = unknown>(
+  dialog: WideContentDialog<Content> & { clear(): void },
+  render: (finish: (result: Result) => void) => Content,
+  onCloseResult: Result,
+  options: { size?: DialogSize; centered?: boolean } = {},
+): Promise<Result> {
+  const { size = "medium", centered = true } = options
+  let closed = false
+  let settled = false
+  let resolveResult!: (result: Result) => void
+  const wait = new Promise<Result>((resolve) => {
+    resolveResult = resolve
+  })
+  const done = (result: Result): void => {
+    if (settled) return
+    settled = true
+    resolveResult(result)
+  }
+  dialog.show(
+    () =>
+      render((result) => {
+        done(result)
+        dialog.clear()
+      }),
+    () => {
+      closed = true
+      done(onCloseResult)
+    },
+  )
+  if (!closed) {
+    applyDialogOptions(dialog, { size, centered })
+  }
+  return wait
+}
+
+interface CardAlertOptions {
+  readonly title: string
+  readonly message: string
+  readonly okLabel?: string
+  readonly extraActions?: readonly DialogFooterActionItem[]
+  readonly bindings?: Readonly<Record<string, string>>
+  readonly onExtraAction?: (action: string) => void
+  readonly size?: DialogSize
+}
+
+async function showCardAlert(ctx: DashboardContext, opts: CardAlertOptions): Promise<string> {
+  const { ui } = ctx
+  const size = opts.size ?? "medium"
+  if (!hasCustomDialog(ui)) {
+    const pending = ui.dialog.alert({ title: opts.title, message: opts.message })
+    applyDialogOptions(ui.dialog, { size, centered: true })
+    await pending
+    return "ok"
+  }
+  const { renderAlertView } = await import("./view")
+  return showCustomDialog<string>(
+    ui.dialog,
+    (finish) =>
+      renderAlertView({
+        title: opts.title,
+        message: opts.message,
+        okLabel: opts.okLabel,
+        extraActions: opts.extraActions,
+        bindings: opts.bindings,
+        theme: ctx.dialogTheme,
+        onOk: () => finish("ok"),
+        onExtraAction: (action) => {
+          opts.onExtraAction?.(action)
+          finish(action)
+        },
+      }),
+    "close",
+    { size, centered: true },
+  )
+}
+
+interface CardConfirmOptions {
+  readonly title: string
+  readonly message: string
+  readonly confirmLabel?: string
+  readonly cancelLabel?: string
+  readonly defaultFocused?: "confirm" | "cancel"
+  readonly size?: DialogSize
+}
+
+async function showCardConfirm(ctx: DashboardContext, opts: CardConfirmOptions): Promise<boolean> {
+  const { ui } = ctx
+  const size = opts.size ?? "medium"
+  if (!hasCustomDialog(ui)) {
+    const pending = ui.dialog.confirm({
+      title: opts.title,
+      message: opts.message,
+      label: {
+        confirm: opts.confirmLabel ?? "Confirm",
+        cancel: opts.cancelLabel ?? "Cancel",
+      },
+    })
+    applyDialogOptions(ui.dialog, { size, centered: true })
+    return (await pending) === true
+  }
+  const { renderConfirmView } = await import("./view")
+  return showCustomDialog<boolean>(
+    ui.dialog,
+    (finish) =>
+      renderConfirmView({
+        title: opts.title,
+        message: opts.message,
+        confirmLabel: opts.confirmLabel,
+        cancelLabel: opts.cancelLabel,
+        defaultFocused: opts.defaultFocused,
+        theme: ctx.dialogTheme,
+        onResult: (confirmed) => finish(confirmed),
+      }),
+    false,
+    { size, centered: true },
+  )
+}
+
+interface CardPromptOptions {
+  readonly title: string
+  readonly description?: string
+  readonly placeholder?: string
+  readonly value?: string
+  readonly size?: DialogSize
+}
+
+async function showCardPrompt(
+  ctx: DashboardContext,
+  opts: CardPromptOptions,
+): Promise<string | undefined> {
+  const { ui } = ctx
+  const size = opts.size ?? "medium"
+  if (!hasCustomDialog(ui)) {
+    // Do not call dialog.set({ centered: true }) on native prompt fallback:
+    // the Rust host rejects centered positioning on native prompts.
+    return ui.dialog.prompt({
+      title: opts.title,
+      description: opts.description,
+      placeholder: opts.placeholder,
+      value: opts.value,
+    })
+  }
+  const { renderPromptView } = await import("./view")
+  return showCustomDialog<string | undefined>(
+    ui.dialog,
+    (finish) =>
+      renderPromptView({
+        title: opts.title,
+        description: opts.description,
+        placeholder: opts.placeholder,
+        initialValue: opts.value,
+        theme: ctx.dialogTheme,
+        onSubmit: (value) => finish(value),
+        onCancel: () => finish(undefined),
+      }),
+    undefined,
+    { size, centered: true },
+  )
+}
+
+interface LoginCodeDialogOptions {
+  readonly title: string
+  readonly intro: string
+  readonly url: string
+  readonly codePrompt?: string
+  readonly placeholder?: string
+}
+
+async function showLoginCodeDialog(
+  ctx: DashboardContext,
+  opts: LoginCodeDialogOptions,
+): Promise<string | undefined> {
+  const openUrl = ctx.openUrl ?? openUrlInBrowser
+  const copyText = ctx.copyText ?? copyTextToClipboard
+  const opened = openUrl(opts.url)
+  const statusMessage = opened
+    ? "Opened sign-in URL in your browser. Paste the authorization code below."
+    : "Open the URL in a browser, then paste the authorization code below."
+
+  if (!hasCustomDialog(ctx.ui)) {
+    await showCardAlert(ctx, {
+      title: opts.title,
+      message: `${opts.intro}\n\n${opts.url}\n\n${statusMessage}`,
+      size: "large",
+    })
+    const raw = await showCardPrompt(ctx, {
+      title: "Paste authorization code",
+      description: opts.codePrompt ?? "Paste the code from the sign-in page.",
+      placeholder: opts.placeholder ?? "Authorization code",
+    })
+    const trimmed = raw?.trim()
+    return trimmed !== undefined && trimmed !== "" ? trimmed : undefined
+  }
+
+  const { renderLoginCodeView } = await import("./view")
+  const result = await showCustomDialog<string | undefined>(
+    ctx.ui.dialog,
+    (finish) =>
+      renderLoginCodeView({
+        title: opts.title,
+        intro: opts.intro,
+        url: opts.url,
+        codePrompt: opts.codePrompt,
+        placeholder: opts.placeholder,
+        statusMessage,
+        theme: ctx.dialogTheme,
+        onCopyUrl: () => copyText(opts.url),
+        onSubmit: (code) => finish(code),
+        onCancel: () => finish(undefined),
+      }),
+    undefined,
+    { size: "large", centered: true },
+  )
+  const trimmed = result?.trim()
+  return trimmed !== undefined && trimmed !== "" ? trimmed : undefined
+}
+
+function verificationDialogTitle(errorKind: string | undefined): string {
+  if (errorKind === "tos_disabled") return "Account appeal required"
+  if (errorKind === "license_required") return "Account license required"
+  return "Account verification required"
+}
+
+async function showVerificationDialog(
+  ctx: DashboardContext,
+  opts: { readonly title: string; readonly message: string; readonly url: string },
+): Promise<void> {
+  const openUrl = ctx.openUrl ?? openUrlInBrowser
+  const copyText = ctx.copyText ?? copyTextToClipboard
+  const opened = openUrl(opts.url)
+  const hint = opened
+    ? "Opened verification URL in your browser."
+    : "Open this verification URL in your browser, complete verification, then try signing in again."
+  const message = `${opts.message}\n\n${opts.url}\n\n${hint}`
+
+  if (!hasCustomDialog(ctx.ui)) {
+    await showCardAlert(ctx, { title: opts.title, message, size: "large" })
+    return
+  }
+
+  const { renderAlertView } = await import("./view")
+  while (true) {
+    const action = await showCustomDialog<string>(
+      ctx.ui.dialog,
+      (finish) =>
+        renderAlertView({
+          title: opts.title,
+          message,
+          extraActions: [
+            { title: "open url", key: "o", onTrigger: () => finish("open") },
+            { title: "copy url", key: "alt+c", onTrigger: () => finish("copy") },
+          ],
+          bindings: { o: "open", copy: "copy" },
+          theme: ctx.dialogTheme,
+          onOk: () => finish("ok"),
+          onExtraAction: (next) => finish(next),
+        }),
+      "close",
+      { size: "large", centered: true },
+    )
+    if (action === "open") {
+      const reopened = openUrl(opts.url)
+      await ctx.ui.toast.show({
+        title: reopened ? "Opened URL" : "Browser unavailable",
+        message: reopened
+          ? "Opened verification URL in your browser."
+          : "Could not open browser automatically; open the URL manually.",
+        variant: reopened ? "info" : "warning",
+      })
+      continue
+    }
+    if (action === "copy") {
+      const copied = copyText(opts.url)
+      await ctx.ui.toast.show({
+        title: copied ? "Copied URL" : "Copy unavailable",
+        message: copied
+          ? "Copied verification URL to clipboard."
+          : "Clipboard unavailable; copy the URL manually.",
+        variant: copied ? "info" : "warning",
+      })
+      continue
+    }
+    return
+  }
+}
+
+function formatLoginMessageSuffix(signedIn: boolean, message: string | undefined): string {
+  const trimmed = message?.trim()
+  if (trimmed === undefined || trimmed === "") return ""
+  const normalized = trimmed.toLowerCase().replace(/\.+$/, "")
+  const redundant = signedIn ? "signed in" : "not signed in"
+  if (normalized === redundant) return ""
+  return ` - ${trimmed}`
+}
+
+async function alertFailure(ctx: DashboardContext, title: string, error: unknown): Promise<void> {
+  await showCardAlert(ctx, { title, message: String(error ?? "an unexpected error occurred") })
 }
 
 async function confirmAction(
-  ui: DashboardContext["ui"],
+  ctx: DashboardContext,
   title: string,
   message: string,
   labels: { confirm: string; cancel: string },
 ): Promise<boolean> {
-  const confirmed = await ui.dialog.confirm({ title, message, label: labels })
-  return confirmed === true
+  return showCardConfirm(ctx, {
+    title,
+    message,
+    confirmLabel: labels.confirm,
+    cancelLabel: labels.cancel,
+  })
 }
 
 type DashboardStatusPayload = Awaited<ReturnType<DashboardContext["rpc"]["status"]>>
@@ -309,17 +656,9 @@ export function statusDescription(status: DashboardStatus): string {
   const session = status.activeAccount ?? status.defaultAccount
   const sessionLabel = formatAccountDisplayLabel(session)
   const defaultLabel = formatAccountDisplayLabel(status.defaultAccount)
-  const login = status.login
-  const emailSuffix =
-    login?.accountEmail !== undefined &&
-    login.accountEmail !== "" &&
-    login.accountEmail !== sessionLabel
-      ? ` (${login.accountEmail})`
-      : ""
   const parts: string[] = [
     `session: ${sessionLabel} (${session.ownership})`,
     `default: ${defaultLabel} (${status.defaultAccount.ownership})`,
-    `login: ${login?.signedIn ? "signed in" : "not signed in"}${emailSuffix}`,
   ]
   if (status.bench !== undefined && status.activeAccount !== undefined) {
     parts.push(`bench: ${status.bench.kind}: ${status.bench.message}`)
@@ -336,7 +675,7 @@ export function dashboardMenuOptions(status: DashboardStatus): { title: string; 
   }))
 }
 
-/** Opens the looping dashboard menu (six areas plus footer Close keybind). */
+/** Opens the looping dashboard menu (six areas). */
 export async function showDashboard(ctx: DashboardContext): Promise<void> {
   const { ui, rpc, currentSessionID } = ctx
   while (true) {
@@ -344,22 +683,12 @@ export async function showDashboard(ctx: DashboardContext): Promise<void> {
     try {
       status = { available: true, ...(await rpc.status({ sessionID: currentSessionID })) }
     } catch (error) {
-      await alertFailure(ui, "Fetch dashboard state failed", error)
+      await alertFailure(ctx, "Fetch dashboard state failed", error)
       status = { available: false }
     }
-    const choice = await ui.dialog.select({
+    const choice = await openSelectDialog(ui.dialog, {
       title: "Antigravity account dashboard",
       options: dashboardMenuOptions(status),
-      actions: [
-        {
-          bind: DIALOG_CLOSE_BIND,
-          title: "Close",
-          selection: "none",
-          onTrigger: () => {
-            ui.dialog.clear()
-          },
-        },
-      ],
     })
     if (choice === undefined) return
     switch (choice) {
@@ -385,7 +714,7 @@ export async function showDashboard(ctx: DashboardContext): Promise<void> {
   }
 }
 
-/** Status: session account, global default, runtime, login, and bench state
+/** Status: session account, global default, runtime, and bench state
  * (or explicit zero-account empty state) inside a view-only info dialog. */
 export async function showStatus(ctx: DashboardContext): Promise<void> {
   const { rpc, ui, currentSessionID } = ctx
@@ -398,7 +727,7 @@ export async function showStatus(ctx: DashboardContext): Promise<void> {
         ? await rpc.status({ sessionID: currentSessionID, force: true })
         : await rpc.status({ sessionID: currentSessionID })
     } catch (error) {
-      await alertFailure(ui, "Status failed", error)
+      await alertFailure(ctx, "Status failed", error)
       return
     }
     force = false
@@ -420,12 +749,6 @@ export async function showStatus(ctx: DashboardContext): Promise<void> {
           lines.push(`Pending account (next session): ${formatAccountShortID(pendingID)}`)
         }
       }
-      const login = result.login
-      const accountSuffix = login?.accountEmail !== undefined && login.accountEmail !== ""
-        ? ` as ${login.accountEmail}`
-        : ""
-      const loginMessage = login?.message ? ` - ${login.message}` : ""
-      lines.push(`Login: ${login?.signedIn ? "signed in" : "not signed in"}${accountSuffix}${loginMessage}`)
       if (result.bench !== undefined) {
         lines.push(`Bench: ${result.bench.kind}: ${result.bench.message}${result.bench.appealUrl ? ` appeal: ${result.bench.appealUrl}` : ""}`)
       }
@@ -437,22 +760,28 @@ export async function showStatus(ctx: DashboardContext): Promise<void> {
     const bindings: Record<string, "refresh" | "retry"> = canRetry
       ? { r: "refresh", x: "retry" }
       : { r: "refresh" }
-    const footerHint = canRetry
-      ? "r refresh   x retry after review   esc close"
-      : "r refresh   esc close"
 
     const { renderInfoView } = await import("./view")
     const action = await showKeyedInfoDialog<"refresh" | "retry">(
       ui.dialog,
-      (onAction) =>
-        renderInfoView({
+      (onAction, onClose) => {
+        const footerActions: DialogFooterActionItem[] = [
+          { title: "refresh", key: "r", onTrigger: () => onAction("refresh") },
+          ...(canRetry
+            ? [{ title: "retry after review", key: "x", onTrigger: () => onAction("retry") }]
+            : []),
+        ]
+        return renderInfoView({
           title: "Antigravity status",
           lines,
           bindings,
-          footerHint,
+          footerActions,
+          theme: ctx.dialogTheme,
+          onClose,
           onAction,
-        }),
-      { size: "medium", centered: false },
+        })
+      },
+      { size: "medium", centered: true },
     )
 
     if (action === "refresh") {
@@ -462,12 +791,13 @@ export async function showStatus(ctx: DashboardContext): Promise<void> {
     if (action === "retry" && canRetry && result.bench !== undefined && retryAccount !== undefined) {
       const label = formatAccountDisplayLabel(retryAccount)
       const kindLabel = result.activeAccount !== undefined ? "session" : "default"
-      const confirmed = await ui.dialog.confirm({
+      const confirmed = await showCardConfirm(ctx, {
         title: "Retry after review",
         message: `The ${kindLabel} account ${label} is benched (${result.bench.kind}). Clearing the bench requires an explicit retry after review. Retry now?`,
-        label: { confirm: "Retry", cancel: "Later" },
+        confirmLabel: "Retry",
+        cancelLabel: "Later",
       })
-      if (confirmed === true) {
+      if (confirmed) {
         try {
           await rpc.accountRetryAfterReview({ accountID: retryAccount.id })
           ctx.onStateChanged?.()
@@ -478,7 +808,7 @@ export async function showStatus(ctx: DashboardContext): Promise<void> {
           })
           force = true
         } catch (error) {
-          await alertFailure(ui, "Retry after review failed", error)
+          await alertFailure(ctx, "Retry after review failed", error)
         }
       }
       continue
@@ -512,33 +842,39 @@ export async function showAddAccount(ctx: DashboardContext): Promise<string | un
   try {
     started = await rpc.accountAddStart({})
   } catch (error) {
-    await alertFailure(ui, "Add account failed", error)
+    await alertFailure(ctx, "Add account failed", error)
     return undefined
   }
   if (!started.ok || started.pendingID === undefined || started.url === undefined || started.url === "") {
+    if (started.verificationUrl !== undefined) {
+      await showVerificationDialog(ctx, {
+        title: "Account verification required",
+        message: started.message,
+        url: started.verificationUrl,
+      })
+      return undefined
+    }
     const manual = started.manualCommand !== undefined && started.manualCommand !== ""
       ? `\n\nManual fallback:\n  ${started.manualCommand}`
       : ""
-    await ui.dialog.alert({
+    await showCardAlert(ctx, {
       title: "Add account failed",
       message: `${started.message ?? "login did not produce a sign-in URL"}${manual}`,
     })
     return undefined
   }
 
-  await ui.dialog.alert({
+  const code = await showLoginCodeDialog(ctx, {
     title: "Add Antigravity account",
-    message: `Open this sign-in URL in a browser:\n\n${started.url}\n\nThen paste the authorization code below.`,
-  })
-  const code = await ui.dialog.prompt({
-    title: "Paste authorization code",
-    description: "Paste the code from the sign-in page.",
+    intro: "Open this sign-in URL in a browser:",
+    url: started.url,
   })
   if (code === undefined || code === "") {
     try {
       await rpc.accountAddCancel?.({ pendingID: started.pendingID })
-    } catch {
+    } catch (error) {
       // Best-effort cancellation: TTL cleanup also reclaims abandoned staging homes.
+      void error
     }
     return undefined
   }
@@ -547,14 +883,22 @@ export async function showAddAccount(ctx: DashboardContext): Promise<string | un
   try {
     result = await rpc.accountAddComplete({ pendingID: started.pendingID, code })
   } catch (error) {
-    await alertFailure(ui, "Add account failed", error)
+    await alertFailure(ctx, "Add account failed", error)
     return undefined
   }
   if (!result.ok) {
+    if (result.verificationUrl !== undefined) {
+      await showVerificationDialog(ctx, {
+        title: verificationDialogTitle(result.errorKind),
+        message: result.message ?? "Account verification required.",
+        url: result.verificationUrl,
+      })
+      return undefined
+    }
     const manual = result.manualCommand !== undefined && result.manualCommand !== ""
       ? `\n\nManual fallback:\n  ${result.manualCommand}`
       : ""
-    await ui.dialog.alert({
+    await showCardAlert(ctx, {
       title: "Add account failed",
       message: `${result.message ?? "login did not complete"}${manual}`,
     })
@@ -646,7 +990,7 @@ async function selectAccountForTarget(ctx: DashboardContext, account: AccountEnt
   const label = formatAccountDisplayLabel(account)
   if (currentSessionID === undefined) {
     if (account.bench !== undefined) {
-      await ui.dialog.alert({
+      await showCardAlert(ctx, {
         title: "Account selection refused",
         message: formatBenchRefusal(label, account.bench),
       })
@@ -663,7 +1007,7 @@ async function selectAccountForTarget(ctx: DashboardContext, account: AccountEnt
       await checkAndApplyModelFallback(ctx, account.id, label)
       return
     }
-    await ui.dialog.alert({
+    await showCardAlert(ctx, {
       title: "Account selection refused",
       message: "No active session is bound to this dashboard view, so no session account can be selected. Open the dashboard from a session, or set a default instead.",
     })
@@ -674,7 +1018,7 @@ async function selectAccountForTarget(ctx: DashboardContext, account: AccountEnt
   try {
     result = await rpc.accountSelect({ sessionID: currentSessionID, accountID: account.id })
   } catch (error) {
-    await alertFailure(ui, "Account selection failed", error)
+    await alertFailure(ctx, "Account selection failed", error)
     return
   }
   if ("ok" in result && result.ok === true) {
@@ -707,7 +1051,7 @@ async function selectAccountForTarget(ctx: DashboardContext, account: AccountEnt
     await checkAndApplyModelFallback(ctx, account.id, label)
     return
   }
-  await ui.dialog.alert({
+  await showCardAlert(ctx, {
     title: "Account selection refused",
     message: `${result.code}: ${result.message}`,
   })
@@ -724,9 +1068,9 @@ async function deleteAccountAction(
   const { rpc, ui } = ctx
   const label = formatAccountDisplayLabel(account)
   const confirmed = await confirmAction(
-    ui,
-    `Delete account ${label}`,
-    `Remove account ${label} from the configuration?`,
+    ctx,
+    "Delete account",
+    `Remove ${label} from the configuration?`,
     { confirm: "Delete", cancel: "Cancel" },
   )
   if (!confirmed) return false
@@ -734,9 +1078,9 @@ async function deleteAccountAction(
   let deleteHome = false
   if (account.ownership === "plugin") {
     deleteHome = await confirmAction(
-      ui,
+      ctx,
       "Delete account home",
-      `Account ${label} is plugin-owned at ${account.home}. Delete the home directory too? This cannot be undone.`,
+      `Plugin-owned directory: ${account.home}\n\nDelete this home directory too? This cannot be undone.`,
       { confirm: "Delete home", cancel: "Keep home" },
     )
   }
@@ -761,7 +1105,7 @@ async function deleteAccountAction(
     })
     return true
   } catch (error) {
-    await alertFailure(ui, "Delete failed", error)
+    await alertFailure(ctx, "Delete failed", error)
     return false
   }
 }
@@ -776,7 +1120,7 @@ export async function showAccounts(ctx: DashboardContext): Promise<void> {
     try {
       accounts = (await rpc.accounts({})).accounts
     } catch (error) {
-      await alertFailure(ui, "Accounts failed", error)
+      await alertFailure(ctx, "Accounts failed", error)
       return
     }
 
@@ -827,16 +1171,8 @@ export async function showAccounts(ctx: DashboardContext): Promise<void> {
         },
       })
     }
-    actions.push({
-      bind: DIALOG_CLOSE_BIND,
-      title: "Close",
-      selection: "none",
-      onTrigger: () => {
-        ui.dialog.clear()
-      },
-    })
 
-    const choice = await ui.dialog.select({ title: "Accounts", options, actions })
+    const choice = await openSelectDialog(ui.dialog, { title: "Accounts", options, actions })
     if (triggered === "clear-pending") {
       await clearPendingAccount(ctx)
       continue
@@ -871,7 +1207,7 @@ export async function showAccounts(ctx: DashboardContext): Promise<void> {
         { title: "Back", value: "back" },
       )
 
-      const action = await ui.dialog.select({
+      const action = await openSelectDialog(ui.dialog, {
         title: `Account ${label}`,
         options: actionOptions,
       })
@@ -891,7 +1227,7 @@ export async function showAccounts(ctx: DashboardContext): Promise<void> {
               variant: "success",
             })
           } catch (error) {
-            await alertFailure(ui, "Set default failed", error)
+            await alertFailure(ctx, "Set default failed", error)
           }
           break
         }
@@ -908,7 +1244,7 @@ export async function showAccounts(ctx: DashboardContext): Promise<void> {
               variant: "success",
             })
           } catch (error) {
-            await alertFailure(ui, "Retry after review failed", error)
+            await alertFailure(ctx, "Retry after review failed", error)
           }
           break
         }
@@ -931,7 +1267,7 @@ export async function showQuickAccountPicker(ctx: DashboardContext): Promise<voi
   try {
     accounts = (await rpc.accounts({})).accounts
   } catch (error) {
-    await alertFailure(ui, "Accounts failed", error)
+    await alertFailure(ctx, "Accounts failed", error)
     return
   }
 
@@ -941,7 +1277,7 @@ export async function showQuickAccountPicker(ctx: DashboardContext): Promise<voi
       const status = await rpc.status({ sessionID: currentSessionID })
       activeAccountID = (status.activeAccount ?? status.defaultAccount)?.id
     } catch (error) {
-      await alertFailure(ui, "Status failed", error)
+      await alertFailure(ctx, "Status failed", error)
     }
   }
 
@@ -973,7 +1309,7 @@ export async function showQuickAccountPicker(ctx: DashboardContext): Promise<voi
     description: accounts.length === 0 ? NO_ACCOUNT_EMPTY_MESSAGE : "Sign in to add or refresh an Antigravity account",
   })
 
-  const choice = await ui.dialog.select({
+  const choice = await openSelectDialog(ui.dialog, {
     title: "Switch Antigravity account",
     options,
     current: currentSessionID !== undefined ? activeAccountID : pendingID,
@@ -1008,15 +1344,18 @@ export async function showReauth(ctx: DashboardContext, accountID: string, displ
   try {
     started = await rpc.accountReauthStart({ accountID })
   } catch (error) {
-    await alertFailure(ui, `Re-auth failed for ${label}`, error)
+    await alertFailure(ctx, `Re-auth failed for ${label}`, error)
     return
   }
   if (started.alreadySignedIn === true) {
-    const emailPart = started.accountEmail !== undefined && started.accountEmail !== ""
-      ? ` as ${started.accountEmail}`
-      : ""
+    const emailPart =
+      started.accountEmail !== undefined &&
+      started.accountEmail !== "" &&
+      started.accountEmail !== label
+        ? ` as ${started.accountEmail}`
+        : ""
     const overwrite = await confirmAction(
-      ui,
+      ctx,
       `Overwrite credentials for ${label}?`,
       `Account ${label} is already signed in${emailPart}. Sign in again to overwrite existing credentials?`,
       { confirm: "Overwrite", cancel: "Cancel" },
@@ -1025,13 +1364,21 @@ export async function showReauth(ctx: DashboardContext, accountID: string, displ
     try {
       started = await rpc.accountReauthStart({ accountID, force: true })
     } catch (error) {
-      await alertFailure(ui, `Re-auth failed for ${label}`, error)
+      await alertFailure(ctx, `Re-auth failed for ${label}`, error)
       return
     }
   }
   if (started.url === undefined || started.url === "") {
+    if (started.verificationUrl !== undefined) {
+      await showVerificationDialog(ctx, {
+        title: verificationDialogTitle(started.errorKind),
+        message: started.message ?? "Account verification required.",
+        url: started.verificationUrl,
+      })
+      return
+    }
     const manual = started.manualCommand ?? buildManualLoginInstructions(label, "")
-    await ui.dialog.alert({
+    await showCardAlert(ctx, {
       title: `Re-auth failed for ${label}`,
       message: `${started.message ?? "login did not produce a sign-in URL"}\n\nManual fallback:\n  ${manual}`,
     })
@@ -1039,13 +1386,10 @@ export async function showReauth(ctx: DashboardContext, accountID: string, displ
     return
   }
 
-  await ui.dialog.alert({
+  const code = await showLoginCodeDialog(ctx, {
     title: `Re-auth account ${label}`,
-    message: `Open this sign-in URL in a browser:\n\n${started.url}\n\nThen paste the authorization code below.`,
-  })
-  const code = await ui.dialog.prompt({
-    title: `Paste authorization code for ${label}`,
-    description: "Paste the code from the sign-in page.",
+    intro: "Open this sign-in URL in a browser:",
+    url: started.url,
   })
   if (code === undefined || code === "") return
 
@@ -1053,7 +1397,7 @@ export async function showReauth(ctx: DashboardContext, accountID: string, displ
   try {
     result = await rpc.accountReauthComplete({ accountID, code })
   } catch (error) {
-    await alertFailure(ui, `Re-auth failed for ${label}`, error)
+    await alertFailure(ctx, `Re-auth failed for ${label}`, error)
     await recheckLoginStatus(ctx, accountID, label)
     return
   }
@@ -1069,8 +1413,16 @@ export async function showReauth(ctx: DashboardContext, accountID: string, displ
     })
     return
   }
+  if (result.verificationUrl !== undefined) {
+    await showVerificationDialog(ctx, {
+      title: verificationDialogTitle(result.errorKind),
+      message: result.message ?? "Account verification required.",
+      url: result.verificationUrl,
+    })
+    return
+  }
   const manual = result.manualCommand ?? buildManualLoginInstructions(label, "")
-  await ui.dialog.alert({
+  await showCardAlert(ctx, {
     title: `Re-auth failed for ${label}`,
     message: `${result.message ?? "login did not complete"}\n\nManual fallback:\n  ${manual}`,
   })
@@ -1078,25 +1430,27 @@ export async function showReauth(ctx: DashboardContext, accountID: string, displ
 }
 
 async function recheckLoginStatus(ctx: DashboardContext, accountID: string, label: string): Promise<void> {
-  const { rpc, ui } = ctx
-  const recheck = await ui.dialog.confirm({
+  const { rpc } = ctx
+  const recheck = await showCardConfirm(ctx, {
     title: "Recheck login status",
     message: `Recheck whether account ${label} is now signed in?`,
-    label: { confirm: "Recheck", cancel: "Cancel" },
+    confirmLabel: "Recheck",
+    cancelLabel: "Cancel",
   })
-  if (recheck !== true) return
+  if (!recheck) return
   try {
     const status = await rpc.accountLoginStatus({ accountID })
     ctx.onStateChanged?.()
     const emailPart = status.accountEmail !== undefined && status.accountEmail !== ""
       ? ` as ${status.accountEmail}`
       : ""
-    await ui.dialog.alert({
+    const messageSuffix = formatLoginMessageSuffix(status.signedIn, status.message)
+    await showCardAlert(ctx, {
       title: "Login status",
-      message: `${status.signedIn ? "signed in" : "not signed in"}${emailPart} - ${status.message}`,
+      message: `${status.signedIn ? "signed in" : "not signed in"}${emailPart}${messageSuffix}`,
     })
   } catch (error) {
-    await alertFailure(ui, "Login status failed", error)
+    await alertFailure(ctx, "Login status failed", error)
   }
 }
 
@@ -1109,13 +1463,13 @@ export async function showQuota(ctx: DashboardContext): Promise<void> {
     const status = await rpc.status({ sessionID: currentSessionID })
     const target = status.activeAccount ?? status.defaultAccount
     if (status.accountCount === 0 || target === undefined) {
-      await ui.dialog.alert({ title: "Quota", message: NO_ACCOUNT_EMPTY_MESSAGE })
+      await showCardAlert(ctx, { title: "Quota", message: NO_ACCOUNT_EMPTY_MESSAGE })
       return
     }
     accountID = target.id
     accountLabel = formatAccountDisplayLabel(target)
   } catch (error) {
-    await alertFailure(ui, "Quota failed", error)
+    await alertFailure(ctx, "Quota failed", error)
     return
   }
 
@@ -1130,7 +1484,7 @@ export async function showQuota(ctx: DashboardContext): Promise<void> {
     try {
       result = await rpc.quotaGet({ accountID, force })
     } catch (error) {
-      await alertFailure(ui, "Quota failed", error)
+      await alertFailure(ctx, "Quota failed", error)
       return
     }
     force = false
@@ -1148,16 +1502,21 @@ export async function showQuota(ctx: DashboardContext): Promise<void> {
     const { renderInfoView } = await import("./view")
     const action = await showKeyedInfoDialog<"refresh" | "switch">(
       ui.dialog,
-      (onAction) =>
+      (onAction, onClose) =>
         renderInfoView({
           title: `Quota - ${accountLabel}`,
           subtitle: state.label,
           lines: rows,
           bindings: { r: "refresh", s: "switch" },
-          footerHint: "r refresh   s switch account   esc close",
+          footerActions: [
+            { title: "refresh", key: "r", onTrigger: () => onAction("refresh") },
+            { title: "switch account", key: "s", onTrigger: () => onAction("switch") },
+          ],
+          theme: ctx.dialogTheme,
+          onClose,
           onAction,
         }),
-      { size: "medium", centered: false },
+      { size: "medium", centered: true },
     )
 
     if (action === "refresh") {
@@ -1184,36 +1543,16 @@ export async function showQuota(ctx: DashboardContext): Promise<void> {
 
 async function showKeyedInfoDialog<Action extends string, Content = unknown>(
   dialog: WideContentDialog<Content> & { clear(): void },
-  render: (onAction: (action: Action) => void) => Content,
-  options: { size?: "medium" | "large" | "xlarge"; centered?: boolean } = {},
+  render: (onAction: (action: Action) => void, onClose: () => void) => Content,
+  options: { size?: DialogSize; centered?: boolean } = {},
 ): Promise<Action | "close"> {
-  const { size = "medium", centered = false } = options
-  let closed = false
-  let settled = false
-  let resolveAction!: (action: Action | "close") => void
-  const wait = new Promise<Action | "close">((resolve) => {
-    resolveAction = resolve
-  })
-  const done = (action: Action | "close"): void => {
-    if (settled) return
-    settled = true
-    resolveAction(action)
-  }
-  dialog.show(
-    () =>
-      render((action) => {
-        done(action)
-        dialog.clear()
-      }),
-    () => {
-      closed = true
-      done("close")
-    },
+  const { size = "medium", centered = true } = options
+  return showCustomDialog<Action | "close", Content>(
+    dialog,
+    (finish) => render((action) => finish(action), () => finish("close")),
+    "close",
+    { size, centered },
   )
-  if (!closed) {
-    dialog.set({ size, centered })
-  }
-  return wait
 }
 
 type QuotaSwitchOutcome =
@@ -1230,12 +1569,12 @@ async function switchAccountForQuota(
   try {
     accounts = (await rpc.accounts({})).accounts
   } catch (error) {
-    await alertFailure(ui, "Accounts failed", error)
+    await alertFailure(ctx, "Accounts failed", error)
     return { kind: "no-other-accounts" }
   }
   const otherAccounts = accounts.filter((account) => account.id !== currentAccountID)
   if (otherAccounts.length === 0) return { kind: "no-other-accounts" }
-  const choice = await ui.dialog.select({
+  const choice = await openSelectDialog(ui.dialog, {
     title: "Switch account",
     options: otherAccounts.map((account) => ({
       title: formatAccountDisplayLabel(account),
@@ -1257,12 +1596,13 @@ type SettingEditInput =
   | { kind: "invalid" }
   | { kind: "value"; value: unknown }
 
-async function promptSettingValue(ui: DashboardContext["ui"], view: SettingView): Promise<SettingEditInput> {
+async function promptSettingValue(ctx: DashboardContext, view: SettingView): Promise<SettingEditInput> {
+  const { ui } = ctx
   const title = `Set ${view.key}`
   const promptDescription = formatSettingPromptDescription(view)
 
   if (view.valueType === "boolean") {
-    const selected = await ui.dialog.select({
+    const selected = await openSelectDialog(ui.dialog, {
       title,
       current: view.effective === true ? "true" : "false",
       options: [
@@ -1295,13 +1635,13 @@ async function promptSettingValue(ui: DashboardContext["ui"], view: SettingView)
       : typeof view.effective === "string"
         ? view.effective
         : undefined
-    const selected = await ui.dialog.select({ title, current, options })
+    const selected = await openSelectDialog(ui.dialog, { title, current, options })
     if (selected === undefined) return { kind: "cancel" }
     return { kind: "value", value: selected === UNSET_SENTINEL ? null : selected }
   }
 
   if (view.valueType === "number") {
-    const input = await ui.dialog.prompt({
+    const input = await showCardPrompt(ctx, {
       title,
       description: promptDescription,
       value: String(view.effective ?? ""),
@@ -1310,7 +1650,7 @@ async function promptSettingValue(ui: DashboardContext["ui"], view: SettingView)
     const trimmed = input.trim()
     const num = trimmed === "" ? Number.NaN : Number(trimmed)
     if (!Number.isFinite(num)) {
-      await ui.dialog.alert({
+      await showCardAlert(ctx, {
         title: "Invalid number",
         message: `Expected a finite number for ${view.key}, got "${input}".`,
       })
@@ -1320,7 +1660,7 @@ async function promptSettingValue(ui: DashboardContext["ui"], view: SettingView)
   }
 
   if (view.valueType === "string-array") {
-    const input = await ui.dialog.prompt({
+    const input = await showCardPrompt(ctx, {
       title,
       description: promptDescription,
       value: Array.isArray(view.effective) ? view.effective.join(", ") : formatSettingValue(view.effective ?? ""),
@@ -1328,7 +1668,7 @@ async function promptSettingValue(ui: DashboardContext["ui"], view: SettingView)
     if (input === undefined) return { kind: "cancel" }
     const parsed = parseStringArrayInput(input)
     if (!parsed.ok) {
-      await ui.dialog.alert({
+      await showCardAlert(ctx, {
         title: "Invalid string list",
         message: `Could not parse ${view.key}: ${parsed.error}.`,
       })
@@ -1337,7 +1677,7 @@ async function promptSettingValue(ui: DashboardContext["ui"], view: SettingView)
     return { kind: "value", value: parsed.value }
   }
 
-  const input = await ui.dialog.prompt({
+  const input = await showCardPrompt(ctx, {
     title,
     description: promptDescription,
     value: String(view.effective ?? ""),
@@ -1346,27 +1686,107 @@ async function promptSettingValue(ui: DashboardContext["ui"], view: SettingView)
   return { kind: "value", value: input }
 }
 
-/** Settings editor: looping list <-> typed key editor. */
-export async function showSettings(ctx: DashboardContext): Promise<void> {
-  const { rpc, ui } = ctx
+interface LoadedSettingsList {
+  settings: SettingView[]
+  diagnostics: ConfigDiagnostic[]
+  ignoredKeys: LoadedConfig["ignoredKeys"]
+}
 
-  while (true) {
-    let settings: SettingView[] = []
-    let diagnostics: ConfigDiagnostic[] = []
-    let ignoredKeys: LoadedConfig["ignoredKeys"] = []
-    try {
-      const result = await rpc.settingsList({}) as {
-        settings: SettingView[]
-        diagnostics: ConfigDiagnostic[]
-        ignoredKeys: LoadedConfig["ignoredKeys"]
-      }
-      settings = result.settings
-      diagnostics = result.diagnostics
-      ignoredKeys = result.ignoredKeys
-    } catch (error) {
-      await alertFailure(ui, "Settings failed", error)
+async function loadSettingsList(ctx: DashboardContext): Promise<LoadedSettingsList | undefined> {
+  try {
+    return (await ctx.rpc.settingsList({})) as LoadedSettingsList
+  } catch (error) {
+    await alertFailure(ctx, "Settings failed", error)
+    return undefined
+  }
+}
+
+async function editAndSaveSetting(ctx: DashboardContext, view: SettingView): Promise<void> {
+  const { rpc, ui } = ctx
+  const edit = await promptSettingValue(ctx, view)
+  if (edit.kind !== "value") return
+  const parsed = edit.value
+
+  const riskyUpdate =
+    view.risk === "risky" &&
+    ((view.key === "acp_auto_approve" && parsed === true) || (view.key === "acp_permission_fallback" && parsed === "allow"))
+
+  if (riskyUpdate) {
+    const consequence =
+      view.key === "acp_auto_approve"
+        ? "Enabling acp_auto_approve automatically approves every tool call without per-turn consent; tools can read files, run commands, and access the network without asking you first."
+        : "Setting acp_permission_fallback to allow silently permits actions that would otherwise require approval."
+    const confirmed = await showCardConfirm(ctx, {
+      title: `Confirm risky change to ${view.key}`,
+      message: `Security consequence: ${consequence}\n\nSave ${view.key} = ${formatSettingValue(parsed)} anyway?`,
+      confirmLabel: "Save",
+      cancelLabel: "Cancel",
+    })
+    if (!confirmed) {
+      await ui.toast.show({ title: "Save cancelled", message: `No changes were written for ${view.key}.`, variant: "info" })
       return
     }
+  }
+
+  let result
+  try {
+    result = await rpc.settingsSave({ updates: { [view.key]: parsed }, confirmRisky: riskyUpdate })
+  } catch (error) {
+    await alertFailure(ctx, "Save failed", error)
+    return
+  }
+  if (!result.ok) {
+    await showCardAlert(ctx, { title: "Save failed", message: `${result.code ?? "error"}: ${result.message ?? "save failed"}` })
+    return
+  }
+  const value = result.value
+  if (value === undefined) {
+    await showCardAlert(ctx, { title: "Save failed", message: "save returned no result" })
+    return
+  }
+  ctx.onStateChanged?.()
+  await ui.toast.show({ title: "Settings saved", message: `Saved ${view.key} to ${value.path}.`, variant: "success" })
+  if (view.applies === "spawn") {
+    await showCardAlert(ctx, {
+      title: "Spawn-time setting pending",
+      message: `${view.key} is a spawn-time setting; the saved value stays pending until the account runtime is recreated.`,
+    })
+  }
+}
+
+async function showAdvancedSettings(ctx: DashboardContext): Promise<void> {
+  while (true) {
+    const loaded = await loadSettingsList(ctx)
+    if (loaded === undefined) return
+    const advancedEditable = loaded.settings.filter(
+      (view) => view.editable && ADVANCED_SETTING_KEYS.has(view.key),
+    )
+    if (advancedEditable.length === 0) return
+
+    const choice = await openSelectDialog(ctx.ui.dialog, {
+      title: "Advanced settings",
+      options: advancedEditable.map((view) => ({
+        title: view.key,
+        value: view.key,
+        description: formatSettingProvenance(view),
+      })),
+    })
+    if (choice === undefined) return
+
+    const view = loaded.settings.find((v) => v.key === choice)
+    if (view === undefined) continue
+    await editAndSaveSetting(ctx, view)
+  }
+}
+
+/** Settings editor: looping list <-> typed key editor with an Advanced settings submenu. */
+export async function showSettings(ctx: DashboardContext): Promise<void> {
+  const { ui } = ctx
+
+  while (true) {
+    const loaded = await loadSettingsList(ctx)
+    if (loaded === undefined) return
+    const { settings, diagnostics, ignoredKeys } = loaded
 
     const editable = settings.filter((view) => view.editable)
     if (editable.length === 0) {
@@ -1377,81 +1797,39 @@ export async function showSettings(ctx: DashboardContext): Promise<void> {
       for (const ignored of ignoredKeys) {
         lines.push(`Ignored: ${ignored.key} (${ignored.source}): ${ignored.reason}`)
       }
-      await ui.dialog.alert({ title: "Settings", message: lines.join("\n") })
+      await showCardAlert(ctx, { title: "Settings", message: lines.join("\n") })
       return
     }
 
-    const choice = await ui.dialog.select({
+    const mainEditable = editable.filter((view) => !ADVANCED_SETTING_KEYS.has(view.key))
+    const advancedEditable = editable.filter((view) => ADVANCED_SETTING_KEYS.has(view.key))
+    const options: Array<{ title: string; value: string; description: string }> = mainEditable.map((view) => ({
+      title: view.key,
+      value: view.key,
+      description: formatSettingProvenance(view),
+    }))
+    if (advancedEditable.length > 0) {
+      options.push({
+        title: "Advanced settings...",
+        value: ADVANCED_SETTINGS_VALUE,
+        description: `${advancedEditable.length} rarely edited setting(s) (version floor, narration, MCP scope, allowlists, revert forks)`,
+      })
+    }
+
+    const choice = await openSelectDialog(ui.dialog, {
       title: "Settings",
-      options: editable.map((view) => ({
-        title: view.key,
-        value: view.key,
-        description: formatSettingProvenance(view),
-      })),
-      actions: [
-        {
-          bind: DIALOG_CLOSE_BIND,
-          title: "Close",
-          selection: "none",
-          onTrigger: () => {
-            ui.dialog.clear()
-          },
-        },
-      ],
+      options,
     })
     if (choice === undefined) return
 
+    if (choice === ADVANCED_SETTINGS_VALUE) {
+      await showAdvancedSettings(ctx)
+      continue
+    }
+
     const view = settings.find((v) => v.key === choice)
     if (view === undefined) continue
-
-    const edit = await promptSettingValue(ui, view)
-    if (edit.kind !== "value") continue
-    const parsed = edit.value
-
-    const riskyUpdate =
-      view.risk === "risky" &&
-      ((view.key === "acp_auto_approve" && parsed === true) || (view.key === "acp_permission_fallback" && parsed === "allow"))
-
-    if (riskyUpdate) {
-      const consequence =
-        view.key === "acp_auto_approve"
-          ? "Enabling acp_auto_approve automatically approves every tool call without per-turn consent; tools can read files, run commands, and access the network without asking you first."
-          : "Setting acp_permission_fallback to allow silently permits actions that would otherwise require approval."
-      const confirmed = await ui.dialog.confirm({
-        title: `Confirm risky change to ${view.key}`,
-        message: `Security consequence: ${consequence}\n\nSave ${view.key} = ${formatSettingValue(parsed)} anyway?`,
-        label: { confirm: "Save", cancel: "Cancel" },
-      })
-      if (confirmed !== true) {
-        await ui.toast.show({ title: "Save cancelled", message: `No changes were written for ${view.key}.`, variant: "info" })
-        continue
-      }
-    }
-
-    let result
-    try {
-      result = await rpc.settingsSave({ updates: { [view.key]: parsed }, confirmRisky: riskyUpdate })
-    } catch (error) {
-      await alertFailure(ui, "Save failed", error)
-      continue
-    }
-    if (!result.ok) {
-      await ui.dialog.alert({ title: "Save failed", message: `${result.code ?? "error"}: ${result.message ?? "save failed"}` })
-      continue
-    }
-    const value = result.value
-    if (value === undefined) {
-      await ui.dialog.alert({ title: "Save failed", message: "save returned no result" })
-      continue
-    }
-    ctx.onStateChanged?.()
-    await ui.toast.show({ title: "Settings saved", message: `Saved ${view.key} to ${value.path}.`, variant: "success" })
-    if (view.applies === "spawn") {
-      await ui.dialog.alert({
-        title: "Spawn-time setting pending",
-        message: `${view.key} is a spawn-time setting; the saved value stays pending until the account runtime is recreated.`,
-      })
-    }
+    await editAndSaveSetting(ctx, view)
   }
 }
 
@@ -1467,7 +1845,11 @@ export function formatDoctorReport(report: DoctorReport, collectedAt?: number): 
   lines.push(`agy: ${report.agy.path} - ${report.agy.reachable ? "reachable" : "not reachable"}${report.agy.error ? ` (${report.agy.error})` : ""}`)
   lines.push(`ACP: ${report.acp.available ? "available" : "not available"}${report.acp.capabilities.length > 0 ? ` (${report.acp.capabilities.join(", ")})` : ""}${report.acp.error ? ` (${report.acp.error})` : ""}`)
   if (report.activeProfile !== undefined) {
-    lines.push(`Active account: ${formatAccountShortID(report.activeProfile.id)} (${report.activeProfile.ownership})`)
+    const activeLabel =
+      report.activeProfile.accountEmail !== undefined && report.activeProfile.accountEmail !== ""
+        ? report.activeProfile.accountEmail
+        : formatAccountShortID(report.activeProfile.id)
+    lines.push(`Active account: ${activeLabel} (${report.activeProfile.ownership})`)
   }
   for (const { profileID, record } of report.benches) {
     lines.push(`Bench on ${formatAccountShortID(profileID)}: ${record.kind}: ${record.message}${record.appealUrl ? ` appeal: ${record.appealUrl}` : ""}`)
@@ -1569,7 +1951,7 @@ export async function showDoctor(ctx: DashboardContext, options: { pageSize?: nu
       try {
         report = (await rpc.doctor({})) as DoctorReport
       } catch (error) {
-        await alertFailure(ui, "Doctor failed", error)
+        await alertFailure(ctx, "Doctor failed", error)
         return
       }
       content = formatDoctorReport(report, now ? now() : Date.now())
@@ -1580,30 +1962,36 @@ export async function showDoctor(ctx: DashboardContext, options: { pageSize?: nu
     const slice = paginateDoctorReport(content, page, pageSize)
     page = slice.page
     const bindings: Record<string, "refresh" | "prev" | "next"> = { r: "refresh" }
-    const hints: string[] = ["r refresh"]
-    if (slice.pageCount > 1 && slice.page > 0) {
-      bindings.p = "prev"
-      hints.push("p prev")
-    }
-    if (slice.pageCount > 1 && slice.page < slice.pageCount - 1) {
-      bindings.n = "next"
-      hints.push("n next")
-    }
-    hints.push("esc close")
+    const hasPrev = slice.pageCount > 1 && slice.page > 0
+    const hasNext = slice.pageCount > 1 && slice.page < slice.pageCount - 1
+    if (hasPrev) bindings.p = "prev"
+    if (hasNext) bindings.n = "next"
 
     const title = slice.pageCount > 1 ? `Doctor (${slice.page + 1}/${slice.pageCount})` : "Doctor"
     const { renderInfoView } = await import("./view")
     const action = await showKeyedInfoDialog<"refresh" | "prev" | "next">(
       ui.dialog,
-      (onAction) =>
-        renderInfoView({
+      (onAction, onClose) => {
+        const footerActions: DialogFooterActionItem[] = [
+          { title: "refresh", key: "r", onTrigger: () => onAction("refresh") },
+        ]
+        if (hasPrev) {
+          footerActions.push({ title: "prev", key: "p", onTrigger: () => onAction("prev") })
+        }
+        if (hasNext) {
+          footerActions.push({ title: "next", key: "n", onTrigger: () => onAction("next") })
+        }
+        return renderInfoView({
           title,
           lines: slice.text.split("\n"),
           bindings,
-          footerHint: hints.join("   "),
+          footerActions,
+          theme: ctx.dialogTheme,
+          onClose,
           onAction,
-        }),
-      { size: "medium", centered: false },
+        })
+      },
+      { size: "medium", centered: true },
     )
     if (action === "refresh") {
       needsLoad = true
@@ -1625,12 +2013,13 @@ export async function showDoctor(ctx: DashboardContext, options: { pageSize?: nu
  * and preserved unknown keys. */
 export async function showMigrate(ctx: DashboardContext): Promise<void> {
   const { rpc, ui } = ctx
-  const confirmed = await ui.dialog.confirm({
+  const confirmed = await showCardConfirm(ctx, {
     title: "Migrate user config to v3",
     message: "This will rewrite the user config as v3: create a backup, remove obsolete keys, and preserve unknown keys. Project config is never edited. Continue?",
-    label: { confirm: "Migrate", cancel: "Cancel" },
+    confirmLabel: "Migrate",
+    cancelLabel: "Cancel",
   })
-  if (confirmed !== true) {
+  if (!confirmed) {
     await ui.toast.show({ title: "Migration cancelled", message: "No changes were written.", variant: "info" })
     return
   }
@@ -1639,16 +2028,19 @@ export async function showMigrate(ctx: DashboardContext): Promise<void> {
   try {
     result = await rpc.migrate({})
   } catch (error) {
-    await alertFailure(ui, "Migrate failed", error)
+    await alertFailure(ctx, "Migrate failed", error)
     return
   }
   if (!result.ok) {
-    await ui.dialog.alert({ title: "Migration failed", message: `${result.code ?? "error"}: ${result.message ?? "migration failed"}` })
+    await showCardAlert(ctx, {
+      title: "Migration failed",
+      message: `${result.code ?? "error"}: ${result.message ?? "migration failed"}`,
+    })
     return
   }
   const value = result.value as { path: string; removedKeys: string[]; preservedUnknownKeys: string[]; backup?: BackupInfo } | undefined
   if (value === undefined) {
-    await ui.dialog.alert({ title: "Migration failed", message: "migration returned no result" })
+    await showCardAlert(ctx, { title: "Migration failed", message: "migration returned no result" })
     return
   }
   const lines: string[] = [`Migration complete: ${value.path}`]
@@ -1661,5 +2053,5 @@ export async function showMigrate(ctx: DashboardContext): Promise<void> {
   if (value.preservedUnknownKeys.length > 0) {
     lines.push(`Preserved unknown keys: ${value.preservedUnknownKeys.join(", ")}`)
   }
-  await ui.dialog.alert({ title: "Migration complete", message: lines.join("\n") })
+  await showCardAlert(ctx, { title: "Migration complete", message: lines.join("\n") })
 }

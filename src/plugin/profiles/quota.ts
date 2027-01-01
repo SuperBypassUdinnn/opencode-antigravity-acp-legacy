@@ -1,6 +1,6 @@
 // Purpose: On-demand, cached quota advisory for a profile via agy usage --json, parsed from structured buckets or a defensive text fallback, never polled.
-// Data & Logic Flow: QuotaService.get returns a cached ParsedQuota within the 60s TTL or runs agy usage --json under the profile env and parses structured buckets first, then text, returning an error shape on failure.
-// Key Components: QuotaService, parseAgyUsageJson, QuotaBucket, ParsedQuota, QUOTA_CACHE_TTL_MS, QUOTA_COMMAND_TIMEOUT_MS
+// Data & Logic Flow: QuotaService.get coalesces concurrent fetches, returns a cached ParsedQuota within the 60s TTL, or runs agy usage --json in an isolated temporary HOME exposing only profile credential state so agy does not bootstrap MCP servers, parses structured buckets first then text, and returns an error shape on failure.
+// Key Components: QuotaService, parseAgyUsageJson, QuotaBucket, ParsedQuota, QUOTA_CACHE_TTL_MS, QUOTA_COMMAND_TIMEOUT_MS, prepareIsolatedQuotaHome
 
 /**
  * On-demand, cached quota advisory for a profile via `agy usage --json`.
@@ -14,12 +14,66 @@
  * identity is returned or persisted -- only bucket summaries.
  */
 
+import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+
 import { buildProfileEnvironment, S1_BLOCKED_ENV_VARIABLES } from "./dotfiles"
 import { runCommand, type CommandResult } from "./command-runner"
 import { isDefaultHomeProfile, type ProfileInfo } from "./service"
 
 const QUOTA_CACHE_TTL_MS = 60_000
 const QUOTA_COMMAND_TIMEOUT_MS = 30_000
+
+type IsolatedQuotaHome = {
+  home: string
+  env: NodeJS.ProcessEnv
+  cleanup(): void
+}
+
+/**
+ * Build a minimal temporary HOME for `agy usage --json`. Only the profile's
+ * credential/state directories are symlinked in; in particular `.gemini/config`
+ * (including the globally mirrored `mcp_config.json`) is intentionally absent
+ * so the usage command does not spawn every configured MCP server (gopls, docker,
+ * genoffice, and so on) on each quota refresh.
+ */
+function prepareIsolatedQuotaHome(profile: ProfileInfo): IsolatedQuotaHome {
+  const home = mkdtempSync(join(tmpdir(), "opencode-antigravity-acp-quota-"))
+  const cleanup = (): void => {
+    try {
+      rmSync(home, { recursive: true, force: true })
+    } catch (error) {
+      // Best-effort cleanup; a stale temp dir must never mask quota results.
+      void error
+    }
+  }
+  try {
+    const geminiDir = join(home, ".gemini")
+    mkdirSync(geminiDir, { recursive: true, mode: 0o700 })
+    const sourceStateDir = join(profile.home, ".gemini", "antigravity-cli")
+    if (existsSync(sourceStateDir)) {
+      symlinkSync(sourceStateDir, join(geminiDir, "antigravity-cli"), "dir")
+    }
+    const sourceConfigDir = join(profile.home, ".config", "antigravity")
+    if (existsSync(sourceConfigDir)) {
+      const configDir = join(home, ".config")
+      mkdirSync(configDir, { recursive: true, mode: 0o700 })
+      symlinkSync(sourceConfigDir, join(configDir, "antigravity"), "dir")
+    }
+    const env = buildProfileEnvironment({
+      baseEnv: process.env,
+      profileHome: home,
+      blockedVariables: S1_BLOCKED_ENV_VARIABLES,
+      isDefaultHome: isDefaultHomeProfile(profile),
+    })
+    env.AGY_CLI_DISABLE_AUTO_UPDATE = "true"
+    return { home, env, cleanup }
+  } catch (error) {
+    cleanup()
+    throw error
+  }
+}
 
 export interface QuotaBucket {
   label: string
@@ -149,6 +203,7 @@ type GetErr = { ok: false; profileID: string; error: string; fetchedAt: number }
 
 export class QuotaService {
   private readonly caches = new Map<string, CacheEntry>()
+  private readonly inFlight = new Map<string, Promise<GetOk | GetErr>>()
   private readonly getProfile: QuotaServiceDeps["getProfile"]
   private readonly run: QuotaServiceDeps["run"]
   private readonly agyPath: string
@@ -171,6 +226,23 @@ export class QuotaService {
       return { ok: true, profileID, quota: entry.value, fetchedAt: entry.fetchedAt }
     }
 
+    const existing = this.inFlight.get(profileID)
+    if (existing !== undefined) {
+      return existing
+    }
+
+    const promise = this.fetchProfileQuota(profileID, now)
+    this.inFlight.set(profileID, promise)
+    const clearInFlight = (): void => {
+      if (this.inFlight.get(profileID) === promise) {
+        this.inFlight.delete(profileID)
+      }
+    }
+    void promise.then(clearInFlight, clearInFlight)
+    return promise
+  }
+
+  private async fetchProfileQuota(profileID: string, now: number): Promise<GetOk | GetErr> {
     let profile: ProfileInfo
     try {
       profile = await this.getProfile(profileID)
@@ -183,20 +255,25 @@ export class QuotaService {
       }
     }
 
-    const env = buildProfileEnvironment({
-      baseEnv: process.env,
-      profileHome: profile.home,
-      blockedVariables: S1_BLOCKED_ENV_VARIABLES,
-      isDefaultHome: isDefaultHomeProfile(profile),
-    })
+    let isolated: IsolatedQuotaHome
+    try {
+      isolated = prepareIsolatedQuotaHome(profile)
+    } catch (err) {
+      return {
+        ok: false,
+        profileID,
+        error: `failed to prepare quota environment: ${err instanceof Error ? err.message : String(err)}`,
+        fetchedAt: now,
+      }
+    }
 
     let result: CommandResult
     try {
       result = await this.run({
         command: this.agyPath,
         args: ["usage", "--json"],
-        cwd: profile.home,
-        env,
+        cwd: isolated.home,
+        env: isolated.env,
         timeoutMs: QUOTA_COMMAND_TIMEOUT_MS,
       })
     } catch (err) {
@@ -206,6 +283,8 @@ export class QuotaService {
         error: `agy usage failed: ${err instanceof Error ? err.message : String(err)}`,
         fetchedAt: now,
       }
+    } finally {
+      isolated.cleanup()
     }
 
     if (result.code !== 0) {

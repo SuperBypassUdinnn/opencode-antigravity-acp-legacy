@@ -52,10 +52,12 @@ Then select an `antigravity-acp/*` model in the model picker, for example
 ## Credential ownership and profile isolation
 
 Credentials and agy state are owned by `agy` and isolated per profile under
-`<profile home>/.gemini`. Login, status, logout, and quota commands run with
+`<profile home>/.gemini`. Login, status, and logout commands run with
 `HOME=<profile home>` and file-token storage pinned
 (`AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true`), so each profile signs in and stores its
-token under its own home. On agy 1.6.4, file-token storage plus
+token under its own home. Quota runs `agy usage --json` in a temporary `HOME`
+that symlinks only the profile's credential state and omits `.gemini/config`, so
+usage never loads the mirrored global MCP configuration. On agy 1.6.4, file-token storage plus
 `--gemini-dir <profile home>/.gemini` redirects both state and credential lookup;
 ACP runtime children therefore keep the real user `HOME` so shell tools resolve
 `~`, `$HOME`, and shared caches normally while credentials, conversations, brain,
@@ -110,15 +112,17 @@ values) require explicit confirmation before saving in the settings editor.
 ## Privacy notice
 
 The plugin logs no tokens, account identifiers, credential backup contents, or raw
-login identity. Doctor reports and settings views contain only validation reasons,
-paths, and URLs. Profile credentials stay owned by `agy` and isolated per profile.
+login identity. Doctor reports include the cached active-account email for TUI
+display and otherwise contain only validation reasons, paths, and URLs; settings
+views contain only validation reasons, paths, and URLs. Profile credentials stay
+owned by `agy` and isolated per profile.
 
 ## Dashboard, quota, login, and bench workflow
 
 Open `/antigravity` (or `/ag`) in OpenCode to reach the six dashboard areas:
 status, accounts, quota, settings, doctor, migrate.
 
-- **Status**: session profile, global default, runtime, login, and bench state.
+- **Status**: session profile, global default, runtime, and bench state.
 - **Accounts**: add, list, select, set default, login, retry after review, and
   delete. Deleting the current `default_account` or an account with a live runtime
   or turn is blocked. Account deletion clears dormant session bindings only after
@@ -130,10 +134,11 @@ status, accounts, quota, settings, doctor, migrate.
   weekly and 5h tiers, remaining percent, and local reset time.
 - **Settings**: list and save registry keys; risky saves require confirmation and
   display the concrete security consequence.
-- **Doctor**: config diagnostics, stale session mappings, benched profiles with
-  appeal URLs, legacy backups, tool-part mode, deid state (vault, mode, shim
-  heartbeat), and tool-exposure state. Long reports paginate with explicit
-  page actions. No secrets appear in the report.
+- **Doctor**: active account (cached email, falling back to short account ID),
+  config diagnostics, stale session mappings, benched profiles with appeal URLs,
+  legacy backups, tool-part mode, deid state (vault, mode, shim heartbeat), and
+  tool-exposure state. Long reports paginate with explicit page actions. No
+  secrets appear in the report.
 - **Migrate**: explicit v2 migration write that creates a backup and reports
   removed and preserved keys; refuses on invalid JSON and never writes the project
   file.
@@ -190,8 +195,9 @@ margin.
   pinned for every non-builtin profile login and ACP runtime environment (verified
   file-path token storage with a desktop keyring present). Named-profile ACP
   runtime children keep the real `HOME` and isolate via
-  `--gemini-dir <profile.home>/.gemini`; login/quota commands keep
-  `HOME=<profile home>`. Builtin `default` sessions are unchanged.
+  `--gemini-dir <profile.home>/.gemini`; login/status commands keep
+  `HOME=<profile home>` and quota uses an isolated temporary `HOME`. Builtin
+  `default` sessions are unchanged.
 - Plugin reloads (host reconciliation) never strand an in-flight turn: the aisdk
   fetch resolves through a process-wide active-router indirection, so closures
   captured by an earlier plugin generation delegate to the newest router, and
