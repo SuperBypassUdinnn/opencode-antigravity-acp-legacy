@@ -2466,6 +2466,58 @@ describe("showSettings (nested ESC + typed editors + multiline prompts)", () => 
     expect(ui.dialog.prompt).not.toHaveBeenCalled()
     expect(dialogSnapshots[0]).toContain("Enter an executable name in PATH (e.g. agy) or an absolute path.")
   })
+
+  it("locks bridge transport option and fork-only settings on upstream hosts", async () => {
+    const settingsSave = vi.fn()
+    const { ctx, ui, dialogSteps, dialogSnapshots } = makePanelHarness({
+      rpc: {
+        settingsList: vi.fn().mockResolvedValue({
+          settings: [
+            view({
+              key: "acp_mcp_transport",
+              valueType: "enum",
+              enumValues: ["native", "bridge"],
+              effective: "native",
+              defaultValue: "bridge",
+              lockedValues: ["bridge"],
+              lockedReason: "Requires OpenCode fork with ctx.session.tool.{execute,definitions}; use native on upstream OpenCode.",
+            }),
+            view({
+              key: "acp_native_shell_guard",
+              valueType: "boolean",
+              effective: true,
+              defaultValue: true,
+              editable: false,
+              locked: true,
+              lockedReason: "Requires OpenCode fork with ctx.session.tool for Mode A shell bridging.",
+            }),
+          ],
+          diagnostics: [],
+          ignoredKeys: [],
+        }),
+        settingsSave,
+      },
+    })
+
+    dialogSteps.push({ kind: "close" }, { kind: "close" })
+    ui.dialog.select
+      .mockResolvedValueOnce("acp_mcp_transport")
+      .mockResolvedValueOnce("bridge")
+      .mockResolvedValueOnce("acp_native_shell_guard")
+      .mockResolvedValueOnce(undefined)
+
+    await showSettings(ctx)
+
+    const transportSelect = ui.dialog.select.mock.calls[1]?.[0] as {
+      options: Array<{ value: string; disabled?: boolean; description?: string }>
+    }
+    const bridgeOpt = transportSelect.options.find((opt) => opt.value === "bridge")
+    expect(bridgeOpt?.disabled).toBe(true)
+    expect(bridgeOpt?.description).toContain("locked")
+    expect(settingsSave).not.toHaveBeenCalled()
+    expect(dialogSnapshots[0]).toContain("bridge is unavailable")
+    expect(dialogSnapshots[1]).toContain("acp_native_shell_guard is locked")
+  })
 })
 
 describe("restored regression suites (panels)", () => {

@@ -873,6 +873,11 @@ export const AntigravityV2Plugin = Plugin.define({
       configDirectory: paths.configDir,
       env: process.env,
       resolveBuiltinHome,
+      hostCapabilities: {
+        sessionTool: sessionToolAPI !== undefined,
+        mcpHost: mcpHostDetection.available,
+        toolPart: toolPartAPI !== undefined,
+      },
     })
     const emptyDoctorReport = (): DoctorReport => {
       return {

@@ -206,8 +206,13 @@ export function formatSettingProvenance(view: SettingView): string {
   if (view.restartPending) {
     parts.push("restart pending: applies on the next agy spawn")
   }
-  if (!view.editable) {
+  if (view.locked === true) {
+    parts.push(`locked: ${view.lockedReason ?? "unavailable on this OpenCode host"}`)
+  } else if (!view.editable) {
     parts.push("not editable through the dashboard")
+  }
+  if (view.hostNote !== undefined && view.locked !== true) {
+    parts.push(view.hostNote)
   }
   if (view.risk === "risky") {
     parts.push(`risk: ${view.reason ?? view.key}`)
@@ -1756,7 +1761,8 @@ async function promptSettingValue(ctx: DashboardContext, view: SettingView): Pro
   }
 
   if (view.valueType === "enum") {
-    const options: Array<{ title: string; value: string; description?: string }> = []
+    const lockedValues = new Set(view.lockedValues ?? [])
+    const options: Array<{ title: string; value: string; description?: string; disabled?: boolean }> = []
     if (view.optional === true) {
       options.push({
         title: "(unset)",
@@ -1765,10 +1771,16 @@ async function promptSettingValue(ctx: DashboardContext, view: SettingView): Pro
       })
     }
     for (const option of view.enumValues ?? []) {
+      const isLocked = lockedValues.has(option)
+      const isCurrent = view.effective === option
+      const descParts: string[] = []
+      if (isCurrent) descParts.push("current")
+      if (isLocked) descParts.push(`locked - ${view.lockedReason ?? "unavailable on this OpenCode host"}`)
       options.push({
         title: option,
         value: option,
-        description: view.effective === option ? "current" : undefined,
+        description: descParts.length > 0 ? descParts.join("; ") : undefined,
+        ...(isLocked ? { disabled: true } : {}),
       })
     }
     const current = view.effective === undefined && view.optional === true
@@ -1778,6 +1790,13 @@ async function promptSettingValue(ctx: DashboardContext, view: SettingView): Pro
         : undefined
     const selected = await openSelectDialog(ui.dialog, { title, current, options })
     if (selected === undefined) return { kind: "cancel" }
+    if (lockedValues.has(selected)) {
+      await showCardAlert(ctx, {
+        title: `${selected} is unavailable`,
+        message: view.lockedReason ?? `${view.key}=${selected} is locked on this OpenCode host.`,
+      })
+      return { kind: "invalid" }
+    }
     return { kind: "value", value: selected === UNSET_SENTINEL ? null : selected }
   }
 
@@ -1844,6 +1863,13 @@ async function loadSettingsList(ctx: DashboardContext): Promise<LoadedSettingsLi
 
 async function editAndSaveSetting(ctx: DashboardContext, view: SettingView): Promise<void> {
   const { rpc, ui } = ctx
+  if (view.locked === true) {
+    await showCardAlert(ctx, {
+      title: `${view.key} is locked`,
+      message: view.lockedReason ?? `${view.key} is unavailable on this OpenCode host.`,
+    })
+    return
+  }
   const edit = await promptSettingValue(ctx, view)
   if (edit.kind !== "value") return
   const parsed = edit.value
@@ -1900,7 +1926,7 @@ async function showAdvancedSettings(ctx: DashboardContext): Promise<void> {
     const loaded = await loadSettingsList(ctx)
     if (loaded === undefined) return
     const advancedEditable = loaded.settings.filter(
-      (view) => view.editable && ADVANCED_SETTING_KEYS.has(view.key),
+      (view) => (view.editable || view.locked === true) && ADVANCED_SETTING_KEYS.has(view.key),
     )
     if (advancedEditable.length === 0) return
 
@@ -1929,7 +1955,7 @@ export async function showSettings(ctx: DashboardContext): Promise<void> {
     if (loaded === undefined) return
     const { settings, diagnostics, ignoredKeys } = loaded
 
-    const editable = settings.filter((view) => view.editable)
+    const editable = settings.filter((view) => view.editable || view.locked === true)
     if (editable.length === 0) {
       const lines: string[] = ["No settings are editable through the dashboard."]
       for (const diagnostic of diagnostics) {

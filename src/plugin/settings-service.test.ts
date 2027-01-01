@@ -504,3 +504,84 @@ describe("SettingsService.migrate", () => {
     expect(saved.custom_unknown).toBe("keep-me");
   });
 });
+
+describe("SettingsService host capability locks", () => {
+  it("locks bridge transport and Mode A keys when ctx.session.tool is absent", async () => {
+    const f = createFixture();
+    const service = new SettingsService({
+      directory: f.directory,
+      configDirectory: f.configDir,
+      env: f.env,
+      hostCapabilities: { sessionTool: false, mcpHost: false, toolPart: false },
+    });
+
+    const { settings } = await service.list();
+    const transport = settings.find((s) => s.key === "acp_mcp_transport")!;
+    expect(transport.editable).toBe(true);
+    expect(transport.locked).toBeUndefined();
+    expect(transport.lockedValues).toEqual(["bridge"]);
+    expect(transport.lockedReason).toContain("ctx.session.tool");
+
+    for (const key of [
+      "acp_native_subagent_guard",
+      "acp_native_subagent_allowlist",
+      "acp_native_shell_guard",
+      "acp_native_shell_allowlist",
+    ]) {
+      const view = settings.find((s) => s.key === key)!;
+      expect(view.editable).toBe(false);
+      expect(view.locked).toBe(true);
+      expect(view.lockedReason).toContain("ctx.session.tool");
+    }
+
+    const expose = settings.find((s) => s.key === "acp_tool_expose")!;
+    expect(expose.editable).toBe(true);
+    expect(expose.hostNote).toContain("gamepad-list");
+
+    const blockedBridge = await service.save({
+      updates: { acp_mcp_transport: "bridge" },
+      confirmRisky: false,
+    });
+    expect(blockedBridge.ok).toBe(false);
+    if (!blockedBridge.ok) {
+      expect(blockedBridge.code).toBe("not-editable");
+      expect(blockedBridge.message).toContain("ctx.session.tool");
+    }
+
+    const blockedGuard = await service.save({
+      updates: { acp_native_shell_guard: false },
+      confirmRisky: false,
+    });
+    expect(blockedGuard.ok).toBe(false);
+    if (!blockedGuard.ok) {
+      expect(blockedGuard.code).toBe("not-editable");
+    }
+
+    const allowedNative = await service.save({
+      updates: { acp_mcp_transport: "native" },
+      confirmRisky: false,
+    });
+    expect(allowedNative.ok).toBe(true);
+    expect(f.readConfig().acp_mcp_transport).toBe("native");
+  });
+
+  it("reports tools-only host note when ctx.session.tool exists without ctx.mcp APIs", async () => {
+    const f = createFixture();
+    const service = new SettingsService({
+      directory: f.directory,
+      configDirectory: f.configDir,
+      env: f.env,
+      hostCapabilities: { sessionTool: true, mcpHost: false, toolPart: true },
+    });
+
+    const { settings } = await service.list();
+    const transport = settings.find((s) => s.key === "acp_mcp_transport")!;
+    expect(transport.lockedValues).toBeUndefined();
+    expect(transport.hostNote).toContain("tools-only");
+    const saved = await service.save({
+      updates: { acp_mcp_transport: "bridge" },
+      confirmRisky: false,
+    });
+    expect(saved.ok).toBe(true);
+  });
+});
