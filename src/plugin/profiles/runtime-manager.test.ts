@@ -529,7 +529,7 @@ describe("ProfileRuntimeManager getStackForModel", () => {
     }
   }
 
-  it("never injects AGY_CLI_AUTO_COMPACT_OVERRIDE and strips any inherited host value", async () => {
+  it("pins AGY_CLI_AUTO_COMPACT_OVERRIDE to 99% and overrides any inherited host value", async () => {
     const { manager, getSpawnCount, getSpawnedEnvs } = makeManager({
       baseEnv: { PATH: "/bin", AGY_CLI_AUTO_COMPACT_OVERRIDE: "50%" },
     })
@@ -539,7 +539,7 @@ describe("ProfileRuntimeManager getStackForModel", () => {
     expect(stack1).toBe(stack2)
     await stack1.transport.ensureConnection()
     expect(getSpawnCount()).toBe(1)
-    expect(getSpawnedEnvs()[0]!.AGY_CLI_AUTO_COMPACT_OVERRIDE).toBeUndefined()
+    expect(getSpawnedEnvs()[0]!.AGY_CLI_AUTO_COMPACT_OVERRIDE).toBe("99%")
     await manager.dispose()
   })
 })
