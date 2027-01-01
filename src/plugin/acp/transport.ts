@@ -317,6 +317,7 @@ export interface AcpTransportConfig {
     allowlist: string[]
     bridgeUrl?: string
     bridgeToken?: string
+    resolveBridgeToken?: (openCodeSessionID: string) => string | undefined
     isToolPermitted?: (toolName: string) => boolean
     mcpSurfaces?: ReadonlyArray<"tools" | "resources" | "prompts">
   }

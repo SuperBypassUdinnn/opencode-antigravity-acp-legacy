@@ -137,6 +137,16 @@ export function cleanupBridgeMcpMirrorLink(input: {
     return { entry, status: "foreign-symlink", target, reason: `points to ${currentLink}` }
   }
 
+  if (targetStat.isFile() && targetStat.size === 0) {
+    emitDiagnostic(
+      onDiagnostic,
+      "debug",
+      "Existing mirror target is an empty regular file; leaving it untouched",
+      { entry, target },
+    )
+    return { entry, status: "regular-file", target, reason: "empty file left untouched" }
+  }
+
   emitDiagnostic(
     onDiagnostic,
     "warn",
@@ -189,12 +199,15 @@ function emitDiagnostic(
   message: string,
   fields?: Record<string, unknown>,
 ): void {
+  if (onDiagnostic !== undefined) {
+    onDiagnostic(level, message, fields)
+    return
+  }
   if (level === "warn") {
     log.warn(message, fields)
   } else {
     log.debug(message, fields)
   }
-  onDiagnostic?.(level, message, fields)
 }
 
 function symlinkPointsToSource(target: string, currentLink: string, source: string): boolean {

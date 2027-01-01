@@ -190,6 +190,7 @@ function buildRuntime(
       allowlist: string[]
       bridgeUrl?: string
       bridgeToken?: string
+      resolveBridgeToken?: (openCodeSessionID: string) => string | undefined
       isToolPermitted?: (toolName: string) => boolean
       mcpSurfaces?: ReadonlyArray<"tools" | "resources" | "prompts">
     }
@@ -2737,6 +2738,69 @@ describe("Tool exposure wiring", () => {
     expect(envMap.get("ACP_TOOL_BRIDGE_URL")).toBe(bridgeUrl)
     expect(JSON.stringify(diagnostics)).not.toContain(bridgeToken)
     expect(JSON.stringify(diagnostics)).not.toContain(bridgeUrl)
+  })
+
+  it("uses per-session bridge token from resolveBridgeToken in MCP mode and never logs it", async () => {
+    const { fake, writeSpy } = spawnSpy("pong")
+    const bridgeUrl = "http://127.0.0.1:43210"
+    const globalToken = "global-token-should-not-be-used"
+    const sessionToken = "per-session-token-for-ses-1"
+    const resolveBridgeToken = vi.fn(() => sessionToken)
+    const diagnostics: string[] = []
+    const runtime = buildRuntime(fake, {
+      mcp: emptyCatalog(),
+      toolExposure: {
+        enabled: false,
+        allowlist: [],
+        bridgeUrl,
+        bridgeToken: globalToken,
+        resolveBridgeToken,
+        mcpSurfaces: ["tools", "resources", "prompts"],
+      },
+      onDiagnostic: (_level, message) => diagnostics.push(message),
+    })
+    try {
+      await runtime.startTurn({ key, modelId, contents }, { onUpdate: () => undefined })
+      await runtime.dispose()
+    } catch {
+      await runtime.dispose().catch(() => undefined)
+    }
+    expect(resolveBridgeToken).toHaveBeenCalledWith(key.openCodeSessionID)
+    const servers = resolvedFromWrites(writeSpy.mock.calls.map((call) => String(call[0])))
+    const bridge = bridgeEntry(servers)
+    expect(bridge).toBeDefined()
+    const envMap = new Map((bridge!.env ?? []).map((entry) => [entry.name, entry.value]))
+    expect(envMap.get("ACP_TOOL_BRIDGE_TOKEN")).toBe(sessionToken)
+    expect(JSON.stringify(diagnostics)).not.toContain(sessionToken)
+    expect(JSON.stringify(diagnostics)).not.toContain(globalToken)
+  })
+
+  it("fails closed without opencode-tools when resolveBridgeToken returns undefined or throws in MCP mode", async () => {
+    for (const resolver of [() => undefined, () => { throw new Error("mint boom") }]) {
+      const { fake, writeSpy } = spawnSpy("pong")
+      const diagnostics: Array<{ level: string; message: string }> = []
+      const runtime = buildRuntime(fake, {
+        mcp: emptyCatalog(),
+        toolExposure: {
+          enabled: false,
+          allowlist: [],
+          bridgeUrl: "http://127.0.0.1:43210",
+          bridgeToken: "global-token-must-not-fallback",
+          resolveBridgeToken: resolver,
+          mcpSurfaces: ["tools", "resources", "prompts"],
+        },
+        onDiagnostic: (level, message) => diagnostics.push({ level, message }),
+      })
+      try {
+        await runtime.startTurn({ key, modelId, contents }, { onUpdate: () => undefined })
+        await runtime.dispose()
+      } catch {
+        await runtime.dispose().catch(() => undefined)
+      }
+      const servers = resolvedFromWrites(writeSpy.mock.calls.map((call) => String(call[0])))
+      expect(bridgeEntry(servers)).toBeUndefined()
+      expect(diagnostics.some((d) => d.level === "warn" && d.message.includes("omitting opencode-tools"))).toBe(true)
+    }
   })
 
   it("does not inject the bridge in MCP mode with partial credentials", async () => {

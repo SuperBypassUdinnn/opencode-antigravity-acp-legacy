@@ -416,6 +416,27 @@ describe("cleanupBridgeMcpMirrorLink", () => {
     expect(diagnostics.some((d) => d.level === "warn")).toBe(true)
   })
 
+  it("leaves an empty regular file untouched with a debug diagnostic", () => {
+    const root = makeRoot()
+    const userGemini = join(root, "user", ".gemini")
+    const profileGemini = join(root, "profile", ".gemini")
+    mkdirSync(join(userGemini, "config"), { recursive: true })
+    mkdirSync(join(profileGemini, "config"), { recursive: true })
+    const target = join(profileGemini, "config", "mcp_config.json")
+    writeFileSync(target, "", "utf8")
+
+    const result = cleanupBridgeMcpMirrorLink(mirrorInput(profileGemini, userGemini))
+
+    expect(result).toEqual({
+      entry: "config/mcp_config.json",
+      status: "regular-file",
+      target,
+      reason: "empty file left untouched",
+    })
+    expect(readFileSync(target, "utf8")).toBe("")
+    expect(diagnostics.every((d) => d.level === "debug")).toBe(true)
+  })
+
   it("leaves a directory untouched with a warning", () => {
     const root = makeRoot()
     const userGemini = join(root, "user", ".gemini")

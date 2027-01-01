@@ -82,6 +82,9 @@ export interface ProfileRuntimeManagerOptions {
     entry?: string
     status?: string
   }) => void
+  // Invoked when primary session records are cleared (clearSession, non-shared
+  // profile switch, retryAfterReview) so per-session bridge tokens are revoked.
+  onSessionCleared?: (sessionID: string, scope: "all" | AcpRequestKind) => void
   // Invoked whenever a profile stack receives non-empty availableModels from
   // session/new, session/load, or session/fork.
   onAvailableModels?: (profileID: string, models: readonly AcpModelInfo[]) => void
@@ -144,6 +147,7 @@ export class ProfileRuntimeManager {
     entry?: string
     status?: string
   }) => void) | undefined
+  private readonly onSessionCleared: ((sessionID: string, scope: "all" | AcpRequestKind) => void) | undefined
   private readonly onAvailableModels: ((profileID: string, models: readonly AcpModelInfo[]) => void) | undefined
   private readonly buildProfileRuntimeEnvironment: typeof buildProfileRuntimeEnvironment
   private readonly baseEnv: NodeJS.ProcessEnv
@@ -170,6 +174,7 @@ export class ProfileRuntimeManager {
     this.forms = opts.forms
     this.onDiagnostic = opts.onDiagnostic ?? (() => {})
     this.onMcpMirrorEvent = opts.onMcpMirrorEvent
+    this.onSessionCleared = opts.onSessionCleared
     this.onAvailableModels = opts.onAvailableModels
     this.buildProfileRuntimeEnvironment = opts.buildProfileRuntimeEnvironment
     this.baseEnv = opts.baseEnv ?? process.env
@@ -295,6 +300,13 @@ export class ProfileRuntimeManager {
       if (ctx !== undefined) return ctx
     }
     return undefined
+  }
+
+  isCompactionActive(openCodeSessionID: string): boolean {
+    for (const stack of this.stacks.values()) {
+      if (stack.runtime.isCompactionActive(openCodeSessionID)) return true
+    }
+    return false
   }
 
   /**
@@ -434,6 +446,15 @@ export class ProfileRuntimeManager {
     for (const key of keys) {
       await store.remove(key)
     }
+    if (scope === "all" || scope === "primary") {
+      try {
+        this.onSessionCleared?.(sessionID, scope)
+      } catch (error) {
+        this.onDiagnostic("debug", "ACP: onSessionCleared callback failed", {
+          error: error instanceof Error ? error.name : String(error),
+        })
+      }
+    }
     return keys.length
   }
 
@@ -520,7 +541,10 @@ export class ProfileRuntimeManager {
               userGeminiRoot: join(mirrorRealHome, ".gemini"),
               onDiagnostic: this.onDiagnostic,
             })
-            const cleanupLevel = cleanup.status === "removed" ? "debug" : "warn"
+            const isEmptyRegularFile =
+              cleanup.status === "regular-file" && cleanup.reason === "empty file left untouched"
+            const cleanupLevel =
+              cleanup.status === "removed" || isEmptyRegularFile ? "debug" : "warn"
             const cleanupMessage = `acp_home_mirror "${entry}" ${cleanup.status} in derived gemini root`
             this.onDiagnostic(cleanupLevel, cleanupMessage, { entry, status: cleanup.status, target: cleanup.target, ...(cleanup.reason !== undefined ? { reason: cleanup.reason } : {}) })
             this.emitMcpMirrorEvent({ kind: "cleanup", message: cleanupMessage, entry, status: cleanup.status })

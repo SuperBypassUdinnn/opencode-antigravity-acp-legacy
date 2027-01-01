@@ -82,6 +82,7 @@ export interface LocalToolBridgeServerOptions {
   sessionTool: SessionToolAPI
   allowlist: readonly string[]
   resolveSessionContext: (conversationId: string) => SessionContext | undefined
+  isSessionCompacting?: (openCodeSessionID: string) => boolean
   listAgents?: () => Promise<ReadonlyArray<BridgeAgentSummary>>
   bridgedCalls?: BridgedCallTracker
   mcp?: LocalToolBridgeMcpOptions
@@ -91,6 +92,8 @@ export interface LocalToolBridgeServerOptions {
 export interface LocalToolBridgeServerHandle {
   url: string
   token: string
+  mintSessionToken: (openCodeSessionID: string) => string
+  revokeSessionToken: (openCodeSessionID: string) => void
   close: () => Promise<void>
 }
 
@@ -222,11 +225,31 @@ export function createBridgedCallTracker(): BridgedCallTracker {
   }
 }
 
-function isAuthorized(header: string | string[] | undefined, expected: Buffer): boolean {
-  if (typeof header !== "string") return false
-  const actual = Buffer.from(header, "utf8")
+type BridgeAuth =
+  | { kind: "global" }
+  | { kind: "session"; openCodeSessionID: string }
+
+function tokensEqual(actual: Buffer, expected: Buffer): boolean {
   if (actual.length !== expected.length) return false
   return timingSafeEqual(actual, expected)
+}
+
+function authenticateRequest(
+  header: string | string[] | undefined,
+  expectedGlobalAuth: Buffer,
+  sessionTokenAuths: ReadonlyMap<string, { expected: Buffer; openCodeSessionID: string }>,
+): BridgeAuth | undefined {
+  if (typeof header !== "string") return undefined
+  const actual = Buffer.from(header, "utf8")
+  if (tokensEqual(actual, expectedGlobalAuth)) {
+    return { kind: "global" }
+  }
+  for (const entry of sessionTokenAuths.values()) {
+    if (tokensEqual(actual, entry.expected)) {
+      return { kind: "session", openCodeSessionID: entry.openCodeSessionID }
+    }
+  }
+  return undefined
 }
 
 function writeJson(
@@ -387,6 +410,7 @@ async function authorizeMcpSurfaceRequest(
   req: IncomingMessage,
   res: ServerResponse,
   opts: LocalToolBridgeServerOptions,
+  auth: BridgeAuth,
   surface: "resources" | "prompts",
   pathname: string,
 ): Promise<{ body: Record<string, unknown>; context: SessionContext; host: BridgeMcpHostAPI; selectedServers: string[] } | undefined> {
@@ -399,7 +423,7 @@ async function authorizeMcpSurfaceRequest(
     writeJson(res, 400, { error: "invalid_json" })
     return undefined
   }
-  const authorized = validateSessionMeta(parsedBody.value, res, opts, { path: pathname })
+  const authorized = validateSessionMeta(parsedBody.value, res, opts, auth, { path: pathname }, false)
   if (authorized === undefined) return undefined
   if (opts.mcp === undefined || !opts.mcp.surfaces.includes(surface) || opts.mcp.host === undefined) {
     writeJson(res, 501, { error: "mcp_surface_unavailable", surface })
@@ -428,24 +452,46 @@ function validateSessionMeta(
   body: Record<string, unknown>,
   res: ServerResponse,
   opts: LocalToolBridgeServerOptions,
+  auth: BridgeAuth,
   diagContext: Record<string, unknown>,
+  requireMeta: boolean,
 ): SessionContext | undefined {
   const meta = isRecord(body.meta) ? body.meta : undefined
   const conversationId = nonEmptyString(meta?.[CONVERSATION_ID_META_KEY])
+  let context: SessionContext | undefined
   if (conversationId === undefined) {
-    opts.onDiagnostic?.("warn", "expose: bridge request rejected", { reason: "missing_conversation_id", ...diagContext })
-    writeJson(res, 403, { error: "forbidden", reason: "missing_conversation_id" })
-    return undefined
+    if (!requireMeta && auth.kind === "session") {
+      context = { openCodeSessionID: auth.openCodeSessionID, isAux: false }
+      opts.onDiagnostic?.("debug", "expose: bridge request used session token fallback", {
+        reason: "session_token_fallback",
+        ...diagContext,
+      })
+    } else {
+      opts.onDiagnostic?.("warn", "expose: bridge request rejected", { reason: "missing_conversation_id", ...diagContext })
+      writeJson(res, 403, { error: "forbidden", reason: "missing_conversation_id" })
+      return undefined
+    }
+  } else {
+    context = opts.resolveSessionContext(conversationId)
+    if (context === undefined) {
+      opts.onDiagnostic?.("warn", "expose: bridge request rejected", { reason: "unknown_session", ...diagContext })
+      writeJson(res, 403, { error: "forbidden", reason: "unknown_session" })
+      return undefined
+    }
+    if (context.isAux) {
+      opts.onDiagnostic?.("warn", "expose: bridge request rejected", { reason: "auxiliary_session", ...diagContext })
+      writeJson(res, 403, { error: "forbidden", reason: "auxiliary_session" })
+      return undefined
+    }
+    if (auth.kind === "session" && context.openCodeSessionID !== auth.openCodeSessionID) {
+      opts.onDiagnostic?.("warn", "expose: bridge request rejected", { reason: "session_token_mismatch", ...diagContext })
+      writeJson(res, 403, { error: "forbidden", reason: "session_token_mismatch" })
+      return undefined
+    }
   }
-  const context = opts.resolveSessionContext(conversationId)
-  if (context === undefined) {
-    opts.onDiagnostic?.("warn", "expose: bridge request rejected", { reason: "unknown_session", ...diagContext })
-    writeJson(res, 403, { error: "forbidden", reason: "unknown_session" })
-    return undefined
-  }
-  if (context.isAux) {
-    opts.onDiagnostic?.("warn", "expose: bridge request rejected", { reason: "auxiliary_session", ...diagContext })
-    writeJson(res, 403, { error: "forbidden", reason: "auxiliary_session" })
+  if (opts.isSessionCompacting?.(context.openCodeSessionID) === true) {
+    opts.onDiagnostic?.("warn", "expose: bridge request rejected", { reason: "compaction_in_progress", ...diagContext })
+    writeJson(res, 403, { error: "forbidden", reason: "compaction_in_progress" })
     return undefined
   }
   return context
@@ -455,6 +501,7 @@ async function authorizeBridgeCall(
   req: IncomingMessage,
   res: ServerResponse,
   opts: LocalToolBridgeServerOptions,
+  auth: BridgeAuth,
 ): Promise<AuthorizedCall | undefined> {
   const parsedBody = await readJsonBody(req)
   if (!parsedBody.ok) {
@@ -470,7 +517,7 @@ async function authorizeBridgeCall(
     writeJson(res, 400, { error: "invalid_tool_name" })
     return undefined
   }
-  const context = validateSessionMeta(parsedBody.value, res, opts, { tool: name })
+  const context = validateSessionMeta(parsedBody.value, res, opts, auth, { tool: name }, true)
   if (context === undefined) return undefined
   return { ok: true, name, args: parsedBody.value.arguments ?? {}, context }
 }
@@ -566,8 +613,9 @@ async function handleToolsCall(
   req: IncomingMessage,
   res: ServerResponse,
   opts: LocalToolBridgeServerOptions,
+  auth: BridgeAuth,
 ): Promise<void> {
-  const call = await authorizeBridgeCall(req, res, opts)
+  const call = await authorizeBridgeCall(req, res, opts, auth)
   if (call === undefined) return
   const capabilityFactory = Object.hasOwn(CAPABILITIES, call.name) ? CAPABILITIES[call.name] : undefined
   if (capabilityFactory !== undefined) {
@@ -581,8 +629,9 @@ async function handleResourcesList(
   req: IncomingMessage,
   res: ServerResponse,
   opts: LocalToolBridgeServerOptions,
+  bridgeAuth: BridgeAuth,
 ): Promise<void> {
-  const auth = await authorizeMcpSurfaceRequest(req, res, opts, "resources", "/resources/list")
+  const auth = await authorizeMcpSurfaceRequest(req, res, opts, bridgeAuth, "resources", "/resources/list")
   if (auth === undefined) return
   let catalog: unknown
   try {
@@ -608,8 +657,9 @@ async function handleResourceTemplatesList(
   req: IncomingMessage,
   res: ServerResponse,
   opts: LocalToolBridgeServerOptions,
+  bridgeAuth: BridgeAuth,
 ): Promise<void> {
-  const auth = await authorizeMcpSurfaceRequest(req, res, opts, "resources", "/resources/templates/list")
+  const auth = await authorizeMcpSurfaceRequest(req, res, opts, bridgeAuth, "resources", "/resources/templates/list")
   if (auth === undefined) return
   let catalog: unknown
   try {
@@ -635,8 +685,9 @@ async function handleResourcesRead(
   req: IncomingMessage,
   res: ServerResponse,
   opts: LocalToolBridgeServerOptions,
+  bridgeAuth: BridgeAuth,
 ): Promise<void> {
-  const auth = await authorizeMcpSurfaceRequest(req, res, opts, "resources", "/resources/read")
+  const auth = await authorizeMcpSurfaceRequest(req, res, opts, bridgeAuth, "resources", "/resources/read")
   if (auth === undefined) return
   const uri = nonEmptyString(auth.body.uri)
   if (uri === undefined) {
@@ -734,8 +785,9 @@ async function handlePromptsList(
   req: IncomingMessage,
   res: ServerResponse,
   opts: LocalToolBridgeServerOptions,
+  bridgeAuth: BridgeAuth,
 ): Promise<void> {
-  const auth = await authorizeMcpSurfaceRequest(req, res, opts, "prompts", "/prompts/list")
+  const auth = await authorizeMcpSurfaceRequest(req, res, opts, bridgeAuth, "prompts", "/prompts/list")
   if (auth === undefined) return
   let promptList: unknown
   try {
@@ -761,8 +813,9 @@ async function handlePromptsGet(
   req: IncomingMessage,
   res: ServerResponse,
   opts: LocalToolBridgeServerOptions,
+  bridgeAuth: BridgeAuth,
 ): Promise<void> {
-  const auth = await authorizeMcpSurfaceRequest(req, res, opts, "prompts", "/prompts/get")
+  const auth = await authorizeMcpSurfaceRequest(req, res, opts, bridgeAuth, "prompts", "/prompts/get")
   if (auth === undefined) return
   const name = nonEmptyString(auth.body.name)
   if (name === undefined) {
@@ -869,6 +922,27 @@ export async function startLocalToolBridgeServer(
 ): Promise<LocalToolBridgeServerHandle> {
   const token = randomBytes(32).toString("hex")
   const expectedAuth = Buffer.from(`Bearer ${token}`, "utf8")
+  const sessionTokenAuths = new Map<string, { token: string; expected: Buffer; openCodeSessionID: string }>()
+
+  const mintSessionToken = (openCodeSessionID: string): string => {
+    const trimmed = nonEmptyString(openCodeSessionID)
+    if (trimmed === undefined) {
+      throw new Error("cannot mint bridge session token for empty session id")
+    }
+    const existing = sessionTokenAuths.get(trimmed)
+    if (existing !== undefined) return existing.token
+    const sessionToken = randomBytes(32).toString("hex")
+    sessionTokenAuths.set(trimmed, {
+      token: sessionToken,
+      expected: Buffer.from(`Bearer ${sessionToken}`, "utf8"),
+      openCodeSessionID: trimmed,
+    })
+    return sessionToken
+  }
+
+  const revokeSessionToken = (openCodeSessionID: string): void => {
+    sessionTokenAuths.delete(openCodeSessionID)
+  }
 
   const server = createServer((req, res) => {
     const pathname = (req.url ?? "").split("?")[0] ?? ""
@@ -885,7 +959,8 @@ export async function startLocalToolBridgeServer(
       writeJson(res, 405, { error: "method_not_allowed" })
       return
     }
-    if (!isAuthorized(req.headers.authorization, expectedAuth)) {
+    const bridgeAuth = authenticateRequest(req.headers.authorization, expectedAuth, sessionTokenAuths)
+    if (bridgeAuth === undefined) {
       opts.onDiagnostic?.("warn", "expose: unauthorized bridge request", { path: pathname })
       writeJson(res, 401, { error: "unauthorized" })
       return
@@ -894,17 +969,17 @@ export async function startLocalToolBridgeServer(
     if (pathname === "/tools/list") {
       task = handleToolsList(res, opts)
     } else if (pathname === "/tools/call") {
-      task = handleToolsCall(req, res, opts)
+      task = handleToolsCall(req, res, opts, bridgeAuth)
     } else if (pathname === "/resources/list") {
-      task = handleResourcesList(req, res, opts)
+      task = handleResourcesList(req, res, opts, bridgeAuth)
     } else if (pathname === "/resources/templates/list") {
-      task = handleResourceTemplatesList(req, res, opts)
+      task = handleResourceTemplatesList(req, res, opts, bridgeAuth)
     } else if (pathname === "/resources/read") {
-      task = handleResourcesRead(req, res, opts)
+      task = handleResourcesRead(req, res, opts, bridgeAuth)
     } else if (pathname === "/prompts/list") {
-      task = handlePromptsList(req, res, opts)
+      task = handlePromptsList(req, res, opts, bridgeAuth)
     } else {
-      task = handlePromptsGet(req, res, opts)
+      task = handlePromptsGet(req, res, opts, bridgeAuth)
     }
     void task.catch((err) => {
       opts.onDiagnostic?.("warn", "expose: bridge handler error", {
@@ -938,6 +1013,7 @@ export async function startLocalToolBridgeServer(
   let closePromise: Promise<void> | null = null
   const close = (): Promise<void> => {
     if (closePromise !== null) return closePromise
+    sessionTokenAuths.clear()
     closePromise = new Promise<void>((resolve, reject) => {
       server.closeAllConnections?.()
       server.close((err) => {
@@ -948,5 +1024,5 @@ export async function startLocalToolBridgeServer(
     return closePromise
   }
 
-  return { url, token, close }
+  return { url, token, mintSessionToken, revokeSessionToken, close }
 }

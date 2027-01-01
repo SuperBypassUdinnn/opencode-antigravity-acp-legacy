@@ -111,6 +111,7 @@ function makeManager(overrides: {
     entry?: string
     status?: string
   }) => void
+  onSessionCleared?: (sessionID: string, scope: "all" | "primary" | "title" | "compaction" | "generate") => void
 } = {}): {
   manager: ProfileRuntimeManager
   storage: { get: (key: string) => Promise<unknown>; set: (key: string, value: unknown) => Promise<void>; remove: (key: string) => Promise<void> }
@@ -164,6 +165,7 @@ function makeManager(overrides: {
     onDiagnostic: overrides.onDiagnostic,
     ...(overrides.onAvailableModels !== undefined ? { onAvailableModels: overrides.onAvailableModels } : {}),
     ...(overrides.onMcpMirrorEvent !== undefined ? { onMcpMirrorEvent: overrides.onMcpMirrorEvent } : {}),
+    ...(overrides.onSessionCleared !== undefined ? { onSessionCleared: overrides.onSessionCleared } : {}),
   })
   return {
     manager,
@@ -1535,6 +1537,42 @@ describe("ProfileRuntimeManager bridge mirror handling", () => {
           "ACP: failed to request MCP catalog refresh on a profile stack",
           expect.objectContaining({ error: "Error" }),
         )
+      } finally {
+        await manager.dispose()
+      }
+    })
+  })
+
+  describe("onSessionCleared and isCompactionActive", () => {
+    it("notifies onSessionCleared when primary or all records are cleared, not for aux-only scopes", async () => {
+      const cleared: Array<{ sessionID: string; scope: string }> = []
+      const { manager } = makeManager({
+        onSessionCleared: (sessionID, scope) => cleared.push({ sessionID, scope }),
+      })
+      try {
+        await manager.clearSessionRecords("alpha", "ses_1", "title")
+        expect(cleared).toEqual([])
+
+        await manager.clearSessionRecords("alpha", "ses_1", "primary")
+        expect(cleared).toEqual([{ sessionID: "ses_1", scope: "primary" }])
+
+        await manager.clearSessionRecords("alpha", "ses_2", "all")
+        expect(cleared).toEqual([
+          { sessionID: "ses_1", scope: "primary" },
+          { sessionID: "ses_2", scope: "all" },
+        ])
+      } finally {
+        await manager.dispose()
+      }
+    })
+
+    it("delegates isCompactionActive across live stacks", async () => {
+      const { manager } = makeManager()
+      const stackA = manager.getStack(stackInfo("alpha", tempProfileHome()))
+      vi.spyOn(stackA.runtime, "isCompactionActive").mockImplementation((id) => id === "ses_compacting")
+      try {
+        expect(manager.isCompactionActive("ses_compacting")).toBe(true)
+        expect(manager.isCompactionActive("ses_other")).toBe(false)
       } finally {
         await manager.dispose()
       }

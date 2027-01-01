@@ -251,6 +251,7 @@ export interface AcpRuntimeOptions {
     allowlist: string[]
     bridgeUrl?: string
     bridgeToken?: string
+    resolveBridgeToken?: (openCodeSessionID: string) => string | undefined
     isToolPermitted?: (toolName: string) => boolean
     mcpSurfaces?: ReadonlyArray<"tools" | "resources" | "prompts">
   }
@@ -491,6 +492,7 @@ export class AcpRuntime {
     allowlist: string[]
     bridgeUrl?: string
     bridgeToken?: string
+    resolveBridgeToken?: (openCodeSessionID: string) => string | undefined
     isToolPermitted?: (toolName: string) => boolean
     mcpSurfaces?: ReadonlyArray<"tools" | "resources" | "prompts">
   }
@@ -1260,7 +1262,7 @@ export class AcpRuntime {
     // take effect without restarting agy. Auxiliary turns always receive []
     // and never call mcp.list() or inject opencode-tools.
     const primary = isPrimaryKey(input.key)
-    const mcpServers = primary ? await this.resolveLiveMcpServers() : []
+    const mcpServers = primary ? await this.resolveLiveMcpServers(input.key.openCodeSessionID) : []
     const liveMcpSig = mcpSignature(mcpServers)
     attempt.mcpCount = mcpServers.length
 
@@ -2182,6 +2184,18 @@ export class AcpRuntime {
     return { openCodeSessionID, isAux: this.auxAgySessionIds.has(agySessionId) }
   }
 
+  /**
+   * True when the given OpenCode session currently has an active in-place
+   * compaction turn on this runtime. Used by the loopback bridge to reject
+   * bridge calls with 403 `compaction_in_progress`.
+   */
+  isCompactionActive(openCodeSessionID: string): boolean {
+    for (const agySessionID of this.activeCompactionAgySessionIds) {
+      if (this.agyToOpenCodeSession.get(agySessionID) === openCodeSessionID) return true
+    }
+    return false
+  }
+
   forgetSession(
     openCodeSessionID: string,
     scope: "all" | AcpRequestKind = "all",
@@ -2396,7 +2410,7 @@ export class AcpRuntime {
     }
 
     const sessionCwd = input.cwd !== undefined && input.cwd.length > 0 ? input.cwd : this.cwd
-    const mcpServers = await this.resolveLiveMcpServers()
+    const mcpServers = await this.resolveLiveMcpServers(openCodeSessionID)
     let activePending = pending
     if (!isNudge) {
       if (typeof conn.forkSession !== "function") {
@@ -2572,7 +2586,7 @@ export class AcpRuntime {
       )
       return
     }
-    const mcpServers = opts?.mcpServers ?? await this.resolveLiveMcpServers()
+    const mcpServers = opts?.mcpServers ?? await this.resolveLiveMcpServers(openCodeSessionID)
     const liveMcpSig = mcpSignature(mcpServers)
     const sessionCwd = opts?.cwd ?? this.cwd
     try {
@@ -2690,7 +2704,7 @@ export class AcpRuntime {
    * failure logs a warning and falls back to an empty catalog list so the turn
    * proceeds without catalog servers.
    */
-  private async resolveLiveMcpServers(): Promise<AcpMcpServer[]> {
+  private async resolveLiveMcpServers(openCodeSessionID?: string): Promise<AcpMcpServer[]> {
     const start = Date.now()
     let servers: AcpMcpServer[]
     try {
@@ -2704,7 +2718,7 @@ export class AcpRuntime {
       })
       servers = []
     }
-    return this.maybeAppendBridge(servers)
+    return this.maybeAppendBridge(servers, openCodeSessionID)
   }
 
   /**
@@ -2783,19 +2797,42 @@ export class AcpRuntime {
    * the catalog returned, so catalog servers are preserved. Never logs bridge
    * credentials, URLs, or allowlist entries beyond counts.
    */
-  private maybeAppendBridge(servers: AcpMcpServer[]): AcpMcpServer[] {
+  private maybeAppendBridge(servers: AcpMcpServer[], openCodeSessionID?: string): AcpMcpServer[] {
     const exposure = this.toolExposure
     if (!exposure || (!exposure.enabled && exposure.mcpSurfaces === undefined)) return servers
+    let bridgeToken = exposure.bridgeToken
+    if (exposure.mcpSurfaces !== undefined && exposure.resolveBridgeToken !== undefined) {
+      if (nonEmptyString(openCodeSessionID) === undefined) {
+        this.onDiagnostic("warn", "ACP: bridge session token requested without session id; omitting opencode-tools")
+        return servers
+      }
+      try {
+        const minted = nonEmptyString(exposure.resolveBridgeToken(openCodeSessionID!))
+        if (minted === undefined) {
+          this.onDiagnostic("warn", "ACP: failed to mint per-session bridge token; omitting opencode-tools", {
+            openCodeSessionID,
+          })
+          return servers
+        }
+        bridgeToken = minted
+      } catch (error) {
+        this.onDiagnostic("warn", "ACP: per-session bridge token resolver threw; omitting opencode-tools", {
+          openCodeSessionID,
+          errorType: error instanceof Error ? error.name : typeof error,
+        })
+        return servers
+      }
+    }
     const bridge = buildBridgeEntry({
       allowlist: exposure.allowlist,
       bridgeUrl: exposure.bridgeUrl,
-      bridgeToken: exposure.bridgeToken,
+      bridgeToken,
       mcpSurfaces: exposure.mcpSurfaces,
     })
     if (bridge === null) return servers
     const bridgeActive =
       nonEmptyString(exposure.bridgeUrl) !== undefined &&
-      nonEmptyString(exposure.bridgeToken) !== undefined
+      nonEmptyString(bridgeToken) !== undefined
     const capabilityCount = bridgeActive
       ? expandAllowlistTokens(exposure.allowlist).filter((token) => !HARD_DENYLIST.has(token)).length
       : normalizeAllowlist(exposure.allowlist).length

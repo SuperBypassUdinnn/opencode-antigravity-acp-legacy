@@ -317,6 +317,7 @@ export const AntigravityV2Plugin = Plugin.define({
             sessionTool: sessionToolAPI,
             allowlist: exposeAllowlist,
             resolveSessionContext: (conversationId) => manager?.resolveSessionContext(conversationId),
+            isSessionCompacting: (sessionID) => manager?.isCompactionActive(sessionID) ?? false,
             listAgents: () => listBridgeAgents(ctx.agent),
             bridgedCalls,
             onDiagnostic,
@@ -337,6 +338,7 @@ export const AntigravityV2Plugin = Plugin.define({
             sessionTool: sessionToolAPI,
             allowlist: plan.toolAllowlist,
             resolveSessionContext: (conversationId) => manager?.resolveSessionContext(conversationId),
+            isSessionCompacting: (sessionID) => manager?.isCompactionActive(sessionID) ?? false,
             listAgents: () => listBridgeAgents(ctx.agent),
             bridgedCalls,
             onDiagnostic,
@@ -586,8 +588,13 @@ export const AntigravityV2Plugin = Plugin.define({
           ? {
               bridgeUrl: bridgeServer.url,
               bridgeToken: bridgeServer.token,
+              ...(mcpTransport === "bridge"
+                ? {
+                    resolveBridgeToken: (sessionID: string) => bridgeServer?.mintSessionToken(sessionID),
+                    mcpSurfaces: plan.mcpSurfaces,
+                  }
+                : {}),
               isToolPermitted,
-              ...(mcpTransport === "bridge" ? { mcpSurfaces: plan.mcpSurfaces } : {}),
             }
           : {}),
       },
@@ -665,6 +672,9 @@ export const AntigravityV2Plugin = Plugin.define({
             error: error instanceof Error ? error.message : String(error),
           })
         }
+      },
+      onSessionCleared: (sessionID) => {
+        bridgeServer?.revokeSessionToken(sessionID)
       },
     })
     manager.setNativeSubagentBridged(nativeSubagentBridged)
@@ -1200,6 +1210,7 @@ export const AntigravityV2Plugin = Plugin.define({
           }
         }
         subagentSessions.onParentTurnEnd?.({ openCodeSessionID: sessionID, outcome: "cancelled" })
+        bridgeServer?.revokeSessionToken(sessionID)
         await activeManager.clearSession(sessionID)
         await acpFormGateway.cancelAll(sessionID).catch((error) => {
           onDiagnostic("warn", "ACP: failed to cancel pending forms", {
