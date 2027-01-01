@@ -301,6 +301,45 @@ The bridge never forwards OpenCode tool definitions into agy, and generic
 in-session execution of OpenCode tools stays parked on upstream
 `anomalyco/opencode#47541` and `#71839`.
 
+## MCP transport: native (default) vs bridge
+
+`acp_mcp_transport` (`"native"` default, `"bridge"` opt-in) selects how OpenCode
+MCP capabilities reach `agy`:
+
+- `native` (default): current behavior — `acp_home_mirror` symlinks user-level
+  Gemini config assets (including `config/mcp_config.json`) into each derived
+  profile root, and `createOpencodeMcpCatalog` mirrors enabled OpenCode MCP
+  servers into each `agy acp` session as native `mcpServers`. Kept as the
+  escape hatch.
+- `bridge`: all OpenCode MCP tools, resources, and prompts reach `agy` only
+  through the single `opencode-tools` loopback bridge (one `opencode-tools`
+  MCP server per host process, owned by OpenCode). In bridge mode:
+  - `config/mcp_config.json` is ignored in `acp_home_mirror` with a doctor
+    diagnostic; only plugin-owned mirror symlinks are removed from derived
+    profile roots, while foreign symlinks and regular files are preserved with
+    warnings.
+  - ACP `mcpServers` carries no native OpenCode MCP server definitions; derived
+    profiles spawn no native MCP children from the plugin (`agy usage --json`
+    stays MCP-free).
+  - MCP exposure works independently of `acp_tool_expose`: with
+    `acp_tool_expose: false` the bridge still exposes selected MCP tools,
+    resources, and prompts through `opencode-tools`, while built-in/local
+    OpenCode tool exposure stays gated by `acp_tool_expose` plus
+    `acp_tool_expose_allowlist`.
+  - On older hosts without `ctx.session.tool` the bridge fails closed (no native
+    MCP fallback); hosts with `ctx.session.tool` but without the resources and
+    prompts `ctx.mcp` methods degrade to tools-only with a doctor warning.
+  - Resources and prompts requests require
+    `_meta["antigravity.google/conversation_id"]` resolving to a non-aux session
+    (403 otherwise); aux sessions stay tool-free.
+- Bridge mode is opt-in and the default stays `native` until owner-driven live
+  end-to-end parity proves bridge mode.
+
+Live end-to-end verification against real `agy` in bridge mode — including the
+`_meta` conversation-id trace on resources/prompts and prompt-surface exposure
+— is owner-driven and NOT PERFORMED here; `script/test-acp-integration.mjs`
+carries the scripted (unrun) bridge scenarios.
+
 ## npm name caveat
 
 The npm name `opencode-antigravity-acp` is taken by an unrelated plugin. The local

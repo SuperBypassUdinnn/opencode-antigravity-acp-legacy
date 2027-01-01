@@ -6,7 +6,7 @@ Detailed design reference extracted from [ARCHITECTURE.md](../ARCHITECTURE.md). 
 
 `prepareNamedProfileHome` rejects `/`, the real `HOME`, ancestors of real `HOME`, system directories, symlinked final paths, duplicate paths, and nested account paths. Plugin-owned directories use a stable UUID directory under `profilesDir/<storageId>/home` (mode `0700`) with an `.opencode-antigravity-acp-owner.json` marker (`{ version: 2, storageId, profileId }`). Existing directories with v1 markers (`{ version: 1, profileId }`) remain recognized as `"plugin"` owned without moving directories on disk. Pre-existing custom absolute directories remain `ownership: "user"` without writing a marker. `removeProfileHome` removes only a non-symlink plugin-marked directory with a matching id and never deletes symlink targets outside the directory.
 
-Under Config v3 (`config_version: 3`, 36 keys), `accounts` maps opaque account IDs (`ACCOUNT_ID_REGEX`: existing legacy slugs matching `/^[a-z0-9][a-z0-9_-]{0,31}$/` excluding reserved `"default"`, plus lowercase UUIDv4 IDs for new login-created accounts) to `{ home: string }`, and `default_account` defaults to `""` when zero accounts exist. `max_profiles`, `builtin_profile_name`, and `acp_footer_show_profile` are retired in `OBSOLETE_CONFIG_KEYS`. The legacy id `"default"` (`RESERVED_LEGACY_PROFILE_ID`) continues to alias `"system"` when reading legacy config, bindings, or health records.
+Under Config v3 (`config_version: 3`, 37 keys), `accounts` maps opaque account IDs (`ACCOUNT_ID_REGEX`: existing legacy slugs matching `/^[a-z0-9][a-z0-9_-]{0,31}$/` excluding reserved `"default"`, plus lowercase UUIDv4 IDs for new login-created accounts) to `{ home: string }`, and `default_account` defaults to `""` when zero accounts exist. `max_profiles`, `builtin_profile_name`, and `acp_footer_show_profile` are retired in `OBSOLETE_CONFIG_KEYS`. The legacy id `"default"` (`RESERVED_LEGACY_PROFILE_ID`) continues to alias `"system"` when reading legacy config, bindings, or health records.
 
 When derived roots are active (`acp_gemini_dir === ""` and `acp_mcp_scope === "managed"`), every account is uniform and deletable, including migrated `system` (`builtin: false`, `ownership: "plugin"`). `legacyMode` remains strictly as an internal escape hatch when `acp_gemini_dir` is non-empty, `acp_mcp_scope !== "managed"`, or `migrateLegacyManagedRoot` falls back after a cross-device or permission error.
 
@@ -37,6 +37,18 @@ Existing real `conversations/` directories migrate regular files (`.db`, `-wal`,
 ## Dotfile linking
 
 `linkProfileDotfiles` links only exact regular files from the S1-approved allowlist (empty when S1 approved none), skips missing sources, rejects excluded credential paths and symlink-escaping paths, and creates real intermediate directories. Writes through a link reach the real user file.
+
+### Home mirror under bridge transport (`acp_mcp_transport: bridge`)
+
+`ensureHomeMirror`/`cleanupBridgeMcpMirrorLink` in `src/plugin/profiles/home-mirror.ts` run per derived profile root in `ProfileRuntimeManager` stack creation:
+
+- The `config/mcp_config.json` entry in `acp_home_mirror` is ignored with a warning diagnostic (`acp_home_mirror entry "config/mcp_config.json" is ignored while acp_mcp_transport is "bridge"`); `config/mcp_config.json` is never mirrored into derived profile roots in bridge mode.
+- Only verified plugin-owned mirror symlinks are removed (`cleanupBridgeMcpMirrorLink` checks the link target equals `<REAL_HOME>/.gemini/config/mcp_config.json` before unlinking). Removal is logged at debug; failure to read/remove is a warning and the link is left untouched.
+- Foreign symlinks (pointing elsewhere) and regular files/directories at the mirror target are preserved with warnings and never overwritten or deleted; user Gemini roots are never written.
+- Remaining allowlisted `acp_home_mirror` entries (for example `config/skills.json`) are still mirrored exactly as in native mode.
+- For user-owned or legacy Gemini roots (explicit `acp_gemini_dir`, non-managed `acp_mcp_scope`, or `legacyMode`) the plugin never modifies the root and emits a warning that native MCP configuration there may still load while bridge remains active.
+
+Doctor/TUI MCP diagnostics fields (`mcp` section of the doctor report): `transport` (`native`/`bridge`), `bridge.active`, `bridge.surfaces`, `bridge.degraded`, `bridge.missingHostApis`, `bridge.failClosedReason`, `ignoredHomeMirrorEntries`, `customRootWarnings`, `mirrorDiagnostics`, and `reloadFailures`. All messages are content-free (no secrets or raw home paths); raw paths appear only in structured `onDiagnostic` fields.
 
 ## Environment construction
 
@@ -75,7 +87,7 @@ Defines 18 methods under `antigravity.dashboard` (`profileCreate` and `profileRe
 | `accountRetryAfterReview` | `{ accountID }` | Explicitly clears `account/health` bench and resets stale session records |
 | `accountModels` | `{ accountID?, sessionID?, force? }` | Returns live/cached available models for the account |
 | `quotaGet` | `{ accountID, force? }` | On-demand cached quota (60s TTL unless `force: true`; per-account single-flight and isolated temporary HOME) |
-| `settingsList` | `{}` | Returns all 36 registry settings with provenance and diagnostics |
+| `settingsList` | `{}` | Returns all 37 registry settings with provenance and diagnostics |
 | `settingsSave` | `{ updates, confirmRisky }` | Validates and saves user config atomically; rejects risky writes without `confirmRisky: true` |
 | `migrate` | `{}` | Explicit config migration (`reason: "explicit-migration"`), refusing invalid JSON |
 | `doctor` | `{}` | Aggregated `DoctorReport` with cached active-account email attached in memory |

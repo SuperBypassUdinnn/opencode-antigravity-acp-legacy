@@ -14,6 +14,13 @@
  *
  * Exit code 0 when every requested check passes or is explicitly not
  * performed, 1 when a requested check fails.
+ *
+ * Bridge-mode end-to-end through `opencode run` (opencode-tools configured for
+ * the agy session, no native mcpServers, no plugin-owned mcp_config.json mirror
+ * symlink) lives in script/test-acp-integration.mjs: this suite drives raw
+ * AcpTransport against real agy without the OpenCode host harness, so it cannot
+ * assert host-level bridge configuration or mirror handling. checkExpose covers
+ * the permission-gated bridged call through the loopback server.
  */
 import { execFileSync, spawn } from "node:child_process"
 import { createServer } from "node:net"
