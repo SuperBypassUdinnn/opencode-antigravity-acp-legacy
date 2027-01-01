@@ -41,6 +41,7 @@ describe("policy-enforcer hook main", () => {
     guardEnabled?: boolean
     shellBridged?: boolean
     shellGuardEnabled?: boolean
+    externalRulesPath?: string
     conversations?: Record<string, { openCodeSessionID?: string; allowNativeInvokeSubagent?: boolean; allowNativeRunCommand?: boolean }>
   } = {}): void {
     writePolicyEnforcerStateAtomic(
@@ -50,6 +51,7 @@ describe("policy-enforcer hook main", () => {
         guardEnabled: overrides.guardEnabled ?? true,
         shellBridged: overrides.shellBridged,
         shellGuardEnabled: overrides.shellGuardEnabled,
+        externalRulesPath: overrides.externalRulesPath,
         conversations: overrides.conversations ?? {},
       }),
     )
@@ -214,5 +216,67 @@ describe("policy-enforcer hook main", () => {
       stdout: "{}",
       exitCode: 0,
     })
+  })
+
+  it("loads external protected-root and claim-registry rules and fails open when missing or corrupt", () => {
+    const repo = join(root, "protected-repo")
+    const rulesPath = join(root, "external-rules.json")
+    const registryPath = join(root, "registry.json")
+    writeState({
+      subagentBridged: false,
+      shellBridged: false,
+      shellGuardEnabled: false,
+      externalRulesPath: rulesPath,
+      conversations: {
+        "conv-1": { openCodeSessionID: "ses_alpha123", allowNativeRunCommand: true },
+      },
+    })
+
+    // Missing external-rules.json fails open silently (no log noise for upstream users).
+    const editPayload = JSON.stringify({
+      toolCall: { name: "write_file", input: { Path: join(repo, "file.md") } },
+      conversationId: "conv-1",
+    })
+    expect(main(["node", "agy-policy-enforcer.js", statePath], editPayload)).toEqual({
+      stdout: "{}",
+      exitCode: 0,
+    })
+    expect(existsSync(logPath)).toBe(false)
+
+    // Valid rules deny main-tree write_file and foreign-claimed worktree edit.
+    writeFileSync(
+      rulesPath,
+      JSON.stringify({ protectedRoots: [repo], claimRegistryPath: registryPath, claimTtlMs: 60_000 }),
+      "utf8",
+    )
+    const deniedMain = JSON.parse(
+      main(["node", "agy-policy-enforcer.js", statePath], editPayload).stdout,
+    ) as { decision?: string; reason?: string }
+    expect(deniedMain.decision).toBe("deny")
+    expect(deniedMain.reason).toContain(".worktrees/alpha123/file.md")
+
+    const claimedWtFile = join(repo, ".worktrees", "other999", "doc.md")
+    writeFileSync(
+      registryPath,
+      JSON.stringify({ version: 1, claims: { [claimedWtFile]: [{ s: "ses_other", t: Date.now() }] } }),
+      "utf8",
+    )
+    const wtPayload = JSON.stringify({
+      toolCall: { name: "edit_file", input: { Path: claimedWtFile } },
+      conversationId: "conv-1",
+    })
+    const deniedClaim = JSON.parse(
+      main(["node", "agy-policy-enforcer.js", statePath], wtPayload).stdout,
+    ) as { decision?: string; reason?: string }
+    expect(deniedClaim.decision).toBe("deny")
+    expect(deniedClaim.reason).toContain("ses_other")
+
+    // Corrupt external rules fail open and record policy.log.
+    writeFileSync(rulesPath, "{broken", "utf8")
+    expect(main(["node", "agy-policy-enforcer.js", statePath], editPayload)).toEqual({
+      stdout: "{}",
+      exitCode: 0,
+    })
+    expect(readFileSync(logPath, "utf8")).toContain("external-rules-corrupt")
   })
 })

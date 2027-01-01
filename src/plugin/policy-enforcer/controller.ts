@@ -16,6 +16,7 @@ export interface PolicyEnforcerControllerOptions {
   shellBridged?: boolean
   allowlist?: readonly string[]
   shellAllowlist?: readonly string[]
+  externalRulesPath?: string
   onDiagnostic?: (
     level: "warn" | "debug",
     message: string,
@@ -40,6 +41,7 @@ export class PolicyEnforcerController {
   private shellBridged: boolean
   private readonly shellAllowlist: Set<string>
   private readonly allowlist: Set<string>
+  private readonly externalRulesPath: string | undefined
   private readonly rootsByStatePath = new Map<string, PolicyRoot>()
   private readonly profileStatePaths = new Map<string, string>()
   private readonly onDiagnostic: PolicyEnforcerControllerOptions["onDiagnostic"]
@@ -51,6 +53,10 @@ export class PolicyEnforcerController {
     this.shellBridged = opts.shellBridged === true
     this.shellAllowlist = new Set((opts.shellAllowlist ?? []).filter((id) => id.length > 0))
     this.allowlist = new Set((opts.allowlist ?? []).filter((id) => id.length > 0))
+    this.externalRulesPath =
+      typeof opts.externalRulesPath === "string" && opts.externalRulesPath.length > 0
+        ? opts.externalRulesPath
+        : undefined
     this.onDiagnostic = opts.onDiagnostic
   }
 
@@ -126,6 +132,7 @@ export class PolicyEnforcerController {
       subagentBridged: this.subagentBridged,
       shellGuardEnabled: this.shellGuardEnabled,
       shellBridged: this.shellBridged,
+      ...(this.externalRulesPath !== undefined ? { externalRulesPath: this.externalRulesPath } : {}),
       conversations,
     })
   }
