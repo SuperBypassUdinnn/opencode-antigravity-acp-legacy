@@ -2088,7 +2088,7 @@ describe("showQuickAccountPicker", () => {
 })
 
 describe("showSettings (nested ESC + typed editors + multiline prompts)", () => {
-  it("renders multiline free-text prompt descriptions without provenance", () => {
+  it("renders multiline free-text prompt descriptions with key, detail, and recommendation without provenance", () => {
     const numberLines = formatSettingPromptDescription(
       view({
         valueType: "number",
@@ -2098,10 +2098,12 @@ describe("showSettings (nested ESC + typed editors + multiline prompts)", () => 
         sourcePath: "/tmp/cfg/antigravity.json",
       }),
     ).split("\n")
-    expect(numberLines).toEqual([
-      "Default: 600000",
-      "Current: 120000",
-    ])
+    expect(numberLines[0]).toBe("Key: acp_idle_ms")
+    expect(numberLines[1]).toBe("Default: 600000")
+    expect(numberLines[2]).toBe("Current: 120000")
+    expect(numberLines.some((line) => line.startsWith("Recommended:"))).toBe(true)
+    expect(numberLines.join("\n")).not.toContain("provenance")
+    expect(numberLines.join("\n")).not.toContain("/tmp/cfg")
 
     const arrayLines = formatSettingPromptDescription(
       view({
@@ -2113,11 +2115,10 @@ describe("showSettings (nested ESC + typed editors + multiline prompts)", () => 
         sourcePath: "/tmp/cfg/antigravity.json",
       }),
     ).split("\n")
-    expect(arrayLines).toEqual([
-      "Default: []",
-      'Current: ["a"]',
-      'Enter a JSON array (e.g. ["a","b"]) or comma-separated values.',
-    ])
+    expect(arrayLines[0]).toBe("Key: acp_mcp_include")
+    expect(arrayLines[1]).toBe("Default: []")
+    expect(arrayLines[2]).toBe('Current: ["a"]')
+    expect(arrayLines).toContain('Enter a JSON array (e.g. ["a","b"]) or comma-separated values.')
   })
 
   it("supports boolean, enum, optional enum, and string-array settings", async () => {
@@ -2128,7 +2129,7 @@ describe("showSettings (nested ESC + typed editors + multiline prompts)", () => 
       defaultValue: false,
       applies: "turn",
     })
-    const { ctx, rpc, ui } = makePanelHarness({
+    const { ctx, rpc, ui, dialogSteps, dialogSnapshots } = makePanelHarness({
       rpc: {
         settingsList: vi.fn().mockResolvedValue({
           settings: [boolSetting],
@@ -2145,11 +2146,19 @@ describe("showSettings (nested ESC + typed editors + multiline prompts)", () => 
 
     ui.dialog.select
       .mockResolvedValueOnce(boolSetting.key)
-      .mockResolvedValueOnce("false")
       .mockResolvedValueOnce(undefined)
+    dialogSteps.push({ kind: "click", label: "false (recommended)" })
 
     await showSettings(ctx)
 
+    const listCall = ui.dialog.select.mock.calls[0]?.[0] as {
+      options: Array<{ title: string; value: string; description: string }>
+    }
+    expect(listCall.options[0]?.title).toBe("Sandbox Mode")
+    expect(listCall.options[0]?.description).toContain("restricted sandbox")
+    expect(dialogSnapshots[0]).toContain("Set Sandbox Mode")
+    expect(dialogSnapshots[0]).toContain("Key: acp_sandbox")
+    expect(dialogSnapshots[0]).toContain("Pass --sandbox to agy")
     expect(rpc.settingsSave).toHaveBeenCalledWith({
       updates: { [boolSetting.key]: false },
       confirmRisky: false,
@@ -2164,7 +2173,7 @@ describe("showSettings (nested ESC + typed editors + multiline prompts)", () => 
       defaultValue: false,
       applies: "turn",
     })
-    const { ctx, rpc, ui } = makePanelHarness({
+    const { ctx, rpc, ui, dialogSteps, dialogSnapshots } = makePanelHarness({
       rpc: {
         settingsList: vi.fn().mockResolvedValue({
           settings: [boolSetting],
@@ -2181,10 +2190,12 @@ describe("showSettings (nested ESC + typed editors + multiline prompts)", () => 
 
     ui.dialog.select
       .mockResolvedValueOnce(boolSetting.key)
-      .mockResolvedValueOnce(undefined)
       .mockResolvedValueOnce(boolSetting.key)
-      .mockResolvedValueOnce("false")
       .mockResolvedValueOnce(undefined)
+    dialogSteps.push(
+      { kind: "close" },
+      { kind: "click", label: "false (recommended)" },
+    )
 
     await showSettings(ctx)
 
@@ -2194,13 +2205,10 @@ describe("showSettings (nested ESC + typed editors + multiline prompts)", () => 
       actions?: Array<{ bind: string; title: string; selection?: string }>
     }
     expect(listCall.options.map((o) => o.value)).toEqual([boolSetting.key])
+    expect(listCall.options[0]?.title).toBe("Sandbox Mode")
     expect(listCall.actions ?? []).toEqual([])
-    const editorCall = ui.dialog.select.mock.calls[1]?.[0] as {
-      current?: string
-      options: Array<{ title: string; value: string }>
-    }
-    expect(editorCall.current).toBe("true")
-    expect(editorCall.options.map((o) => o.value)).toEqual(["true", "false"])
+    expect(dialogSnapshots[0]).toContain("true (current)")
+    expect(dialogSnapshots[0]).toContain("false (recommended)")
     expect(rpc.settingsSave).toHaveBeenCalledTimes(1)
   })
 
@@ -2214,7 +2222,7 @@ describe("showSettings (nested ESC + typed editors + multiline prompts)", () => 
       defaultValue: undefined,
       applies: "turn",
     })
-    const { ctx, rpc, ui } = makePanelHarness({
+    const { ctx, rpc, ui, dialogSteps, dialogSnapshots } = makePanelHarness({
       rpc: {
         settingsList: vi.fn().mockResolvedValue({
           settings: [optEnum],
@@ -2229,17 +2237,17 @@ describe("showSettings (nested ESC + typed editors + multiline prompts)", () => 
 
     ui.dialog.select
       .mockResolvedValueOnce("acp_thought_level")
-      .mockResolvedValueOnce("high")
       .mockResolvedValueOnce("acp_thought_level")
-      .mockResolvedValueOnce("__unset__")
       .mockResolvedValueOnce(undefined)
+    dialogSteps.push(
+      { kind: "click", label: "high" },
+      { kind: "click", label: "(unset) (recommended)" },
+    )
 
     await showSettings(ctx)
 
-    const editorCall = ui.dialog.select.mock.calls[1]?.[0] as {
-      options: Array<{ title: string; value: string }>
-    }
-    expect(editorCall.options.some((o) => o.title === "(unset)")).toBe(true)
+    expect(dialogSnapshots[0]).toContain("(unset) (recommended)")
+    expect(dialogSnapshots[0]).toContain("Deeper reasoning")
     expect(rpc.settingsSave).toHaveBeenNthCalledWith(1, {
       updates: { acp_thought_level: "high" },
       confirmRisky: false,
@@ -2325,19 +2333,23 @@ describe("showSettings (nested ESC + typed editors + multiline prompts)", () => 
     // First attempt: cancel confirmation -> writes nothing.
     ui.dialog.select
       .mockResolvedValueOnce("acp_auto_approve")
-      .mockResolvedValueOnce("true")
       // Second attempt: confirm -> saves with confirmRisky: true and shows spawn-pending alert.
       .mockResolvedValueOnce("acp_auto_approve")
-      .mockResolvedValueOnce("true")
       .mockResolvedValueOnce(undefined)
-    dialogSteps.push({ kind: "cancel" }, { kind: "confirm" })
+    dialogSteps.push(
+      { kind: "click", label: "true" },
+      { kind: "cancel" },
+      { kind: "click", label: "true" },
+      { kind: "confirm" },
+      { kind: "close" },
+    )
 
     await showSettings(ctx)
 
-    expect(dialogSnapshots[0]).toContain("Confirm risky change to acp_auto_approve")
-    expect(dialogSnapshots[0]).toContain("automatically approves every tool call")
-    expect(dialogSnapshots[2]).toContain("Spawn-time setting pending")
-    expect(dialogSnapshots[2]).toContain("stays pending")
+    expect(dialogSnapshots[1]).toContain("Confirm risky change to acp_auto_approve")
+    expect(dialogSnapshots[1]).toContain("automatically approves every tool call")
+    expect(dialogSnapshots[4]).toContain("Spawn-time setting pending")
+    expect(dialogSnapshots[4]).toContain("stays pending")
     expect(ui.dialog.confirm).not.toHaveBeenCalled()
     expect(ui.dialog.alert).not.toHaveBeenCalled()
     expect(rpc.settingsSave).toHaveBeenCalledTimes(1)
@@ -2395,7 +2407,7 @@ describe("showSettings (nested ESC + typed editors + multiline prompts)", () => 
       defaultValue: "summary",
       applies: "turn",
     })
-    const { ctx, rpc, ui } = makePanelHarness({
+    const { ctx, rpc, ui, dialogSteps } = makePanelHarness({
       rpc: {
         settingsList: vi.fn().mockResolvedValue({
           settings: [normalSetting, advancedSetting],
@@ -2413,9 +2425,9 @@ describe("showSettings (nested ESC + typed editors + multiline prompts)", () => 
     ui.dialog.select
       .mockResolvedValueOnce("__advanced_settings__")
       .mockResolvedValueOnce("acp_tool_narration")
-      .mockResolvedValueOnce("full")
       .mockResolvedValueOnce(undefined)
       .mockResolvedValueOnce(undefined)
+    dialogSteps.push({ kind: "click", label: "full" })
 
     await showSettings(ctx)
 
@@ -2499,23 +2511,27 @@ describe("showSettings (nested ESC + typed editors + multiline prompts)", () => 
       },
     })
 
-    dialogSteps.push({ kind: "close" }, { kind: "close" })
+    dialogSteps.push(
+      {
+        kind: "sequence",
+        actions: [
+          { kind: "click", label: "bridge (recommended, locked)" },
+          { kind: "close" },
+        ],
+      },
+      { kind: "close" },
+    )
     ui.dialog.select
       .mockResolvedValueOnce("acp_mcp_transport")
-      .mockResolvedValueOnce("bridge")
       .mockResolvedValueOnce("acp_native_shell_guard")
       .mockResolvedValueOnce(undefined)
 
     await showSettings(ctx)
 
-    const transportSelect = ui.dialog.select.mock.calls[1]?.[0] as {
-      options: Array<{ value: string; disabled?: boolean; description?: string }>
-    }
-    const bridgeOpt = transportSelect.options.find((opt) => opt.value === "bridge")
-    expect(bridgeOpt?.disabled).toBe(true)
-    expect(bridgeOpt?.description).toContain("locked")
+    expect(dialogSnapshots[0]).toContain("Set MCP Transport")
+    expect(dialogSnapshots[0]).toContain("bridge (recommended, locked)")
+    expect(dialogSnapshots[0]).toContain("Requires OpenCode fork")
     expect(settingsSave).not.toHaveBeenCalled()
-    expect(dialogSnapshots[0]).toContain("bridge is unavailable")
     expect(dialogSnapshots[1]).toContain("acp_native_shell_guard is locked")
   })
 })

@@ -1571,15 +1571,19 @@ describe("showSettings, showQuota, showDoctor, showMigrate, and showReauth error
     })
     risky.ui.dialog.select
       .mockResolvedValueOnce("acp_auto_approve")
-      .mockResolvedValueOnce("true")
       .mockResolvedValueOnce("acp_auto_approve")
-      .mockResolvedValueOnce("true")
       .mockResolvedValueOnce(undefined)
-    risky.ui.dialogSteps.push({ kind: "cancel" }, { kind: "confirm" })
+    risky.ui.dialogSteps.push(
+      { kind: "click", label: "true" },
+      { kind: "cancel" },
+      { kind: "click", label: "true" },
+      { kind: "confirm" },
+      { kind: "close" },
+    )
     await showSettings(risky.ctx)
     expect(risky.ui.dialog.confirm).not.toHaveBeenCalled()
-    expect(risky.ui.dialogSnapshots[0]).toContain("Confirm risky change to acp_auto_approve")
-    expect(risky.ui.dialogSnapshots[2]).toContain("Spawn-time setting pending")
+    expect(risky.ui.dialogSnapshots[1]).toContain("Confirm risky change to acp_auto_approve")
+    expect(risky.ui.dialogSnapshots[4]).toContain("Spawn-time setting pending")
     expect(risky.rpc.settingsSave).toHaveBeenCalledTimes(1)
     expect(risky.rpc.settingsSave).toHaveBeenCalledWith({ updates: { acp_auto_approve: true }, confirmRisky: true })
   })
@@ -1906,11 +1910,13 @@ describe("renderProfileBadge click targets, quota dedupe, live settings, and non
       h.ui.dialog.select
         .mockResolvedValueOnce("settings")
         .mockResolvedValueOnce("acp_footer_show_email")
-        .mockResolvedValueOnce("false")
         .mockResolvedValueOnce("acp_footer_show_quota")
-        .mockResolvedValueOnce("false")
         .mockResolvedValueOnce(undefined)
         .mockResolvedValueOnce(undefined)
+      h.ui.dialogSteps.push(
+        { kind: "click", label: "false" },
+        { kind: "click", label: "false" },
+      )
       await h.command.run!("")
       await vi.waitFor(() => {
         expect(promptClaim!.render({ sessionID: "sess-live", mode: "normal", showDetails: false })).toBeFalsy()

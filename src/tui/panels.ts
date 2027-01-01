@@ -23,7 +23,8 @@ import type { BackupInfo } from "../plugin/config/writer"
 import type { SettingView } from "../plugin/settings-service"
 import { pickCompatibleFallbackModel } from "../plugin/profiles/model-catalog"
 import { copyTextToClipboard, openUrlInBrowser } from "./desktop-helpers"
-import type { DialogCardTheme, DialogFooterActionItem } from "./view"
+import { formatSettingLabel, formatSettingListDescription, getSettingMetadata } from "./setting-metadata"
+import type { DialogCardTheme, DialogFooterActionItem, SettingChoiceOption } from "./view"
 
 export type DashboardArea = "status" | "accounts" | "quota" | "settings" | "doctor" | "migrate"
 
@@ -242,10 +243,22 @@ function formatSettingValue(value: unknown): string {
 }
 
 export function formatSettingPromptDescription(view: SettingView): string {
+  const meta = getSettingMetadata(view.key)
   const lines: string[] = [
+    `Key: ${view.key}`,
     `Default: ${formatSettingValue(view.defaultValue)}`,
     `Current: ${formatSettingValue(view.effective)}`,
+    meta.detail,
   ]
+  if (meta.recommendation !== undefined) {
+    lines.push(`Recommended: ${meta.recommendation}`)
+  }
+  if (view.hostNote !== undefined) {
+    lines.push(`Host note: ${view.hostNote}`)
+  }
+  if (view.lockedValues !== undefined && view.lockedValues.length > 0 && view.lockedReason !== undefined) {
+    lines.push(`Locked option(s) (${view.lockedValues.join(", ")}): ${view.lockedReason}`)
+  }
   if (view.key === "agy_path") {
     lines.push("Enter an executable name in PATH (e.g. agy) or an absolute path.")
   }
@@ -1742,45 +1755,115 @@ type SettingEditInput =
   | { kind: "invalid" }
   | { kind: "value"; value: unknown }
 
-async function promptSettingValue(ctx: DashboardContext, view: SettingView): Promise<SettingEditInput> {
+async function showSettingChoiceDialog(
+  ctx: DashboardContext,
+  opts: {
+    readonly title: string
+    readonly description: string
+    readonly options: readonly SettingChoiceOption[]
+    readonly initialValue?: string
+  },
+): Promise<string | undefined> {
   const { ui } = ctx
-  const title = `Set ${view.key}`
+  if (!hasCustomDialog(ui)) {
+    return openSelectDialog(ui.dialog, {
+      title: opts.title,
+      current: opts.initialValue,
+      options: opts.options.map((option) => {
+        const descParts: string[] = []
+        if (option.current === true) descParts.push("current")
+        if (option.recommended === true) descParts.push("recommended")
+        if (option.locked === true) descParts.push(`locked - ${option.lockedReason ?? "unavailable on this OpenCode host"}`)
+        if (option.description !== undefined && option.description !== "") descParts.push(option.description)
+        return {
+          title: option.label,
+          value: option.value,
+          description: descParts.length > 0 ? descParts.join("; ") : undefined,
+          ...(option.locked === true ? { disabled: true } : {}),
+        }
+      }),
+    })
+  }
+  const { renderSettingChoiceView } = await import("./view")
+  return showCustomDialog<string | undefined>(
+    ui.dialog,
+    (finish) =>
+      renderSettingChoiceView({
+        title: opts.title,
+        description: opts.description,
+        options: opts.options,
+        initialValue: opts.initialValue,
+        theme: ctx.dialogTheme,
+        onSelect: (value) => finish(value),
+        onCancel: () => finish(undefined),
+      }),
+    undefined,
+    { size: "medium", centered: true },
+  )
+}
+
+async function promptSettingValue(ctx: DashboardContext, view: SettingView): Promise<SettingEditInput> {
+  const meta = getSettingMetadata(view.key)
+  const label = formatSettingLabel(view.key)
+  const title = `Set ${label}`
   const promptDescription = formatSettingPromptDescription(view)
+  const lockedValues = new Set(view.lockedValues ?? [])
 
   if (view.valueType === "boolean") {
-    const selected = await openSelectDialog(ui.dialog, {
+    const choiceOptions: SettingChoiceOption[] = ["true", "false"].map((value) => {
+      const isLocked = lockedValues.has(value)
+      return {
+        value,
+        label: value,
+        description: isLocked
+          ? (view.lockedReason ?? meta.options?.[value])
+          : meta.options?.[value],
+        current: view.effective === (value === "true"),
+        recommended: meta.recommendedValue === value,
+        locked: isLocked,
+        ...(isLocked && view.lockedReason !== undefined ? { lockedReason: view.lockedReason } : {}),
+      }
+    })
+    const selected = await showSettingChoiceDialog(ctx, {
       title,
-      current: view.effective === true ? "true" : "false",
-      options: [
-        { title: "true", value: "true", description: view.effective === true ? "current" : undefined },
-        { title: "false", value: "false", description: view.effective === false ? "current" : undefined },
-      ],
+      description: promptDescription,
+      options: choiceOptions,
+      initialValue: view.effective === true ? "true" : "false",
     })
     if (selected === undefined) return { kind: "cancel" }
+    if (lockedValues.has(selected)) {
+      await showCardAlert(ctx, {
+        title: `${selected} is unavailable`,
+        message: view.lockedReason ?? `${view.key}=${selected} is locked on this OpenCode host.`,
+      })
+      return { kind: "invalid" }
+    }
     return { kind: "value", value: selected === "true" }
   }
 
   if (view.valueType === "enum") {
-    const lockedValues = new Set(view.lockedValues ?? [])
-    const options: Array<{ title: string; value: string; description?: string; disabled?: boolean }> = []
+    const options: SettingChoiceOption[] = []
     if (view.optional === true) {
       options.push({
-        title: "(unset)",
         value: UNSET_SENTINEL,
-        description: view.effective === undefined ? "current" : "Clear value and use default behavior",
+        label: "(unset)",
+        description: meta.options?.[UNSET_SENTINEL] ?? "Clear value and use default behavior.",
+        current: view.effective === undefined,
+        recommended: meta.recommendedValue === UNSET_SENTINEL,
       })
     }
     for (const option of view.enumValues ?? []) {
       const isLocked = lockedValues.has(option)
-      const isCurrent = view.effective === option
-      const descParts: string[] = []
-      if (isCurrent) descParts.push("current")
-      if (isLocked) descParts.push(`locked - ${view.lockedReason ?? "unavailable on this OpenCode host"}`)
       options.push({
-        title: option,
         value: option,
-        description: descParts.length > 0 ? descParts.join("; ") : undefined,
-        ...(isLocked ? { disabled: true } : {}),
+        label: option,
+        description: isLocked
+          ? (view.lockedReason ?? meta.options?.[option])
+          : meta.options?.[option],
+        current: view.effective === option,
+        recommended: meta.recommendedValue === option,
+        locked: isLocked,
+        ...(isLocked && view.lockedReason !== undefined ? { lockedReason: view.lockedReason } : {}),
       })
     }
     const current = view.effective === undefined && view.optional === true
@@ -1788,7 +1871,12 @@ async function promptSettingValue(ctx: DashboardContext, view: SettingView): Pro
       : typeof view.effective === "string"
         ? view.effective
         : undefined
-    const selected = await openSelectDialog(ui.dialog, { title, current, options })
+    const selected = await showSettingChoiceDialog(ctx, {
+      title,
+      description: promptDescription,
+      options,
+      initialValue: current,
+    })
     if (selected === undefined) return { kind: "cancel" }
     if (lockedValues.has(selected)) {
       await showCardAlert(ctx, {
@@ -1933,9 +2021,9 @@ async function showAdvancedSettings(ctx: DashboardContext): Promise<void> {
     const choice = await openSelectDialog(ctx.ui.dialog, {
       title: "Advanced settings",
       options: advancedEditable.map((view) => ({
-        title: view.key,
+        title: formatSettingLabel(view.key),
         value: view.key,
-        description: formatSettingProvenance(view),
+        description: formatSettingListDescription(view),
       })),
     })
     if (choice === undefined) return
@@ -1971,9 +2059,9 @@ export async function showSettings(ctx: DashboardContext): Promise<void> {
     const mainEditable = editable.filter((view) => !ADVANCED_SETTING_KEYS.has(view.key))
     const advancedEditable = editable.filter((view) => ADVANCED_SETTING_KEYS.has(view.key))
     const options: Array<{ title: string; value: string; description: string }> = mainEditable.map((view) => ({
-      title: view.key,
+      title: formatSettingLabel(view.key),
       value: view.key,
-      description: formatSettingProvenance(view),
+      description: formatSettingListDescription(view),
     }))
     if (advancedEditable.length > 0) {
       options.push({
