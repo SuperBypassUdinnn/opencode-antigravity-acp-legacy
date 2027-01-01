@@ -7,6 +7,7 @@ import type { RpcClient } from "@opencode/client"
 import type { JSX } from "@opentui/solid"
 import { createComponent, createMemo, createSignal, Show } from "solid-js"
 import { AntigravityDashboardRpc } from "./plugin/dashboard-rpc"
+import { copyTextToClipboard, openUrlInBrowser } from "./tui/desktop-helpers"
 import {
   formatAccountShortID,
   showAccounts,
@@ -17,6 +18,7 @@ import {
   type FooterQuotaBucket,
   type FooterQuotaSnapshot,
 } from "./tui/panels"
+import type { DialogCardTheme } from "./tui/view"
 
 export type { FooterQuotaBucket, FooterQuotaSnapshot }
 
@@ -232,6 +234,54 @@ export function resolveBadgeColor(
       return theme.text.base
     case "muted":
       return theme.text.muted
+  }
+}
+
+type ThemeSurfaceLike = {
+  readonly text?: {
+    readonly base?: Plugin.Context["theme"]["text"]["muted"]
+    readonly muted?: Plugin.Context["theme"]["text"]["muted"]
+    readonly action?: {
+      readonly primary?: {
+        readonly focused?: Plugin.Context["theme"]["text"]["muted"]
+      }
+    }
+  }
+  readonly background?: {
+    readonly raised?: {
+      readonly high?: Plugin.Context["theme"]["text"]["muted"]
+    }
+    readonly action?: {
+      readonly primary?: {
+        readonly focused?: Plugin.Context["theme"]["text"]["muted"]
+      }
+    }
+  }
+}
+
+function resolveDialogCardTheme(theme: Plugin.Context["theme"] | undefined): DialogCardTheme | undefined {
+  if (theme === undefined || theme === null || typeof theme !== "object") return undefined
+  const withSurface = theme as { surface?: (name: string) => ThemeSurfaceLike | undefined }
+  let surface: ThemeSurfaceLike | undefined
+  try {
+    surface =
+      typeof withSurface.surface === "function"
+        ? withSurface.surface("dialog")
+        : (theme as ThemeSurfaceLike)
+  } catch (error) {
+    // Fall back to the base theme when a host mock rejects surface lookup.
+    void error
+    surface = theme as ThemeSurfaceLike
+  }
+  if (surface === undefined || surface === null) {
+    surface = theme as ThemeSurfaceLike
+  }
+  return {
+    textBase: surface?.text?.base,
+    textMuted: surface?.text?.muted,
+    footerBg: surface?.background?.raised?.high,
+    actionPrimaryBg: surface?.background?.action?.primary?.focused,
+    actionPrimaryText: surface?.text?.action?.primary?.focused,
   }
 }
 
@@ -586,6 +636,9 @@ export const AntigravityTuiPlugin = {
       ui: ctx.ui,
       location,
       currentSessionID: currentSessionID(),
+      dialogTheme: resolveDialogCardTheme(ctx.theme),
+      openUrl: openUrlInBrowser,
+      copyText: copyTextToClipboard,
       pendingProfile: {
         get: () => pendingProfile.get(),
         set: (id) => {

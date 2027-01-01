@@ -1,6 +1,6 @@
 // Purpose: Defines the v3 antigravity.dashboard RPC (status, accounts, staging add-account, re-auth, quota, settings, doctor) and registers handlers routing to backing services while never leaking tokens, raw stderr, or plaintext emails on disk.
 // Data & Logic Flow: registerDashboardRpc routes methods to accounts/list/registerPromotedAccount/deleteProfile, router.selectSessionProfile, health, quota, auth, modelCatalog, emailHashes, settings, and doctor; accountAddStart/Complete isolate sign-in in a .staging-<uuid> home and atomically refresh duplicate tokens without clearing benches; accountReauthStart/Complete reuse one agy login child per account.
-// Key Components: AntigravityDashboardRpc, registerDashboardRpc, DashboardRpcServices, PendingLogin, PendingAddLogin, startAgyLogin, checkStagingAuthStatus, loginFailure
+// Key Components: AntigravityDashboardRpc, registerDashboardRpc, DashboardRpcServices, PendingLogin, PendingAddLogin, startAgyLogin, checkStagingAuthStatus, loginFailure, extractLoginVerification
 
 /**
  * Dashboard RPC surface (Config v3) for opencode-antigravity-acp.
@@ -33,6 +33,7 @@ import type { RpcHandlers } from "@opencode/plugin/promise/rpc"
 
 import type { DoctorReport } from "./doctor"
 import type { PluginPaths } from "./paths"
+import { classifyNoticeText } from "./acp/dialect"
 import type { BenchRecord, ProfileHealthService } from "./profiles/health"
 import {
   isDefaultHomeProfile,
@@ -63,9 +64,142 @@ const STAGING_STATUS_TIMEOUT_MS = 60_000
 // Matches a sign-in URL emitted by `agy login --no-browser` on stdout or stderr.
 const SIGN_IN_URL = /https?:\/\/[^\s]+/
 
+type LoginErrorKind = "verification_required" | "tos_disabled" | "license_required"
+
+export interface LoginVerificationInfo {
+  errorKind?: LoginErrorKind
+  verificationUrl?: string
+  message?: string
+}
+
+const LOGIN_URL_PATTERN = /https?:\/\/[^\s"'<>)\]]+/gi
+const SENSITIVE_URL_PATTERN = /access_token=|refresh_token=|id_token=|client[_-]secret=|code_verifier=|ya29\./i
+const OAUTH_AUTHORIZE_PATH_PATTERN = /\/o\/oauth2\/(?:v\d+\/)?auth\b|\/oauth2?\/auth(?:orize)?\b/i
+const VERIFICATION_CONTEXT_PATTERN =
+  /verify|verification|validation|appeal|challenge|ineligible|accounts\.google\.com\/signin\/continue|myaccount\.google\.com|support\.google\.com\/accounts/i
+const PREFERRED_VERIFICATION_URL_PATTERN =
+  /accounts\.google\.com\/signin\/continue|antigravity\.google\.com\/appeal|myaccount\.google\.com|support\.google\.com\/accounts|verify|verification|validation|appeal|challenge/i
+
+const VERIFICATION_MESSAGE =
+  "Account verification required. Open the verification URL in a browser, complete verification, then try signing in again."
+const TOS_MESSAGE =
+  "Account disabled due to a Terms of Service notice. Submit an appeal using the URL below."
+const LICENSE_MESSAGE =
+  "Account license acceptance or review is required before signing in."
+
+function trimTrailingUrlPunctuation(url: string): string {
+  return url.replace(/[.,;:]+$/, "")
+}
+
+function isSafeVerificationUrl(rawUrl: string, excludeUrl?: string): boolean {
+  const candidate = trimTrailingUrlPunctuation(rawUrl)
+  if (candidate.length === 0) return false
+  if (SENSITIVE_URL_PATTERN.test(candidate)) return false
+
+  let parsedCandidate: URL
+  try {
+    parsedCandidate = new URL(candidate)
+  } catch {
+    return false
+  }
+  if (parsedCandidate.protocol !== "http:" && parsedCandidate.protocol !== "https:") {
+    return false
+  }
+
+  // Never confuse an OAuth authorize endpoint with a verification URL.
+  if (OAUTH_AUTHORIZE_PATH_PATTERN.test(parsedCandidate.pathname)) {
+    return false
+  }
+
+  if (excludeUrl !== undefined && excludeUrl !== "") {
+    const normalizedExclude = trimTrailingUrlPunctuation(excludeUrl)
+    if (candidate === normalizedExclude) return false
+    try {
+      const parsedExclude = new URL(normalizedExclude)
+      if (
+        OAUTH_AUTHORIZE_PATH_PATTERN.test(parsedExclude.pathname) &&
+        parsedCandidate.origin === parsedExclude.origin &&
+        parsedCandidate.pathname === parsedExclude.pathname
+      ) {
+        return false
+      }
+    } catch {
+      // Non-URL excludeUrl is still blocked by the exact match check above.
+    }
+  }
+
+  return true
+}
+
+function pickVerificationUrl(output: string, excludeUrl?: string): string | undefined {
+  const matches = output.match(LOGIN_URL_PATTERN) ?? []
+  const safe: string[] = []
+  for (const match of matches) {
+    const trimmed = trimTrailingUrlPunctuation(match)
+    if (isSafeVerificationUrl(trimmed, excludeUrl)) {
+      safe.push(trimmed)
+    }
+  }
+  if (safe.length === 0) return undefined
+  return safe.find((url) => PREFERRED_VERIFICATION_URL_PATTERN.test(url)) ?? safe[0]
+}
+
+export function extractLoginVerification(
+  output: string,
+  excludeUrl?: string,
+): LoginVerificationInfo {
+  const notice = classifyNoticeText(output)
+  const candidateUrl = pickVerificationUrl(output, excludeUrl)
+
+  if (notice.kind === "tos_disabled") {
+    const rawAppeal =
+      notice.appealUrl !== undefined ? trimTrailingUrlPunctuation(notice.appealUrl) : undefined
+    const safeAppeal =
+      rawAppeal !== undefined && isSafeVerificationUrl(rawAppeal, excludeUrl)
+        ? rawAppeal
+        : undefined
+    const verificationUrl = safeAppeal ?? candidateUrl
+    return {
+      errorKind: "tos_disabled",
+      ...(verificationUrl !== undefined ? { verificationUrl } : {}),
+      message: TOS_MESSAGE,
+    }
+  }
+
+  if (notice.kind === "verification_required") {
+    return {
+      errorKind: "verification_required",
+      ...(candidateUrl !== undefined ? { verificationUrl: candidateUrl } : {}),
+      message: VERIFICATION_MESSAGE,
+    }
+  }
+
+  if (notice.kind === "license_required") {
+    return {
+      errorKind: "license_required",
+      ...(candidateUrl !== undefined ? { verificationUrl: candidateUrl } : {}),
+      message: LICENSE_MESSAGE,
+    }
+  }
+
+  if (candidateUrl !== undefined && VERIFICATION_CONTEXT_PATTERN.test(output)) {
+    return {
+      errorKind: "verification_required",
+      verificationUrl: candidateUrl,
+      message: VERIFICATION_MESSAGE,
+    }
+  }
+
+  return {}
+}
+
+const LoginErrorKindSchema = z.enum(["verification_required", "tos_disabled", "license_required"])
+
 interface PendingLogin {
   child: ChildProcess
   exit: Promise<number>
+  readOutput: () => string
+  signInUrl?: string
 }
 
 interface PendingAddLogin extends PendingLogin {
@@ -153,6 +287,8 @@ export const AntigravityDashboardRpc = Rpc.define({
         url: z.string().optional(),
         message: z.string(),
         manualCommand: z.string().optional(),
+        verificationUrl: z.string().optional(),
+        errorKind: LoginErrorKindSchema.optional(),
       }),
     },
     accountAddComplete: {
@@ -167,6 +303,8 @@ export const AntigravityDashboardRpc = Rpc.define({
         accountEmail: z.string().optional(),
         message: z.string(),
         manualCommand: z.string().optional(),
+        verificationUrl: z.string().optional(),
+        errorKind: LoginErrorKindSchema.optional(),
       }),
     },
     accountAddCancel: {
@@ -189,6 +327,8 @@ export const AntigravityDashboardRpc = Rpc.define({
         accountEmail: z.string().optional(),
         manualCommand: z.string().optional(),
         url: z.string().optional(),
+        verificationUrl: z.string().optional(),
+        errorKind: LoginErrorKindSchema.optional(),
       }),
     },
     accountReauthComplete: {
@@ -202,6 +342,8 @@ export const AntigravityDashboardRpc = Rpc.define({
         alreadySignedIn: z.boolean().optional(),
         accountEmail: z.string().optional(),
         manualCommand: z.string().optional(),
+        verificationUrl: z.string().optional(),
+        errorKind: LoginErrorKindSchema.optional(),
       }),
     },
     accountLoginStatus: {
@@ -398,9 +540,13 @@ export async function registerDashboardRpc(
           ? await auth.status(activeAccount.id, { force: true })
           : await auth.status(activeAccount.id)
       const bench = await health.get(activeAccount.id)
+      const isSameAccount = activeAccount.id === defaultAccount.id
+      const defaultAuth = isSameAccount ? undefined : await readCachedAuthStatus(auth, defaultAccount.id)
       return {
-        ...(activeAccount.id === defaultAccount.id ? {} : { activeAccount: pickAccount(activeAccount) }),
-        defaultAccount: pickAccount(defaultAccount),
+        ...(isSameAccount ? {} : { activeAccount: pickAccount(activeAccount, bench, login.accountEmail) }),
+        defaultAccount: isSameAccount
+          ? pickAccount(defaultAccount, bench, login.accountEmail)
+          : pickAccount(defaultAccount, undefined, defaultAuth?.accountEmail),
         accountCount: list.length,
         login: {
           signedIn: login.signedIn,
@@ -438,7 +584,7 @@ export async function registerDashboardRpc(
         isDefaultHome: false,
       })
 
-      let capture: { child: ChildProcess; exit: Promise<number>; url?: string }
+      let capture: { child: ChildProcess; exit: Promise<number>; url?: string; readOutput: () => string }
       try {
         capture = await startAgyLogin(agyPath, home, env)
       } catch (error) {
@@ -451,13 +597,23 @@ export async function registerDashboardRpc(
 
       if (capture.url === undefined || capture.url === "") {
         capture.child.kill()
+        const verification = extractLoginVerification(capture.readOutput())
         removeStagingAccountHome(stagingDir)
-        return { ok: false, message: "login did not produce a sign-in URL for new account" }
+        return {
+          ok: false,
+          message: verification.message ?? "login did not produce a sign-in URL for new account",
+          ...(verification.verificationUrl !== undefined
+            ? { verificationUrl: verification.verificationUrl }
+            : {}),
+          ...(verification.errorKind !== undefined ? { errorKind: verification.errorKind } : {}),
+        }
       }
 
       const entry: PendingAddLogin = {
         child: capture.child,
         exit: capture.exit,
+        readOutput: capture.readOutput,
+        signInUrl: capture.url,
         stagingID,
         stagingDir,
         home,
@@ -514,8 +670,16 @@ export async function registerDashboardRpc(
         return { ok: false, message: "login session expired; start again" }
       }
       if (exitCode !== 0) {
+        const verification = extractLoginVerification(pending.readOutput(), pending.signInUrl)
         cleanupStaging()
-        return { ok: false, message: "login did not complete for new account" }
+        return {
+          ok: false,
+          message: verification.message ?? "login did not complete for new account",
+          ...(verification.verificationUrl !== undefined
+            ? { verificationUrl: verification.verificationUrl }
+            : {}),
+          ...(verification.errorKind !== undefined ? { errorKind: verification.errorKind } : {}),
+        }
       }
 
       const stagingEnv = buildProfileEnvironment({
@@ -531,8 +695,18 @@ export async function registerDashboardRpc(
         env: stagingEnv,
       })
       if (!stagingStatus.signedIn) {
+        const verification =
+          stagingStatus.verification ??
+          extractLoginVerification(pending.readOutput(), pending.signInUrl)
         cleanupStaging()
-        return { ok: false, message: "login did not complete for new account" }
+        return {
+          ok: false,
+          message: verification.message ?? "login did not complete for new account",
+          ...(verification.verificationUrl !== undefined
+            ? { verificationUrl: verification.verificationUrl }
+            : {}),
+          ...(verification.errorKind !== undefined ? { errorKind: verification.errorKind } : {}),
+        }
       }
 
       const email = stagingStatus.accountEmail
@@ -663,7 +837,7 @@ export async function registerDashboardRpc(
         removePendingLogin(input.accountID, existing)
       }
 
-      let capture: { child: ChildProcess; exit: Promise<number>; url?: string }
+      let capture: { child: ChildProcess; exit: Promise<number>; url?: string; readOutput: () => string }
       try {
         capture = await startAgyLogin(
           agyPath,
@@ -684,10 +858,21 @@ export async function registerDashboardRpc(
 
       if (capture.url === undefined || capture.url === "") {
         capture.child.kill()
-        return loginFailure(account.home, `login did not produce a sign-in URL for account ${input.accountID}`)
+        const verification = extractLoginVerification(capture.readOutput())
+        return loginFailure(
+          account.home,
+          `login did not produce a sign-in URL for account ${input.accountID}`,
+          undefined,
+          verification,
+        )
       }
 
-      pendingLogins.set(input.accountID, { child: capture.child, exit: capture.exit })
+      pendingLogins.set(input.accountID, {
+        child: capture.child,
+        exit: capture.exit,
+        readOutput: capture.readOutput,
+        signInUrl: capture.url,
+      })
       return { ok: true, message: `sign-in URL ready for account ${input.accountID}`, url: capture.url }
     },
 
@@ -727,12 +912,24 @@ export async function registerDashboardRpc(
       quota.invalidate(input.accountID)
       modelCatalog?.invalidate(input.accountID)
       if (exitCode !== 0) {
-        return loginFailure(account.home, `login did not complete for account ${input.accountID}`)
+        const verification = extractLoginVerification(pending.readOutput(), pending.signInUrl)
+        return loginFailure(
+          account.home,
+          `login did not complete for account ${input.accountID}`,
+          undefined,
+          verification,
+        )
       }
 
       const verified = await auth.status(input.accountID, { force: true })
       if (!verified.signedIn) {
-        return loginFailure(account.home, `login did not complete for account ${input.accountID}`)
+        const verification = extractLoginVerification(pending.readOutput(), pending.signInUrl)
+        return loginFailure(
+          account.home,
+          `login did not complete for account ${input.accountID}`,
+          undefined,
+          verification,
+        )
       }
 
       // A live agy acp child caches the previous account's token and quota
@@ -916,7 +1113,16 @@ export async function registerDashboardRpc(
     },
 
     doctor: async () => {
-      return await doctor()
+      const report = await doctor()
+      const active = report.activeProfile
+      if (active === undefined) return report
+      const status = await readCachedAuthStatus(auth, active.id)
+      const accountEmail = status?.accountEmail
+      if (accountEmail === undefined || accountEmail === "") return report
+      return {
+        ...report,
+        activeProfile: { ...active, accountEmail },
+      }
     },
   }
 
@@ -989,7 +1195,7 @@ async function checkStagingAuthStatus(input: {
   agyPath: string
   home: string
   env: NodeJS.ProcessEnv
-}): Promise<{ signedIn: boolean; accountEmail?: string }> {
+}): Promise<{ signedIn: boolean; accountEmail?: string; verification?: LoginVerificationInfo }> {
   try {
     const result = await input.run({
       command: input.agyPath,
@@ -999,12 +1205,16 @@ async function checkStagingAuthStatus(input: {
       timeoutMs: STAGING_STATUS_TIMEOUT_MS,
     })
     const signedIn = result.code === 0
-    const accountEmail = signedIn
-      ? parseSignedInEmail(`${result.stdout}\n${result.stderr}`)
-      : undefined
+    const combined = `${result.stdout}\n${result.stderr}`
+    const accountEmail = signedIn ? parseSignedInEmail(combined) : undefined
+    const verification = signedIn ? undefined : extractLoginVerification(combined)
     return {
       signedIn,
       ...(accountEmail !== undefined ? { accountEmail } : {}),
+      ...(verification !== undefined &&
+      (verification.errorKind !== undefined || verification.verificationUrl !== undefined)
+        ? { verification }
+        : {}),
     }
   } catch {
     // Treat runner errors as unverified so staging is cleaned up fail-closed.
@@ -1044,12 +1254,24 @@ function loginFailure(
   home: string,
   message: string,
   url?: string,
-): { ok: false; message: string; manualCommand: string; url?: string } {
+  verification?: LoginVerificationInfo,
+): {
+  ok: false
+  message: string
+  manualCommand: string
+  url?: string
+  verificationUrl?: string
+  errorKind?: LoginErrorKind
+} {
   return {
     ok: false,
-    message,
+    message: verification?.message ?? message,
     manualCommand: `HOME="${home}" agy login --no-browser`,
     ...(url === undefined ? {} : { url }),
+    ...(verification?.verificationUrl === undefined
+      ? {}
+      : { verificationUrl: verification.verificationUrl }),
+    ...(verification?.errorKind === undefined ? {} : { errorKind: verification.errorKind }),
   }
 }
 
@@ -1098,7 +1320,7 @@ async function startAgyLogin(
   agyPath: string,
   profileHome: string,
   env: NodeJS.ProcessEnv,
-): Promise<{ child: ChildProcess; exit: Promise<number>; url?: string }> {
+): Promise<{ child: ChildProcess; exit: Promise<number>; url?: string; readOutput: () => string }> {
   const child = spawn(agyPath, ["login", "--no-browser"], {
     cwd: profileHome,
     env,
@@ -1110,6 +1332,8 @@ async function startAgyLogin(
 
   const stdoutChunks: Buffer[] = []
   const stderrChunks: Buffer[] = []
+  const readOutput = () =>
+    `${Buffer.concat(stdoutChunks).toString("utf8")}\n${Buffer.concat(stderrChunks).toString("utf8")}`
   child.stdout.on("data", (chunk: Buffer) => {
     stdoutChunks.push(chunk)
     if (Buffer.concat(stdoutChunks).length > LOGIN_OUTPUT_CAP) {
@@ -1158,5 +1382,5 @@ async function startAgyLogin(
     extract()
   })
 
-  return { child, exit, url }
+  return { child, exit, url, readOutput }
 }

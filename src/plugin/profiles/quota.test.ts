@@ -3,7 +3,7 @@
 // Key Components: parseAgyUsageJson, QuotaService, QuotaBucket, ParsedQuota, QuotaServiceDeps, QUOTA_CACHE_TTL_MS
 
 import { afterEach, describe, expect, it, vi } from "vitest"
-import { mkdtempSync, rmSync } from "node:fs"
+import { existsSync, mkdirSync, mkdtempSync, readlinkSync, rmSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { tmpdir } from "node:os"
 import type { CommandResult, CommandRunInput } from "./command-runner"
@@ -259,12 +259,91 @@ describe("QuotaService", () => {
     expect(result.fetchedAt).toBe(0)
   })
 
+  it("isolates agy usage in a temporary HOME with only credential state symlinked and cleans it up", async () => {
+    const profileHome = makeRoot()
+    mkdirSync(join(profileHome, ".gemini", "antigravity-cli"), { recursive: true })
+    writeFileSync(join(profileHome, ".gemini", "antigravity-cli", "antigravity-oauth-token-unified"), "{}", "utf8")
+    mkdirSync(join(profileHome, ".gemini", "config"), { recursive: true })
+    writeFileSync(join(profileHome, ".gemini", "config", "mcp_config.json"), "{}", "utf8")
+    let observedHome: string | undefined
+    let observedCwd: string | undefined
+    let stateLink: string | undefined
+    let mcpConfigPresent = true
+    const run = vi.fn(async (input: CommandRunInput): Promise<CommandResult> => {
+      observedHome = input.env.HOME
+      observedCwd = input.cwd
+      if (observedHome !== undefined) {
+        const link = join(observedHome, ".gemini", "antigravity-cli")
+        if (existsSync(link)) stateLink = readlinkSync(link)
+        mcpConfigPresent = existsSync(join(observedHome, ".gemini", "config", "mcp_config.json"))
+      }
+      return { code: 0, stdout: structuredOutput, stderr: "" }
+    })
+    const service = new QuotaService(
+      makeDeps({ getProfile: async () => profile(profileHome), run, now: () => 0 }).deps,
+    )
+    const result = await service.get("alpha")
+    expect(result.ok).toBe(true)
+    expect(observedHome).toBeDefined()
+    expect(observedHome).not.toBe(profileHome)
+    expect(observedCwd).toBe(observedHome)
+    expect(stateLink).toBe(join(profileHome, ".gemini", "antigravity-cli"))
+    expect(mcpConfigPresent).toBe(false)
+    expect(observedHome !== undefined && existsSync(observedHome)).toBe(false)
+  })
+
+  it("cleans up the isolated quota HOME when the usage command throws", async () => {
+    const profileHome = makeRoot()
+    let observedHome: string | undefined
+    const run = vi.fn(async (input: CommandRunInput): Promise<CommandResult> => {
+      observedHome = input.env.HOME
+      throw new Error("spawn failed")
+    })
+    const service = new QuotaService(
+      makeDeps({ getProfile: async () => profile(profileHome), run, now: () => 0 }).deps,
+    )
+    const result = await service.get("alpha")
+    expect(result.ok).toBe(false)
+    if (result.ok) throw new Error("unreachable")
+    expect(result.error).toContain("spawn failed")
+    expect(observedHome).toBeDefined()
+    expect(observedHome !== undefined && existsSync(observedHome)).toBe(false)
+  })
+
+  it("coalesces concurrent fetches for the same profile into one usage run", async () => {
+    let resolveRun: ((result: CommandResult) => void) | undefined
+    const run = vi.fn(
+      () =>
+        new Promise<CommandResult>((resolve) => {
+          resolveRun = resolve
+        }),
+    )
+    const service = new QuotaService(
+      makeDeps({ getProfile: async () => profile(makeRoot()), run, now: () => 0 }).deps,
+    )
+    const pending = [
+      service.get("alpha", { force: true }),
+      service.get("alpha", { force: true }),
+      service.get("alpha", { force: true }),
+    ]
+    await vi.waitFor(() => {
+      expect(run).toHaveBeenCalledTimes(1)
+    })
+    expect(resolveRun).toBeDefined()
+    resolveRun?.({ code: 0, stdout: structuredOutput, stderr: "" })
+    const results = await Promise.all(pending)
+    expect(results.every((result) => result.ok)).toBe(true)
+    expect(run).toHaveBeenCalledTimes(1)
+  })
+
   it("pins file-token storage for derived built-in profile and leaves legacyMode unpinned", async () => {
     const derivedHome = makeRoot()
     const legacyHome = makeRoot()
-    const envs: NodeJS.ProcessEnv[] = []
+    mkdirSync(join(derivedHome, ".gemini", "antigravity-cli"), { recursive: true })
+    mkdirSync(join(legacyHome, ".gemini", "antigravity-cli"), { recursive: true })
+    const inputs: CommandRunInput[] = []
     const run = vi.fn(async (input: CommandRunInput): Promise<CommandResult> => {
-      envs.push(input.env)
+      inputs.push(input)
       return { code: 0, stdout: structuredOutput, stderr: "" }
     })
     const derived = new QuotaService(
@@ -281,10 +360,12 @@ describe("QuotaService", () => {
     )
     await derived.get("system")
     await legacy.get("system")
-    expect(envs[0]?.HOME).toBe(derivedHome)
-    expect(envs[0]?.AGY_CLI_FORCE_FILE_TOKEN_STORAGE).toBe("true")
-    expect(envs[1]?.HOME).toBe(legacyHome)
-    expect(envs[1]?.AGY_CLI_FORCE_FILE_TOKEN_STORAGE).toBeUndefined()
+    expect(inputs[0]?.env.HOME).toBeDefined()
+    expect(inputs[0]?.env.HOME).not.toBe(derivedHome)
+    expect(inputs[0]?.env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE).toBe("true")
+    expect(inputs[1]?.env.HOME).toBeDefined()
+    expect(inputs[1]?.env.HOME).not.toBe(legacyHome)
+    expect(inputs[1]?.env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE).toBeUndefined()
   })
 
   it("creates no timer or polling function (no setInterval)", () => {

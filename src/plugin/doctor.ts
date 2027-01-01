@@ -14,9 +14,10 @@
  * can distinguish "agy missing on the server" from a client-side issue
  * (spec Section 7.4, remote amendment).
  *
- * No secret value, token, email, account identifier, or backup content ever
- * enters the report: config values, backup contents, and account data are
- * excluded, and diagnostics carry only validation reasons, paths, and URLs.
+ * No secret value, token, or backup content ever enters the report: config
+ * values, backup contents, and account credentials are excluded, and
+ * diagnostics carry only validation reasons, paths, and URLs. The dashboard RPC
+ * may attach the cached active-account email in memory for TUI display only.
  */
 
 import { accessSync, constants, existsSync, readdirSync, statSync } from "node:fs"
@@ -65,6 +66,7 @@ export interface DoctorReport {
     id: string
     home: string
     ownership: "builtin" | "plugin" | "user"
+    accountEmail?: string
   }
   benches: Array<{ profileID: string; record: BenchRecord }>
   config: {

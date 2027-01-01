@@ -9,7 +9,7 @@ import { join } from "node:path"
 import { afterEach, describe, expect, it, vi, type Mock } from "vitest"
 import { spawn, type SpawnOptions } from "node:child_process"
 
-import { registerDashboardRpc, AntigravityDashboardRpc } from "./dashboard-rpc"
+import { registerDashboardRpc, AntigravityDashboardRpc, extractLoginVerification } from "./dashboard-rpc"
 import type { ProfileInfo } from "./profiles/service"
 import type { ProfileSelectResult } from "./profiles/router"
 import { createAccountEmailHashStore, hashAccountEmail, type AccountEmailHashStore } from "./profiles/email-hashes"
@@ -408,7 +408,9 @@ describe("registerDashboardRpc status and accounts", () => {
       { id: "system", home: "/h/system", builtin: false, ownership: "plugin", currentDefault: true },
       { id: "work", home: "/h/work", builtin: false, ownership: "plugin", currentDefault: false },
     ])
-    services.auth.status.mockResolvedValueOnce({ signedIn: true, message: "signed in", accountEmail: "work@example.com" })
+    services.auth.status
+      .mockResolvedValueOnce({ signedIn: true, message: "signed in", accountEmail: "work@example.com" })
+      .mockResolvedValueOnce({ signedIn: true, message: "signed in", accountEmail: "system@example.com" })
     services.health.get.mockResolvedValueOnce({
       kind: "tos_disabled",
       message: "tos",
@@ -426,18 +428,74 @@ describe("registerDashboardRpc status and accounts", () => {
     const handlers = await handlersOf(ctx)
     const result = await call<{
       accountCount: number
-      defaultAccount: ProfileInfo
-      activeAccount?: ProfileInfo
+      defaultAccount: ProfileInfo & { accountEmail?: string }
+      activeAccount?: ProfileInfo & { accountEmail?: string }
       login: { signedIn: boolean; message: string; accountEmail?: string }
       bench?: { kind: string; message: string; appealUrl?: string }
     }>(handlers, "status", { sessionID: "s1" })
     expect(result.accountCount).toBe(2)
     expect(result.defaultAccount.id).toBe("system")
     expect(result.activeAccount?.id).toBe("work")
+    expect(result.activeAccount?.accountEmail).toBe("work@example.com")
+    expect(result.defaultAccount.accountEmail).toBe("system@example.com")
     expect(result.login).toEqual({ signedIn: true, message: "signed in", accountEmail: "work@example.com" })
     expect(result.bench).toEqual({ kind: "tos_disabled", message: "tos", appealUrl: "https://appeal.example" })
     expect(services.auth.status).toHaveBeenCalledWith("work")
+    expect(services.auth.status).toHaveBeenCalledWith("system")
     expectNoUndefined(result, "status")
+  })
+
+  it("status populates defaultAccount.accountEmail when activeAccount equals defaultAccount", async () => {
+    const services = makeServices()
+    services.profiles.list.mockResolvedValueOnce([
+      { id: "system", home: "/h/system", builtin: false, ownership: "plugin", currentDefault: true },
+    ])
+    services.auth.status.mockResolvedValueOnce({ signedIn: true, message: "signed in", accountEmail: "solo@example.com" })
+    services.health.get.mockResolvedValueOnce({
+      kind: "verification_required",
+      message: "verify",
+      recordedAt: "2026-12-30T00:00:00Z",
+    })
+    const ctx = registerRpc(services)
+    const handlers = await handlersOf(ctx)
+    const result = await call<{
+      accountCount: number
+      defaultAccount: ProfileInfo & { accountEmail?: string; bench?: { kind: string; message: string } }
+      activeAccount?: ProfileInfo
+    }>(handlers, "status", {})
+    expect(result.activeAccount).toBeUndefined()
+    expect(result.defaultAccount.accountEmail).toBe("solo@example.com")
+    expect(result.defaultAccount.bench).toEqual({ kind: "verification_required", message: "verify" })
+    expect(services.auth.status).toHaveBeenCalledTimes(1)
+    expect(services.auth.status).toHaveBeenCalledWith("system")
+    expectNoUndefined(result, "status-same")
+  })
+
+  it("status degrades gracefully when reading defaultAccount cached auth status throws", async () => {
+    const services = makeServices()
+    services.profiles.list.mockResolvedValueOnce([
+      { id: "system", home: "/h/system", builtin: false, ownership: "plugin", currentDefault: true },
+      { id: "work", home: "/h/work", builtin: false, ownership: "plugin", currentDefault: false },
+    ])
+    services.profiles.resolveForSession.mockResolvedValueOnce({
+      id: "work",
+      home: "/h/work",
+      builtin: false,
+      ownership: "plugin",
+      currentDefault: false,
+    })
+    services.auth.status
+      .mockResolvedValueOnce({ signedIn: true, message: "signed in", accountEmail: "work@example.com" })
+      .mockRejectedValueOnce(new Error("cache error"))
+    const ctx = registerRpc(services)
+    const handlers = await handlersOf(ctx)
+    const result = await call<{
+      defaultAccount: ProfileInfo & { accountEmail?: string }
+      activeAccount?: ProfileInfo & { accountEmail?: string }
+    }>(handlers, "status", { sessionID: "s1" })
+    expect(result.activeAccount?.accountEmail).toBe("work@example.com")
+    expect(result.defaultAccount.accountEmail).toBeUndefined()
+    expectNoUndefined(result, "status-default-auth-error")
   })
 
   it("status({ force: true }) bypasses auth cache and checks bench on default account", async () => {
@@ -1439,5 +1497,235 @@ describe("accountReauth, accountDelete, accountSelect, and remaining methods", (
     expect((await call<{ ok: boolean }>(handlers, "settingsSave", { updates: { acp_idle_ms: 1 }, confirmRisky: true })).ok).toBe(true)
     expect((await call<{ ok: boolean }>(handlers, "migrate", {})).ok).toBe(true)
     expect(await call<DoctorReport>(handlers, "doctor", {})).toBeDefined()
+  })
+})
+
+describe("registerDashboardRpc doctor enrichment", () => {
+  it("attaches the cached active-account email to activeProfile and falls back when the status probe fails", async () => {
+    const services = makeServices()
+    const baseReport = await services.doctor()
+    services.doctor.mockResolvedValueOnce({
+      ...baseReport,
+      activeProfile: { id: "work", home: "/tmp/work-home", ownership: "plugin" },
+    })
+    services.auth.status.mockResolvedValueOnce({
+      signedIn: true,
+      message: "signed in",
+      accountEmail: "alice@example.com",
+    })
+
+    const enriched = await call<DoctorReport>(await handlersOf(registerRpc(services)), "doctor", {})
+
+    expect(services.auth.status).toHaveBeenCalledWith("work")
+    expect(enriched.activeProfile).toEqual({
+      id: "work",
+      home: "/tmp/work-home",
+      ownership: "plugin",
+      accountEmail: "alice@example.com",
+    })
+
+    const fallbackServices = makeServices()
+    const fallbackReport = await fallbackServices.doctor()
+    fallbackServices.doctor.mockResolvedValueOnce({
+      ...fallbackReport,
+      activeProfile: { id: "work", home: "/tmp/work-home", ownership: "plugin" },
+    })
+    fallbackServices.auth.status.mockRejectedValueOnce(new Error("status probe failed"))
+
+    const fallback = await call<DoctorReport>(
+      await handlersOf(registerRpc(fallbackServices)),
+      "doctor",
+      {},
+    )
+
+    expect(fallback.activeProfile).toEqual({ id: "work", home: "/tmp/work-home", ownership: "plugin" })
+  })
+})
+
+describe("extractLoginVerification and login verification URL surfacing", () => {
+  it("extracts Google verification URL from signin/continue output", () => {
+    const verifyUrl = "https://accounts.google.com/signin/continue?sarp=1&scc=1&continue=https%3A%2F%2Fexample.com"
+    const res = extractLoginVerification(`Open ${verifyUrl}. to continue`, "https://accounts.google.com/o/oauth2/auth?client_id=1")
+    expect(res).toEqual({
+      errorKind: "verification_required",
+      verificationUrl: verifyUrl,
+      message: "Account verification required. Open the verification URL in a browser, complete verification, then try signing in again.",
+    })
+  })
+
+  it("extracts verify your account notice with and without URL", () => {
+    const verifyUrl = "https://accounts.google.com/verify/account?flow=1"
+    expect(extractLoginVerification(`Please verify your account at ${verifyUrl};`)).toEqual({
+      errorKind: "verification_required",
+      verificationUrl: verifyUrl,
+      message: "Account verification required. Open the verification URL in a browser, complete verification, then try signing in again.",
+    })
+
+    const noUrl = extractLoginVerification("Please verify your account before continuing.")
+    expect(noUrl).toEqual({
+      errorKind: "verification_required",
+      message: "Account verification required. Open the verification URL in a browser, complete verification, then try signing in again.",
+    })
+    expect("verificationUrl" in noUrl).toBe(false)
+  })
+
+  it("extracts TOS appeal URL and license notice", () => {
+    const appealUrl = "https://antigravity.google.com/appeal?id=42"
+    expect(extractLoginVerification(`Account disabled for violation of Terms of Service. Submit appeal: ${appealUrl}`)).toEqual({
+      errorKind: "tos_disabled",
+      verificationUrl: appealUrl,
+      message: "Account disabled due to a Terms of Service notice. Submit an appeal using the URL below.",
+    })
+
+    const licenseUrl = "https://myaccount.google.com/license-accept"
+    expect(extractLoginVerification(`Your account requires a license acceptance at ${licenseUrl}`)).toEqual({
+      errorKind: "license_required",
+      verificationUrl: licenseUrl,
+      message: "Account license acceptance or review is required before signing in.",
+    })
+  })
+
+  it("never echoes the initial OAuth sign-in URL or same OAuth authorize origin+pathname", () => {
+    const oauthUrl = "https://accounts.google.com/o/oauth2/auth?client_id=1&state=abc"
+    const oauthVariant = "https://accounts.google.com/o/oauth2/auth?client_id=1&state=xyz"
+    expect(extractLoginVerification(`Visit ${oauthUrl} to verify your account`, oauthUrl)).toEqual({
+      errorKind: "verification_required",
+      message: "Account verification required. Open the verification URL in a browser, complete verification, then try signing in again.",
+    })
+    expect(extractLoginVerification(`Open ${oauthVariant} for verification`, oauthUrl)).toEqual({})
+    expect(extractLoginVerification(`Open https://accounts.google.com/o/oauth2/v2/auth?client_id=1 for verification`)).toEqual({})
+  })
+
+  it("rejects URLs containing sensitive token query parameters or bearer tokens", () => {
+    const secretCases = [
+      "https://accounts.google.com/signin/continue?access_token=dummy-token",
+      "https://accounts.google.com/signin/continue?refresh_token=dummy-refresh",
+      "https://accounts.google.com/signin/continue?id_token=dummy-id",
+      "https://accounts.google.com/signin/continue?client_secret=dummy-secret",
+      "https://accounts.google.com/signin/continue?code_verifier=dummy-verifier",
+      "https://accounts.google.com/signin/continue?bearer=ya29.dummy-bearer",
+    ]
+    for (const badUrl of secretCases) {
+      const res = extractLoginVerification(`verification required: ${badUrl}`)
+      expect(res.verificationUrl).toBeUndefined()
+      expect(JSON.stringify(res)).not.toContain("dummy-")
+    }
+  })
+
+  it("returns {} on unrelated generic errors without leaking raw text", () => {
+    const res = extractLoginVerification("raw-stderr-secret invalid_grant https://example.com/unrelated")
+    expect(res).toEqual({})
+    expect(JSON.stringify(res)).not.toContain("raw-stderr-secret")
+  })
+
+  it("accountAddComplete surfaces verificationUrl on exitCode=1 and cleans up staging without leaking raw stderr", async () => {
+    const services = makeServices()
+    const verifyUrl = "https://accounts.google.com/signin/continue?sarp=1&scc=1"
+    const controlled = makeControlledChild()
+    mockedSpawn.mockReturnValueOnce(controlled.child)
+    const ctx = registerRpc(services)
+    const handlers = await handlersOf(ctx)
+
+    const startPromise = call<{ ok: boolean; pendingID: string }>(handlers, "accountAddStart", {})
+    await Promise.resolve()
+    await Promise.resolve()
+    controlled.emitStdout("https://accounts.google.com/o/oauth2/auth?client_id=1\n")
+    const start = await startPromise
+
+    const completePromise = call<{
+      ok: boolean
+      message: string
+      errorKind?: string
+      verificationUrl?: string
+    }>(handlers, "accountAddComplete", { pendingID: start.pendingID, code: "AUTH-CODE-SECRET" })
+    await Promise.resolve()
+    await Promise.resolve()
+    controlled.emitStderr(`raw-secret-token Please verify your account at ${verifyUrl}\n`)
+    controlled.emitExit(1)
+    const complete = await completePromise
+
+    expect(complete).toEqual({
+      ok: false,
+      errorKind: "verification_required",
+      verificationUrl: verifyUrl,
+      message: "Account verification required. Open the verification URL in a browser, complete verification, then try signing in again.",
+    })
+    expect(JSON.stringify(complete)).not.toContain("raw-secret-token")
+    expect(JSON.stringify(complete)).not.toContain("AUTH-CODE-SECRET")
+    expect(stagingDirsIn(services.paths)).toEqual([])
+  })
+
+  it("accountAddComplete surfaces verificationUrl from checkStagingAuthStatus failure", async () => {
+    const services = makeServices()
+    const verifyUrl = "https://accounts.google.com/signin/continue?check=1"
+    mockedSpawn.mockReturnValueOnce(makeChild("https://accounts.google.com/o/oauth2/auth?client_id=1\n", "", 0))
+    services.run.mockResolvedValueOnce({
+      code: 1,
+      stdout: "",
+      stderr: `raw-status-secret verification required: ${verifyUrl}`,
+    })
+    const ctx = registerRpc(services)
+    const handlers = await handlersOf(ctx)
+
+    const start = await call<{ ok: boolean; pendingID: string }>(handlers, "accountAddStart", {})
+    const complete = await call<{
+      ok: boolean
+      message: string
+      errorKind?: string
+      verificationUrl?: string
+    }>(handlers, "accountAddComplete", { pendingID: start.pendingID, code: "CODE" })
+
+    expect(complete).toEqual({
+      ok: false,
+      errorKind: "verification_required",
+      verificationUrl: verifyUrl,
+      message: "Account verification required. Open the verification URL in a browser, complete verification, then try signing in again.",
+    })
+    expect(JSON.stringify(complete)).not.toContain("raw-status-secret")
+    expect(stagingDirsIn(services.paths)).toEqual([])
+  })
+
+  it("accountReauthComplete surfaces verificationUrl on exitCode=1 without leaking raw stderr", async () => {
+    const services = makeServices()
+    const workHome = join(services.paths.profilesDir, "work", "home")
+    mkdirSync(workHome, { recursive: true })
+    services.profiles.list.mockResolvedValue([
+      { id: "work", home: workHome, builtin: false, ownership: "plugin", currentDefault: true },
+    ])
+    services.auth.status.mockResolvedValueOnce({ signedIn: false, message: "not signed in" })
+    const verifyUrl = "https://accounts.google.com/signin/continue?reauth=1"
+    const controlled = makeControlledChild()
+    mockedSpawn.mockReturnValueOnce(controlled.child)
+    const ctx = registerRpc(services)
+    const handlers = await handlersOf(ctx)
+
+    const startPromise = call<{ ok: boolean; url?: string }>(handlers, "accountReauthStart", { accountID: "work" })
+    await Promise.resolve()
+    await Promise.resolve()
+    controlled.emitStdout("https://accounts.google.com/o/oauth2/auth?client_id=2\n")
+    await startPromise
+
+    const completePromise = call<{
+      ok: boolean
+      message: string
+      errorKind?: string
+      verificationUrl?: string
+      manualCommand?: string
+    }>(handlers, "accountReauthComplete", { accountID: "work", code: "REAUTH-SECRET" })
+    await Promise.resolve()
+    await Promise.resolve()
+    controlled.emitStderr(`reauth-raw-leak Please verify your account at ${verifyUrl}\n`)
+    controlled.emitExit(1)
+    const complete = await completePromise
+
+    expect(complete.ok).toBe(false)
+    expect(complete.errorKind).toBe("verification_required")
+    expect(complete.verificationUrl).toBe(verifyUrl)
+    expect(complete.message).toBe(
+      "Account verification required. Open the verification URL in a browser, complete verification, then try signing in again.",
+    )
+    expect(complete.manualCommand).toBe(`HOME="${workHome}" agy login --no-browser`)
+    expect(JSON.stringify(complete)).not.toContain("reauth-raw-leak")
+    expect(JSON.stringify(complete)).not.toContain("REAUTH-SECRET")
   })
 })

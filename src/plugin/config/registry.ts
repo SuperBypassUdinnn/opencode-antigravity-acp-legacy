@@ -225,7 +225,7 @@ export const SETTINGS: readonly SettingDefinition[] = [
     status: "verified",
     since: "1.6.0",
     scope: "both",
-    description: "Executable name or path of the agy binary used for all agy subprocesses.",
+    description: "Executable name in PATH (default: agy) or absolute path to the agy binary used for all agy subprocesses.",
   },
   {
     key: "acp_min_version",

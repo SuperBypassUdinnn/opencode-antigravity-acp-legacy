@@ -10,11 +10,17 @@ type MockQuotaKeyHandler = (key: {
   meta?: boolean
   option?: boolean
   super?: boolean
+  shift?: boolean
   preventDefault: () => void
   stopPropagation: () => void
 }) => void
 
 const mockQuotaKeyHandlers: MockQuotaKeyHandler[] = []
+
+const desktopMocks = vi.hoisted(() => ({
+  openUrlInBrowser: vi.fn((_url: string) => true),
+  copyTextToClipboard: vi.fn((_text: string) => true),
+}))
 
 vi.mock("@opentui/solid", () => ({
   useKeyboard: (handler: MockQuotaKeyHandler) => {
@@ -25,6 +31,11 @@ vi.mock("@opentui/solid", () => ({
 vi.mock("@opentui/solid/jsx-dev-runtime", () => ({
   jsxDEV: (type: string, props: Record<string, unknown>) => ({ type, props }),
   Fragment: (props: { children?: unknown }) => props.children,
+}))
+
+vi.mock("./tui/desktop-helpers", () => ({
+  openUrlInBrowser: desktopMocks.openUrlInBrowser,
+  copyTextToClipboard: desktopMocks.copyTextToClipboard,
 }))
 
 import type { AntigravityDashboardRpc } from "./plugin/dashboard-rpc"
@@ -170,6 +181,92 @@ function makeTheme(): Plugin.Context["theme"] {
   } as unknown as Plugin.Context["theme"]
 }
 
+type DialogAction =
+  | { kind: "close" }
+  | { kind: "cancel" }
+  | { kind: "confirm" }
+  | { kind: "input"; value: string }
+  | { kind: "click"; label: string }
+  | { kind: "run"; fn: () => void }
+  | { kind: "key"; key: string; ctrl?: boolean; meta?: boolean; option?: boolean; super?: boolean; shift?: boolean }
+
+type DialogStep = DialogAction | { kind: "sequence"; actions: DialogAction[] }
+
+interface MockDialogNode {
+  type?: unknown
+  props?: Record<string, unknown> & { children?: unknown }
+}
+
+function collectDialogNodes(
+  value: unknown,
+  predicate: (node: MockDialogNode) => boolean,
+  out: MockDialogNode[] = [],
+): MockDialogNode[] {
+  if (Array.isArray(value)) {
+    for (const item of value) collectDialogNodes(item, predicate, out)
+    return out
+  }
+  if (value !== null && typeof value === "object" && "props" in value) {
+    const node = value as MockDialogNode
+    if (predicate(node)) out.push(node)
+    collectDialogNodes(node.props?.children, predicate, out)
+  }
+  return out
+}
+
+function dialogNodeText(node: MockDialogNode | undefined): string {
+  if (node === undefined) return ""
+  const children = node.props?.children
+  if (typeof children === "string" || typeof children === "number") return String(children)
+  if (Array.isArray(children)) {
+    return children
+      .map((child) =>
+        child !== null && typeof child === "object"
+          ? dialogNodeText(child as MockDialogNode)
+          : String(child ?? ""),
+      )
+      .join("")
+  }
+  return ""
+}
+
+function pressMockKey(
+  name: string,
+  modifiers: { ctrl?: boolean; meta?: boolean; option?: boolean; super?: boolean; shift?: boolean } = {},
+): void {
+  const handler = mockQuotaKeyHandlers.at(-1)
+  if (handler === undefined) throw new Error(`no keyboard handler registered for key ${name}`)
+  handler({
+    name,
+    ctrl: modifiers.ctrl,
+    meta: modifiers.meta,
+    option: modifiers.option,
+    super: modifiers.super,
+    shift: modifiers.shift,
+    preventDefault: vi.fn(),
+    stopPropagation: vi.fn(),
+  })
+}
+
+function clickDialogLabel(root: unknown, label: string): void {
+  const boxes = collectDialogNodes(root, (node) => node.type === "box" && typeof node.props?.onMouseUp === "function")
+  const box = boxes.find((candidate) =>
+    collectDialogNodes(candidate, (node) => node.type === "text").some((node) => dialogNodeText(node) === label),
+  )
+  if (box === undefined) throw new Error(`dialog action not found: ${label}`)
+  ;(box.props?.onMouseUp as () => void)()
+}
+
+function submitDialogInput(root: unknown, value: string): void {
+  const input = collectDialogNodes(root, (node) => node.type === "input")[0]
+  if (input === undefined) throw new Error("dialog input not found")
+  const onInput = input.props?.onInput as ((next: string) => void) | undefined
+  if (typeof onInput === "function") onInput(value)
+  const onSubmit = input.props?.onSubmit as ((next: string) => void) | undefined
+  if (typeof onSubmit !== "function") throw new Error("dialog input has no onSubmit")
+  onSubmit(value)
+}
+
 interface MockUi {
   dialog: {
     show: Mock
@@ -180,6 +277,8 @@ interface MockUi {
     confirm: Mock
     prompt: Mock
   }
+  dialogSteps: DialogStep[]
+  dialogSnapshots: string[]
   toast: { show: Mock }
   router: { current: Mock<() => { type: "home" } | { type: "session"; sessionID: string }> }
   model: {
@@ -190,9 +289,42 @@ interface MockUi {
 }
 
 function uiHost(overrides: { withModelSet?: boolean } = {}): MockUi {
+  const dialogSteps: DialogStep[] = []
+  const dialogSnapshots: string[] = []
   return {
     dialog: {
-      show: vi.fn((_render: () => unknown, onClose?: () => void) => { onClose?.() }),
+      show: vi.fn((render: () => unknown, onClose?: () => void) => {
+        queueMicrotask(() => {
+          mockQuotaKeyHandlers.length = 0
+          const node = render()
+          dialogSnapshots.push(renderedText(node))
+          const step = dialogSteps.shift() ?? { kind: "close" }
+          const actions = step.kind === "sequence" ? step.actions : [step]
+          for (const action of actions) {
+            if (action.kind === "close" || action.kind === "cancel") {
+              onClose?.()
+              return
+            }
+            if (action.kind === "confirm") {
+              pressMockKey("y")
+              continue
+            }
+            if (action.kind === "key") {
+              pressMockKey(action.key, action)
+              continue
+            }
+            if (action.kind === "run") {
+              action.fn()
+              continue
+            }
+            if (action.kind === "input") {
+              submitDialogInput(node, action.value)
+              continue
+            }
+            clickDialogLabel(node, action.label)
+          }
+        })
+      }),
       set: vi.fn(),
       clear: vi.fn(),
       select: vi.fn(),
@@ -200,6 +332,8 @@ function uiHost(overrides: { withModelSet?: boolean } = {}): MockUi {
       confirm: vi.fn(),
       prompt: vi.fn(),
     },
+    dialogSteps,
+    dialogSnapshots,
     toast: { show: vi.fn() },
     router: { current: vi.fn((): { type: "home" } | { type: "session"; sessionID: string } => ({ type: "home" })) },
     model: {
@@ -436,9 +570,8 @@ describe("Antigravity TUI dashboard", () => {
     expect(selectCall.options.map((option) => option.value)).toEqual([
       "status", "accounts", "quota", "settings", "doctor", "migrate",
     ])
-    expect(selectCall.actions?.map((a) => ({ bind: a.bind, title: a.title, selection: a.selection }))).toEqual([
-      { bind: "escape", title: "Close", selection: "none" },
-    ])
+    expect(selectCall.actions ?? []).toEqual([])
+    expect(ui.dialog.set).toHaveBeenCalledWith({ size: "medium", centered: true })
     expect(rpc.doctor).toHaveBeenCalledTimes(1)
   })
 
@@ -450,7 +583,8 @@ describe("Antigravity TUI dashboard", () => {
 
     await showDashboard(ctx)
 
-    expect(findCall(ui.dialog.alert, (o) => (o as { title?: string }).title === "Fetch dashboard state failed")).toBeDefined()
+    expect(findCall(ui.dialog.alert, (o) => (o as { title?: string }).title === "Fetch dashboard state failed")).toBeUndefined()
+    expect(ui.dialogSnapshots.some((text) => text.includes("Fetch dashboard state failed") && text.includes("rpc down"))).toBe(true)
     const selectCall = optionsOf<{ options: { value: string; description: string }[] }>(ui.dialog.select)
     expect(selectCall.options.find((o) => o.value === "status")?.description).toBe("state unavailable")
   })
@@ -460,11 +594,11 @@ describe("panel top-level RPC failures surface alertFailure instead of throwing"
   it("status, accounts, quotaGet, settingsList, doctor, migrate", async () => {
     const s = makeContext({ rpc: { status: vi.fn().mockRejectedValueOnce(new Error("status down")) } })
     await showStatus(s.ctx)
-    expect(findCall(s.ui.dialog.alert, (o) => (o as { title?: string }).title === "Status failed")).toBeDefined()
+    expect(s.ui.dialogSnapshots.some((text) => text.includes("Status failed"))).toBe(true)
 
     const a = makeContext({ rpc: { accounts: vi.fn().mockRejectedValueOnce(new Error("accounts down")) } })
     await showAccounts(a.ctx)
-    expect(findCall(a.ui.dialog.alert, (o) => (o as { title?: string }).title === "Accounts failed")).toBeDefined()
+    expect(a.ui.dialogSnapshots.some((text) => text.includes("Accounts failed"))).toBe(true)
 
     const q = makeContext({
       rpc: {
@@ -473,20 +607,20 @@ describe("panel top-level RPC failures surface alertFailure instead of throwing"
       },
     })
     await showQuota(q.ctx)
-    expect(findCall(q.ui.dialog.alert, (o) => (o as { title?: string }).title === "Quota failed")).toBeDefined()
+    expect(q.ui.dialogSnapshots.some((text) => text.includes("Quota failed"))).toBe(true)
 
     const st = makeContext({ rpc: { settingsList: vi.fn().mockRejectedValueOnce(new Error("settings down")) } })
     await showSettings(st.ctx)
-    expect(findCall(st.ui.dialog.alert, (o) => (o as { title?: string }).title === "Settings failed")).toBeDefined()
+    expect(st.ui.dialogSnapshots.some((text) => text.includes("Settings failed"))).toBe(true)
 
     const d = makeContext({ rpc: { doctor: vi.fn().mockRejectedValueOnce(new Error("doctor down")) } })
     await showDoctor(d.ctx)
-    expect(findCall(d.ui.dialog.alert, (o) => (o as { title?: string }).title === "Doctor failed")).toBeDefined()
+    expect(d.ui.dialogSnapshots.some((text) => text.includes("Doctor failed"))).toBe(true)
 
     const m = makeContext({ rpc: { migrate: vi.fn().mockRejectedValueOnce(new Error("migrate down")) } })
-    m.ui.dialog.confirm.mockResolvedValueOnce(true)
+    m.ui.dialogSteps.push({ kind: "confirm" })
     await showMigrate(m.ctx)
-    expect(findCall(m.ui.dialog.alert, (o) => (o as { title?: string }).title === "Migrate failed")).toBeDefined()
+    expect(m.ui.dialogSnapshots.some((text) => text.includes("Migrate failed"))).toBe(true)
   })
 })
 
@@ -522,7 +656,7 @@ describe("showAccounts", () => {
     await showAccounts(ctx)
 
     expect(rpc.accountSelect).toHaveBeenCalledTimes(1)
-    expect(findCall(ui.dialog.alert, (o) => (o as { message?: string }).message?.includes("replay-required") ?? false)).toBeDefined()
+    expect(ui.dialogSnapshots.some((text) => text.includes("replay-required") && text.includes("requires replay"))).toBe(true)
   })
 
   it("sets default via accountSetDefault and retries via accountRetryAfterReview", async () => {
@@ -570,16 +704,25 @@ describe("showReauth", () => {
         accountLoginStatus: vi.fn().mockResolvedValueOnce({ signedIn: false, message: "not signed in" }),
       },
     })
-    ui.dialog.prompt.mockResolvedValueOnce("bad-code")
-    ui.dialog.confirm.mockResolvedValueOnce(true)
+    ui.dialogSteps.push(
+      { kind: "input", value: "bad-code" },
+      { kind: "close" },
+      { kind: "confirm" },
+      { kind: "close" },
+    )
 
     await showReauth(ctx, "work")
 
     expect(rpc.accountReauthStart).toHaveBeenCalledWith({ accountID: "work" })
+    expect(desktopMocks.openUrlInBrowser).toHaveBeenCalledWith("https://accounts.google.com/o/oauth2/auth?challenge=abc")
     expect(rpc.accountReauthComplete).toHaveBeenCalledWith({ accountID: "work", code: "bad-code" })
     expect(rpc.accountLoginStatus).toHaveBeenCalledWith({ accountID: "work" })
-    const alert = findCall(ui.dialog.alert, (o) => (o as { title?: string }).title?.includes("failed") ?? false)
-    expect((alert as { message?: string } | undefined)?.message).toContain('HOME="/tmp/work-home" agy login --no-browser')
+    expect(ui.dialog.prompt).not.toHaveBeenCalled()
+    expect(ui.dialog.confirm).not.toHaveBeenCalled()
+    expect(ui.dialogSnapshots[1]).toContain("Re-auth failed for work")
+    expect(ui.dialogSnapshots[1]).toContain('HOME="/tmp/work-home" agy login --no-browser')
+    expect(ui.dialogSnapshots[3]).toContain("Login status")
+    expect(ui.dialogSnapshots[3]).toContain("not signed in")
   })
 })
 
@@ -598,16 +741,17 @@ describe("showMigrate", () => {
         }),
       },
     })
-    ui.dialog.confirm.mockResolvedValueOnce(true)
+    ui.dialogSteps.push({ kind: "confirm" })
 
     await showMigrate(ctx)
 
-    expect(optionsOf<{ title: string }>(ui.dialog.confirm).title).toContain("v3")
+    expect(ui.dialog.confirm).not.toHaveBeenCalled()
+    expect(ui.dialogSnapshots[0]).toContain("Migrate user config to v3")
     expect(rpc.migrate).toHaveBeenCalledTimes(1)
-    const message = optionsOf<{ message: string }>(ui.dialog.alert).message
-    expect(message).toContain("/tmp/backups/antigravity.json.bak")
-    expect(message).toContain("max_profiles")
-    expect(message).toContain("custom_key")
+    expect(ui.dialogSnapshots[1]).toContain("Migration complete")
+    expect(ui.dialogSnapshots[1]).toContain("/tmp/backups/antigravity.json.bak")
+    expect(ui.dialogSnapshots[1]).toContain("max_profiles")
+    expect(ui.dialogSnapshots[1]).toContain("custom_key")
   })
 })
 
@@ -910,7 +1054,7 @@ describe("footer badge slots, acp_footer_show_profile retirement, and zero-accou
       .mockResolvedValueOnce(UUID_A)
       .mockResolvedValueOnce("delete")
       .mockResolvedValueOnce(undefined)
-    h.ui.dialog.confirm.mockResolvedValueOnce(true).mockResolvedValueOnce(false)
+    h.ui.dialogSteps.push({ kind: "confirm" }, { kind: "cancel" })
     await reg.auth!.run()
 
     expect(reg.filterModel!({ providerID: "antigravity-acp", modelID: "gemini-helium", sessionID: "sess-del" })).toBe(false)
@@ -1098,7 +1242,7 @@ describe("dashboard loop, session resolution (C-17), and slash commands", () => 
     expect(switcher?.palette).toBe(true)
   })
 
-  it("loops back to the menu after an area completes, exits on Close, and refetches status", async () => {
+  it("loops back to the menu after an area completes, exits on cancel, and refetches status", async () => {
     const { ctx, ui, rpc } = makeContext({
       rpc: {
         status: vi.fn()
@@ -1114,23 +1258,22 @@ describe("dashboard loop, session resolution (C-17), and slash commands", () => 
     })
     ui.dialog.select
       .mockResolvedValueOnce("doctor")
-      .mockImplementationOnce(async (opts: { actions?: Array<{ title: string; onTrigger: () => void }> }) => {
-        opts.actions?.find((action) => action.title === "Close")?.onTrigger()
-        return undefined
-      })
+      .mockResolvedValueOnce(undefined)
 
     await showDashboard(ctx)
 
     expect(rpc.status).toHaveBeenCalledTimes(2)
     expect(rpc.doctor).toHaveBeenCalledTimes(1)
-    expect(ui.dialog.clear).toHaveBeenCalledTimes(1)
-    const firstStatus = optionsOf<{ options: { value: string; description: string }[] }>(ui.dialog.select, 0)
-      .options.find((option) => option.value === "status")?.description
-    const secondStatus = optionsOf<{ options: { value: string; description: string }[] }>(ui.dialog.select, 1)
-      .options.find((option) => option.value === "status")?.description
+    expect(ui.dialog.select).toHaveBeenCalledTimes(2)
+    const firstMenu = optionsOf<{ options: { value: string; description: string }[]; actions?: unknown[] }>(ui.dialog.select, 0)
+    const secondMenu = optionsOf<{ options: { value: string; description: string }[]; actions?: unknown[] }>(ui.dialog.select, 1)
+    expect(firstMenu.actions ?? []).toEqual([])
+    expect(secondMenu.actions ?? []).toEqual([])
+    const firstStatus = firstMenu.options.find((option) => option.value === "status")?.description
+    const secondStatus = secondMenu.options.find((option) => option.value === "status")?.description
     expect(firstStatus).toContain("session: system")
     expect(secondStatus).toContain("session: work")
-    expect(secondStatus).toContain("login: not signed in")
+    expect(secondStatus).not.toContain("login")
   })
 
   it("exits when the main menu is cancelled without dispatching an area", async () => {
@@ -1209,7 +1352,7 @@ describe("dashboard loop, session resolution (C-17), and slash commands", () => 
 })
 
 describe("showStatus and showAccounts edge cases", () => {
-  it("shows session account, default, login, bench with appeal URL, and clears bench only on confirm", async () => {
+  it("shows session account, default, bench with appeal URL, and clears bench only on confirm", async () => {
     const { ctx, ui, rpc } = makeContext({
       rpc: {
         status: vi.fn().mockResolvedValue({
@@ -1222,26 +1365,20 @@ describe("showStatus and showAccounts edge cases", () => {
         accountRetryAfterReview: vi.fn().mockResolvedValue({ ok: true }),
       },
     })
-    let message = ""
-    ui.dialog.show
-      .mockImplementationOnce((render: () => unknown) => {
-        mockQuotaKeyHandlers.length = 0
-        message = renderedText(render())
-        mockQuotaKeyHandlers[0]!({ name: "x", preventDefault: vi.fn(), stopPropagation: vi.fn() })
-      })
-      .mockImplementationOnce((render: () => unknown, onClose?: () => void) => {
-        render()
-        onClose?.()
-      })
-    ui.dialog.confirm.mockResolvedValueOnce(false)
+    ui.dialogSteps.push({ kind: "key", key: "x" }, { kind: "cancel" })
 
     await showStatus(ctx)
 
+    const message = ui.dialogSnapshots[0] ?? ""
     expect(message).toContain("work")
     expect(message).toContain("system")
     expect(message).not.toContain("/tmp/work-home")
     expect(message).toContain("verification_required")
     expect(message).toContain("https://example.com/appeal")
+    expect(message).not.toContain("Login:")
+    expect(message).not.toContain("login:")
+    expect(ui.dialogSnapshots[1]).toContain("Retry after review")
+    expect(ui.dialog.confirm).not.toHaveBeenCalled()
     expect(rpc.accountRetryAfterReview).not.toHaveBeenCalled()
   })
 
@@ -1255,18 +1392,15 @@ describe("showStatus and showAccounts edge cases", () => {
         }),
       },
     })
-    let message = ""
-    ui.dialog.show.mockImplementationOnce((render: () => unknown, onClose?: () => void) => {
-      message = renderedText(render())
-      onClose?.()
-    })
 
     await showStatus(ctx)
 
+    const message = ui.dialogSnapshots[0] ?? ""
     expect(message).toContain("Runtime")
     expect(message).toContain("ACP")
     expect(message).not.toContain("Bench")
-    expect(message).not.toContain("x retry after review")
+    expect(message).not.toContain("retry after review")
+    expect(message).not.toContain("esc close")
   })
 
   it("emits unchanged, replay, and shared-session continuity toasts on accountSelect", async () => {
@@ -1310,7 +1444,7 @@ describe("showStatus and showAccounts edge cases", () => {
     })
     benched.ui.dialog.select.mockResolvedValueOnce("work").mockResolvedValueOnce("select").mockResolvedValueOnce(undefined)
     await showAccounts(benched.ctx)
-    expect(findCall(benched.ui.dialog.alert, (o) => ((o as { message?: string }).message?.includes("profile-benched") ?? false))).toBeDefined()
+    expect(benched.ui.dialogSnapshots.some((text) => text.includes("profile-benched") && text.includes("license required"))).toBe(true)
 
     const unbound = makeContext({
       rpc: { accounts: vi.fn().mockResolvedValue({ accounts: [account("work"), account("system")] }), accountSelect: vi.fn() },
@@ -1319,7 +1453,7 @@ describe("showStatus and showAccounts edge cases", () => {
     unbound.ui.dialog.select.mockResolvedValueOnce("work").mockResolvedValueOnce("select").mockResolvedValueOnce(undefined)
     await showAccounts(unbound.ctx)
     expect(unbound.rpc.accountSelect).not.toHaveBeenCalled()
-    expect(findCall(unbound.ui.dialog.alert, (o) => ((o as { message?: string }).message?.includes("No active session") ?? false))).toBeDefined()
+    expect(unbound.ui.dialogSnapshots.some((text) => text.includes("No active session"))).toBe(true)
   })
 
   it("handles plugin-owned delete confirm/decline, user-owned delete, and blocked deletion verbatim", async () => {
@@ -1330,10 +1464,13 @@ describe("showStatus and showAccounts edge cases", () => {
       },
     })
     pluginDel.ui.dialog.select.mockResolvedValueOnce("work").mockResolvedValueOnce("delete").mockResolvedValueOnce(undefined)
-    pluginDel.ui.dialog.confirm.mockResolvedValueOnce(true).mockResolvedValueOnce(true)
+    pluginDel.ui.dialogSteps.push({ kind: "confirm" }, { kind: "confirm" })
     await showAccounts(pluginDel.ctx)
     expect(pluginDel.rpc.accountDelete).toHaveBeenCalledWith({ accountID: "work", deleteHome: true })
-    expect(pluginDel.ui.dialog.confirm).toHaveBeenCalledTimes(2)
+    expect(pluginDel.ui.dialog.confirm).not.toHaveBeenCalled()
+    expect(pluginDel.ui.dialogSnapshots[0]).toContain("Delete account")
+    expect(pluginDel.ui.dialogSnapshots[1]).toContain("Delete account home")
+    expect(pluginDel.ui.dialogSnapshots[1]).toContain("/tmp/work-home")
 
     const pluginKeep = makeContext({
       rpc: {
@@ -1342,7 +1479,7 @@ describe("showStatus and showAccounts edge cases", () => {
       },
     })
     pluginKeep.ui.dialog.select.mockResolvedValueOnce("work").mockResolvedValueOnce("delete").mockResolvedValueOnce(undefined)
-    pluginKeep.ui.dialog.confirm.mockResolvedValueOnce(true).mockResolvedValueOnce(false)
+    pluginKeep.ui.dialogSteps.push({ kind: "confirm" }, { kind: "cancel" })
     await showAccounts(pluginKeep.ctx)
     expect(pluginKeep.rpc.accountDelete).toHaveBeenCalledWith({ accountID: "work", deleteHome: false })
 
@@ -1353,10 +1490,12 @@ describe("showStatus and showAccounts edge cases", () => {
       },
     })
     userDel.ui.dialog.select.mockResolvedValueOnce("work").mockResolvedValueOnce("delete").mockResolvedValueOnce(undefined)
-    userDel.ui.dialog.confirm.mockResolvedValueOnce(true)
+    userDel.ui.dialogSteps.push({ kind: "confirm" })
     await showAccounts(userDel.ctx)
     expect(userDel.rpc.accountDelete).toHaveBeenCalledWith({ accountID: "work", deleteHome: false })
-    expect(userDel.ui.dialog.confirm).toHaveBeenCalledTimes(1)
+    expect(userDel.ui.dialog.confirm).not.toHaveBeenCalled()
+    expect(userDel.ui.dialogSnapshots[0]).toContain("Delete account")
+    expect(userDel.ui.dialogSnapshots[0]).not.toContain("Delete account home")
 
     const blocked = makeContext({
       rpc: {
@@ -1365,9 +1504,9 @@ describe("showStatus and showAccounts edge cases", () => {
       },
     })
     blocked.ui.dialog.select.mockResolvedValueOnce("work").mockResolvedValueOnce("delete").mockResolvedValueOnce("back").mockResolvedValueOnce(undefined)
-    blocked.ui.dialog.confirm.mockResolvedValueOnce(true).mockResolvedValueOnce(true)
+    blocked.ui.dialogSteps.push({ kind: "confirm" }, { kind: "confirm" })
     await showAccounts(blocked.ctx)
-    expect(findCall(blocked.ui.dialog.alert, (o) => ((o as { message?: string }).message?.includes("deletion is blocked") ?? false))).toBeDefined()
+    expect(blocked.ui.dialogSnapshots.some((text) => text.includes("deletion is blocked"))).toBe(true)
   })
 })
 
@@ -1384,8 +1523,9 @@ describe("showSettings, showQuota, showDoctor, showMigrate, and showReauth error
       },
     })
     normal.ui.dialog.select.mockResolvedValueOnce("acp_idle_ms").mockResolvedValueOnce("acp_idle_ms").mockResolvedValueOnce(undefined)
-    normal.ui.dialog.prompt.mockResolvedValueOnce(undefined).mockResolvedValueOnce("120000")
+    normal.ui.dialogSteps.push({ kind: "cancel" }, { kind: "input", value: "120000" })
     await showSettings(normal.ctx)
+    expect(normal.ui.dialog.prompt).not.toHaveBeenCalled()
     expect(normal.rpc.settingsSave).toHaveBeenCalledTimes(1)
     expect(normal.rpc.settingsSave).toHaveBeenCalledWith({ updates: { acp_idle_ms: 120000 }, confirmRisky: false })
 
@@ -1405,11 +1545,13 @@ describe("showSettings, showQuota, showDoctor, showMigrate, and showReauth error
       .mockResolvedValueOnce("acp_auto_approve")
       .mockResolvedValueOnce("true")
       .mockResolvedValueOnce(undefined)
-    risky.ui.dialog.confirm.mockResolvedValueOnce(false).mockResolvedValueOnce(true)
+    risky.ui.dialogSteps.push({ kind: "cancel" }, { kind: "confirm" })
     await showSettings(risky.ctx)
+    expect(risky.ui.dialog.confirm).not.toHaveBeenCalled()
+    expect(risky.ui.dialogSnapshots[0]).toContain("Confirm risky change to acp_auto_approve")
+    expect(risky.ui.dialogSnapshots[2]).toContain("Spawn-time setting pending")
     expect(risky.rpc.settingsSave).toHaveBeenCalledTimes(1)
     expect(risky.rpc.settingsSave).toHaveBeenCalledWith({ updates: { acp_auto_approve: true }, confirmRisky: true })
-    expect(findCall(risky.ui.dialog.alert, (o) => (o as { title?: string }).title === "Spawn-time setting pending")).toBeDefined()
   })
 
   it("showQuota handles failure + account switch via s without calling accountSelect, and cancel", async () => {
@@ -1423,22 +1565,14 @@ describe("showSettings, showQuota, showDoctor, showMigrate, and showReauth error
         accounts: vi.fn().mockResolvedValueOnce({ accounts: [account("system"), account("work")] }),
       },
     })
-    const texts: string[] = []
-    switched.ui.dialog.show
-      .mockImplementationOnce((render: () => unknown) => {
-        mockQuotaKeyHandlers.length = 0
-        texts.push(renderedText(render()))
-        mockQuotaKeyHandlers[0]!({ name: "s", preventDefault: vi.fn(), stopPropagation: vi.fn() })
-      })
-      .mockImplementationOnce((render: () => unknown, onClose?: () => void) => {
-        texts.push(renderedText(render()))
-        onClose?.()
-      })
+    switched.ui.dialogSteps.push({ kind: "key", key: "s" })
     switched.ui.dialog.select.mockResolvedValueOnce("work")
     await showQuota(switched.ctx)
     expect(switched.rpc.accountSelect).not.toHaveBeenCalled()
     expect(switched.rpc.quotaGet).toHaveBeenNthCalledWith(2, { accountID: "work", force: false })
-    expect(texts[1]).toContain("Quota - work")
+    expect(switched.ui.dialogSnapshots[0]).toContain("not signed in")
+    expect(switched.ui.dialogSnapshots[1]).toContain("Quota - work")
+    expect(switched.ui.dialogSnapshots[1]).toContain("60.00%")
 
     const cancelled = makeContext({
       now: () => now,
@@ -1446,10 +1580,6 @@ describe("showSettings, showQuota, showDoctor, showMigrate, and showReauth error
         status: vi.fn().mockResolvedValueOnce({ accountCount: 1, defaultAccount: account("system") }),
         quotaGet: vi.fn().mockResolvedValueOnce({ ok: false, accountID: "system", buckets: [], fetchedAt: now, error: "not signed in" }),
       },
-    })
-    cancelled.ui.dialog.show.mockImplementationOnce((render: () => unknown, onClose?: () => void) => {
-      render()
-      onClose?.()
     })
     await showQuota(cancelled.ctx)
     expect(cancelled.rpc.quotaGet).toHaveBeenCalledTimes(1)
@@ -1470,6 +1600,9 @@ describe("showSettings, showQuota, showDoctor, showMigrate, and showReauth error
     syncDoc.ui.toast.show.mockImplementationOnce((opts: { variant?: string }) => {
       events.push(`toast:${opts.variant}`)
     })
+    syncDoc.ui.dialog.show.mockImplementationOnce((_render: () => unknown, onClose?: () => void) => {
+      onClose?.()
+    })
     await showDoctor(syncDoc.ctx)
     expect(events).toEqual(["toast:info", "rpc.doctor"])
     expect(syncDoc.ui.dialog.set).not.toHaveBeenCalled()
@@ -1484,7 +1617,7 @@ describe("showSettings, showQuota, showDoctor, showMigrate, and showReauth error
     })
     const pending = showDoctor(asyncDoc.ctx)
     await vi.waitFor(() => {
-      expect(asyncDoc.ui.dialog.set).toHaveBeenCalledWith({ size: "medium", centered: false })
+      expect(asyncDoc.ui.dialog.set).toHaveBeenCalledWith({ size: "medium", centered: true })
     })
     closeAsync!()
     await pending
@@ -1498,36 +1631,34 @@ describe("showSettings, showQuota, showDoctor, showMigrate, and showReauth error
           .mockResolvedValueOnce({ ...(fullDoctorReport() as Record<string, unknown>), agy: { path: "agy", reachable: true } }),
       },
     })
-    const renders: string[] = []
-    refreshDoc.ui.dialog.show
-      .mockImplementationOnce((render: () => unknown) => {
-        mockQuotaKeyHandlers.length = 0
-        renders.push(renderedText(render()))
-        tick = now + 5_000
-        mockQuotaKeyHandlers[0]!({ name: "r", preventDefault: vi.fn(), stopPropagation: vi.fn() })
-      })
-      .mockImplementationOnce((render: () => unknown, onClose?: () => void) => {
-        renders.push(renderedText(render()))
-        onClose?.()
-      })
+    refreshDoc.ui.dialogSteps.push({
+      kind: "sequence",
+      actions: [
+        { kind: "run", fn: () => { tick = now + 5_000 } },
+        { kind: "key", key: "r" },
+      ],
+    })
     await showDoctor(refreshDoc.ctx)
     expect(refreshDoc.rpc.doctor).toHaveBeenCalledTimes(2)
-    expect(renders[0]).toContain("not reachable")
-    expect(renders[1]).toContain("reachable")
+    expect(refreshDoc.ui.dialogSnapshots[0]).toContain("not reachable")
+    expect(refreshDoc.ui.dialogSnapshots[0]).not.toContain("esc close")
+    expect(refreshDoc.ui.dialogSnapshots[1]).toContain("reachable")
   })
 
   it("showMigrate writes nothing on cancel", async () => {
     const { ctx, ui, rpc } = makeContext({ rpc: { migrate: vi.fn() } })
-    ui.dialog.confirm.mockResolvedValueOnce(false)
+    ui.dialogSteps.push({ kind: "cancel" })
     await showMigrate(ctx)
     expect(rpc.migrate).not.toHaveBeenCalled()
+    expect(ui.dialog.confirm).not.toHaveBeenCalled()
+    expect(ui.dialogSnapshots[0]).toContain("Migrate user config to v3")
     expect(optionsOf<{ variant?: string }>(ui.toast.show).variant).toBe("info")
   })
 
   it("showReauth handles rejected start, rejected complete, rejected status poll, no-URL manual fallback, progress toasts (C-11/C-13/C-14), and overwrite decline", async () => {
     const startFail = makeContext({ rpc: { accountReauthStart: vi.fn().mockRejectedValueOnce(new Error("agy spawn failed")) } })
     await expect(showReauth(startFail.ctx, "work")).resolves.toBeUndefined()
-    expect(findCall(startFail.ui.dialog.alert, (o) => (o as { title?: string }).title === "Re-auth failed for work")).toBeDefined()
+    expect(startFail.ui.dialogSnapshots.some((text) => text.includes("Re-auth failed for work"))).toBe(true)
 
     const completeFail = makeContext({
       rpc: {
@@ -1536,10 +1667,10 @@ describe("showSettings, showQuota, showDoctor, showMigrate, and showReauth error
         accountLoginStatus: vi.fn(),
       },
     })
-    completeFail.ui.dialog.prompt.mockResolvedValueOnce("code")
-    completeFail.ui.dialog.confirm.mockResolvedValueOnce(false)
+    completeFail.ui.dialogSteps.push({ kind: "input", value: "code" }, { kind: "close" }, { kind: "cancel" })
     await expect(showReauth(completeFail.ctx, "work")).resolves.toBeUndefined()
     expect(completeFail.rpc.accountLoginStatus).not.toHaveBeenCalled()
+    expect(completeFail.ui.dialogSnapshots[1]).toContain("Re-auth failed for work")
 
     const pollFail = makeContext({
       rpc: {
@@ -1548,10 +1679,13 @@ describe("showSettings, showQuota, showDoctor, showMigrate, and showReauth error
         accountLoginStatus: vi.fn().mockRejectedValueOnce(new Error("status probe down")),
       },
     })
-    pollFail.ui.dialog.prompt.mockResolvedValueOnce("bad")
-    pollFail.ui.dialog.confirm.mockResolvedValueOnce(true)
+    pollFail.ui.dialogSteps.push(
+      { kind: "input", value: "bad" },
+      { kind: "close" },
+      { kind: "confirm" },
+    )
     await expect(showReauth(pollFail.ctx, "work")).resolves.toBeUndefined()
-    expect(findCall(pollFail.ui.dialog.alert, (o) => (o as { title?: string }).title === "Login status failed")).toBeDefined()
+    expect(pollFail.ui.dialogSnapshots.some((text) => text.includes("Login status failed"))).toBe(true)
 
     const noUrl = makeContext({
       rpc: {
@@ -1561,7 +1695,9 @@ describe("showSettings, showQuota, showDoctor, showMigrate, and showReauth error
     })
     await showReauth(noUrl.ctx, "work")
     expect(noUrl.ui.dialog.prompt).not.toHaveBeenCalled()
-    expect(findCall(noUrl.ui.dialog.alert, (o) => ((o as { message?: string }).message?.includes("agy login --no-browser") ?? false))).toBeDefined()
+    expect(noUrl.rpc.accountLoginStatus).not.toHaveBeenCalled()
+    expect(noUrl.ui.dialogSnapshots[0]).toContain("Re-auth failed for work")
+    expect(noUrl.ui.dialogSnapshots[0]).toContain("agy login --no-browser")
 
     const events: string[] = []
     const okFlow = makeContext({
@@ -1576,9 +1712,10 @@ describe("showSettings, showQuota, showDoctor, showMigrate, and showReauth error
     okFlow.ui.toast.show.mockImplementation((opts: { variant?: string }) => {
       events.push(`toast:${opts.variant}`)
     })
-    okFlow.ui.dialog.prompt.mockResolvedValueOnce("code-123")
+    okFlow.ui.dialogSteps.push({ kind: "input", value: "code-123" })
     await showReauth(okFlow.ctx, "work")
     expect(events).toEqual(["toast:info", "start", "toast:success"])
+    expect(desktopMocks.openUrlInBrowser).toHaveBeenCalledWith("https://accounts.google.com/x")
 
     const declined = makeContext({
       rpc: {
@@ -1586,8 +1723,9 @@ describe("showSettings, showQuota, showDoctor, showMigrate, and showReauth error
         accountReauthComplete: vi.fn(),
       },
     })
-    declined.ui.dialog.confirm.mockResolvedValueOnce(false)
+    declined.ui.dialogSteps.push({ kind: "cancel" })
     await showReauth(declined.ctx, "work")
+    expect(declined.ui.dialog.confirm).not.toHaveBeenCalled()
     expect(declined.rpc.accountReauthComplete).not.toHaveBeenCalled()
   })
 })

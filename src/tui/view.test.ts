@@ -1,6 +1,6 @@
-// Purpose: Unit tests for src/tui/view.tsx covering OpenTUI JSX element shapes and view-only quota key dispatch.
-// Data & Logic Flow: vitest mocks the @opentui/solid runtime and jsx-dev-runtime, calls renderWideContent/renderQuotaView/resolveQuotaKeyAction, and asserts element structure and r/s key handling.
-// Key Components: renderWideContent, renderQuotaView, resolveQuotaKeyAction
+// Purpose: Unit tests for src/tui/view.tsx covering OpenTUI JSX dialog card layouts, theme colors, zero negative margins, and pure key dispatchers.
+// Data & Logic Flow: vitest mocks the @opentui/solid runtime and jsx-dev-runtime, exercises resolve*KeyAction dispatchers and render*View components, and asserts layout props, wrapping, mouse handlers, and keyboard behavior.
+// Key Components: DIALOG_CARD_INSET, renderWideContent, renderInfoView, renderAlertView, renderConfirmView, renderPromptView, renderLoginCodeView, resolveInfoKeyAction, resolveConfirmKeyAction, resolveLoginCodeKeyAction, resolveAlertKeyAction
 
 import { beforeEach, describe, expect, it, vi } from "vitest"
 
@@ -10,6 +10,8 @@ type KeyHandler = (key: {
   meta?: boolean
   option?: boolean
   super?: boolean
+  shift?: boolean
+  defaultPrevented?: boolean
   preventDefault: () => void
   stopPropagation: () => void
 }) => void
@@ -27,54 +29,413 @@ vi.mock("@opentui/solid/jsx-dev-runtime", () => ({
   Fragment: (props: { children?: unknown }) => props.children,
 }))
 
-import { renderInfoView, renderWideContent, resolveInfoKeyAction } from "./view"
+import {
+  DIALOG_CARD_INSET,
+  renderAlertView,
+  renderConfirmView,
+  renderInfoView,
+  renderLoginCodeView,
+  renderPromptView,
+  renderWideContent,
+  resolveAlertKeyAction,
+  resolveConfirmKeyAction,
+  resolveInfoKeyAction,
+  resolveLoginCodeKeyAction,
+} from "./view"
+
+interface MockNode {
+  type: string
+  props: Record<string, unknown> & { children?: unknown }
+}
+
+const THEME = {
+  textBase: "#ffffff" as never,
+  textMuted: "#999999" as never,
+  footerBg: "#222222" as never,
+  actionPrimaryBg: "#3b82f6" as never,
+  actionPrimaryText: "#000000" as never,
+}
+
+function collectNodes(value: unknown, predicate: (node: MockNode) => boolean, out: MockNode[] = []): MockNode[] {
+  if (Array.isArray(value)) {
+    for (const item of value) collectNodes(item, predicate, out)
+    return out
+  }
+  if (value !== null && typeof value === "object" && "type" in value && "props" in value) {
+    const node = value as MockNode
+    if (predicate(node)) out.push(node)
+    collectNodes(node.props.children, predicate, out)
+  }
+  return out
+}
+
+function assertNoNegativeMargins(root: unknown): void {
+  const offenders = collectNodes(root, (node) => {
+    for (const key of ["margin", "marginTop", "marginBottom", "marginLeft", "marginRight"]) {
+      const value = node.props[key]
+      if (typeof value === "number" && value < 0) return true
+    }
+    return false
+  })
+  expect(offenders).toEqual([])
+}
+
+function textOf(node: MockNode): string {
+  const children = node.props.children
+  if (typeof children === "string") return children
+  if (Array.isArray(children)) return children.filter((c) => typeof c === "string").join("")
+  return ""
+}
+
+function makeKey(overrides: Partial<Parameters<KeyHandler>[0]> & { name: string }) {
+  const event = {
+    ctrl: false,
+    meta: false,
+    option: false,
+    super: false,
+    shift: false,
+    defaultPrevented: false,
+    preventDefault: vi.fn(() => {
+      event.defaultPrevented = true
+    }),
+    stopPropagation: vi.fn(),
+    ...overrides,
+  }
+  return event
+}
 
 beforeEach(() => {
   keyboardHandlers.length = 0
 })
 
-describe("renderWideContent", () => {
-  it("wraps content in a text element instead of returning a bare string", () => {
-    const node = renderWideContent("line 1\nline 2") as unknown as {
-      type: string
-      props: { children: { type: string; props: { children: string } } }
-    }
-
-    expect(typeof node).toBe("object")
-    expect(node.type).toBe("box")
-    expect(node.props.children.type).toBe("text")
-    expect(node.props.children.props.children).toBe("line 1\nline 2")
-  })
-})
-
-describe("renderInfoView", () => {
-  it("dispatches bound plain keys and ignores modified or unbound keys", () => {
+describe("key dispatchers", () => {
+  it("resolveInfoKeyAction dispatches bound plain keys and ignores modified or unbound keys", () => {
     const bindings = { r: "refresh", s: "switch" } as const
     expect(resolveInfoKeyAction({ name: "r" }, bindings)).toBe("refresh")
     expect(resolveInfoKeyAction({ name: "s" }, bindings)).toBe("switch")
     expect(resolveInfoKeyAction({ name: "r", ctrl: true }, bindings)).toBeUndefined()
     expect(resolveInfoKeyAction({ name: "s", meta: true }, bindings)).toBeUndefined()
+    expect(resolveInfoKeyAction({ name: "s", option: true }, bindings)).toBeUndefined()
+    expect(resolveInfoKeyAction({ name: "s", super: true }, bindings)).toBeUndefined()
     expect(resolveInfoKeyAction({ name: "x" }, bindings)).toBeUndefined()
+  })
 
+  it("resolveConfirmKeyAction handles navigation, confirm, cancel, and ignores modifiers", () => {
+    expect(resolveConfirmKeyAction({ name: "left" }, "confirm")).toEqual({ nextFocused: "cancel" })
+    expect(resolveConfirmKeyAction({ name: "h" }, "confirm")).toEqual({ nextFocused: "cancel" })
+    expect(resolveConfirmKeyAction({ name: "right" }, "cancel")).toEqual({ nextFocused: "confirm" })
+    expect(resolveConfirmKeyAction({ name: "l" }, "cancel")).toEqual({ nextFocused: "confirm" })
+    expect(resolveConfirmKeyAction({ name: "tab" }, "confirm")).toEqual({ nextFocused: "cancel" })
+    expect(resolveConfirmKeyAction({ name: "tab" }, "cancel")).toEqual({ nextFocused: "confirm" })
+    expect(resolveConfirmKeyAction({ name: "return" }, "confirm")).toEqual({ action: "confirm" })
+    expect(resolveConfirmKeyAction({ name: "return" }, "cancel")).toEqual({ action: "cancel" })
+    expect(resolveConfirmKeyAction({ name: "escape" }, "confirm")).toEqual({ action: "cancel" })
+    expect(resolveConfirmKeyAction({ name: "y" }, "cancel")).toEqual({ action: "confirm" })
+    expect(resolveConfirmKeyAction({ name: "n" }, "confirm")).toEqual({ action: "cancel" })
+    expect(resolveConfirmKeyAction({ name: "y", ctrl: true }, "cancel")).toEqual({})
+    expect(resolveConfirmKeyAction({ name: "return", meta: true }, "confirm")).toEqual({})
+    expect(resolveConfirmKeyAction({ name: "x" }, "confirm")).toEqual({})
+  })
+
+  it("resolveLoginCodeKeyAction handles alt+c, ctrl+shift+c, return, escape, and ignores plain c", () => {
+    expect(resolveLoginCodeKeyAction({ name: "c", meta: true })).toBe("copy")
+    expect(resolveLoginCodeKeyAction({ name: "C", meta: true })).toBe("copy")
+    expect(resolveLoginCodeKeyAction({ name: "c", option: true })).toBe("copy")
+    expect(resolveLoginCodeKeyAction({ name: "c", ctrl: true, shift: true })).toBe("copy")
+    expect(resolveLoginCodeKeyAction({ name: "C", ctrl: true, shift: true })).toBe("copy")
+    expect(resolveLoginCodeKeyAction({ name: "c", ctrl: true })).toBeUndefined()
+    expect(resolveLoginCodeKeyAction({ name: "c", meta: true, ctrl: true })).toBeUndefined()
+    expect(resolveLoginCodeKeyAction({ name: "c" })).toBeUndefined()
+    expect(resolveLoginCodeKeyAction({ name: "return" })).toBe("submit")
+    expect(resolveLoginCodeKeyAction({ name: "escape" })).toBe("cancel")
+    expect(resolveLoginCodeKeyAction({ name: "return", ctrl: true })).toBeUndefined()
+    expect(resolveLoginCodeKeyAction({ name: "escape", meta: true })).toBeUndefined()
+  })
+
+  it("resolveAlertKeyAction handles ok, copy shortcuts, and extra single-key bindings", () => {
+    expect(resolveAlertKeyAction({ name: "return" })).toBe("ok")
+    expect(resolveAlertKeyAction({ name: "escape" })).toBe("ok")
+    expect(resolveAlertKeyAction({ name: "c", meta: true })).toBeUndefined()
+    expect(resolveAlertKeyAction({ name: "c", meta: true }, { copy: "copy" })).toBe("copy")
+    expect(resolveAlertKeyAction({ name: "c", option: true }, { "alt+c": "copy" })).toBe("copy")
+    expect(resolveAlertKeyAction({ name: "c", ctrl: true, shift: true }, { "alt+c": "copy" })).toBe("copy")
+    expect(resolveAlertKeyAction({ name: "o" }, { o: "open", copy: "copy" })).toBe("open")
+    expect(resolveAlertKeyAction({ name: "o", ctrl: true }, { o: "open" })).toBeUndefined()
+  })
+})
+
+describe("renderWideContent", () => {
+  it("wraps content in a text element with DIALOG_CARD_INSET padding", () => {
+    const node = renderWideContent("line 1\nline 2") as unknown as MockNode
+    expect(node.type).toBe("box")
+    expect(node.props.paddingLeft).toBe(DIALOG_CARD_INSET)
+    expect(node.props.paddingRight).toBe(DIALOG_CARD_INSET)
+    const child = node.props.children as MockNode
+    expect(child.type).toBe("text")
+    expect(child.props.children).toBe("line 1\nline 2")
+  })
+})
+
+describe("renderInfoView", () => {
+  it("renders edge-to-edge card with inset 3, theme colors, right-aligned footer actions, and no negative margins", () => {
     const actions: string[] = []
+    const onRefreshClick = vi.fn()
+    const onClose = vi.fn()
+    const bindings = { r: "refresh", s: "switch" } as const
+
     const node = renderInfoView({
-      title: "Quota — default",
+      title: "Quota - default",
       subtitle: "quota cache fresh",
       lines: ["Gemini Models", "  1w: 30.16% remaining"],
       bindings,
-      footerHint: "r refresh   s switch profile   esc close",
+      footerActions: [
+        { title: "refresh", key: "r", onTrigger: onRefreshClick },
+        { title: "switch", key: "s" },
+      ],
+      theme: THEME,
+      onClose,
       onAction: (action) => actions.push(action),
-    }) as unknown as { type: string; props: { paddingBottom?: number } }
+    }) as unknown as MockNode
 
     expect(node.type).toBe("box")
-    expect(node.props.paddingBottom).toBe(1)
-    expect(keyboardHandlers).toHaveLength(1)
-    const preventDefault = vi.fn()
-    const stopPropagation = vi.fn()
-    keyboardHandlers[0]!({ name: "r", preventDefault, stopPropagation })
-    keyboardHandlers[0]!({ name: "s", preventDefault, stopPropagation })
+    expect(node.props.paddingTop).toBe(1)
+    assertNoNegativeMargins(node)
+
+    const [contentBox, footerBox] = node.props.children as MockNode[]
+    expect(contentBox?.props.paddingLeft).toBe(3)
+    expect(contentBox?.props.paddingRight).toBe(3)
+    expect(footerBox?.props.justifyContent).toBe("flex-end")
+    expect(footerBox?.props.backgroundColor).toBe(THEME.footerBg)
+    expect(footerBox?.props.paddingLeft).toBe(2)
+    expect(footerBox?.props.paddingRight).toBe(2)
+
+    const texts = collectNodes(node, (n) => n.type === "text")
+    expect(texts.find((t) => textOf(t) === "Quota - default")?.props.fg).toBe(THEME.textBase)
+    expect(texts.find((t) => textOf(t) === "quota cache fresh")?.props.fg).toBe(THEME.textMuted)
+    const escText = texts.find((t) => textOf(t) === "esc")
+    expect(escText?.props.fg).toBe(THEME.textMuted)
+    ;(escText?.props.onMouseUp as () => void)()
+    expect(onClose).toHaveBeenCalledTimes(1)
+
+    const bodyText = texts.find((t) => textOf(t).includes("Gemini Models"))
+    expect(bodyText?.props.fg).toBe(THEME.textMuted)
+    expect(bodyText?.props.wrapMode).toBe("word")
+
+    const actionBoxes = collectNodes(footerBox?.props.children, (n) => n.type === "box")
+    expect(actionBoxes.length).toBe(2)
+    ;(actionBoxes[0]?.props.onMouseUp as () => void)()
+    expect(onRefreshClick).toHaveBeenCalledTimes(1)
+
+    const actionTexts = collectNodes(actionBoxes[0], (n) => n.type === "text")
+    expect(actionTexts.map(textOf)).toEqual(["refresh", " r"])
+    expect(actionTexts[0]?.props.fg).toBe(THEME.textBase)
+    expect(actionTexts[1]?.props.fg).toBe(THEME.textMuted)
+
+    const keyR = makeKey({ name: "r" })
+    const keyS = makeKey({ name: "s" })
+    keyboardHandlers[0]!(keyR)
+    keyboardHandlers[0]!(keyS)
     expect(actions).toEqual(["refresh", "switch"])
-    expect(preventDefault).toHaveBeenCalledTimes(2)
-    expect(stopPropagation).toHaveBeenCalledTimes(2)
+    expect(keyR.preventDefault).toHaveBeenCalledTimes(1)
+    expect(keyS.stopPropagation).toHaveBeenCalledTimes(1)
+  })
+
+  it("falls back to footerHint text when footerActions are not supplied", () => {
+    const node = renderInfoView({
+      title: "Status",
+      lines: ["Line 1"],
+      bindings: {},
+      footerHint: "r refresh",
+      theme: THEME,
+      onAction: () => {},
+    }) as unknown as MockNode
+
+    assertNoNegativeMargins(node)
+    const [, footerBox] = node.props.children as MockNode[]
+    const hintText = footerBox?.props.children as MockNode
+    expect(hintText.type).toBe("text")
+    expect(textOf(hintText)).toBe("r refresh")
+    expect(hintText.props.fg).toBe(THEME.textMuted)
+  })
+})
+
+describe("renderAlertView", () => {
+  it("renders message, extra actions, ok action, and dispatches keyboard events", () => {
+    const onOk = vi.fn()
+    const onExtraAction = vi.fn()
+    const onCopyClick = vi.fn()
+
+    const node = renderAlertView({
+      title: "Verification required",
+      message: "Open the verification link to continue.",
+      okLabel: "close",
+      extraActions: [{ title: "copy url", key: "alt+c", onTrigger: onCopyClick }],
+      bindings: { "alt+c": "copy", o: "open" },
+      theme: THEME,
+      onOk,
+      onExtraAction,
+    }) as unknown as MockNode
+
+    assertNoNegativeMargins(node)
+    const texts = collectNodes(node, (n) => n.type === "text")
+    expect(texts.find((t) => textOf(t) === "Verification required")?.props.fg).toBe(THEME.textBase)
+    expect(texts.find((t) => textOf(t) === "Open the verification link to continue.")?.props.fg).toBe(THEME.textMuted)
+
+    const copyKey = makeKey({ name: "c", option: true })
+    const openKey = makeKey({ name: "o" })
+    const okKey = makeKey({ name: "return" })
+    keyboardHandlers[0]!(copyKey)
+    keyboardHandlers[0]!(openKey)
+    keyboardHandlers[0]!(okKey)
+
+    expect(onExtraAction).toHaveBeenCalledWith("copy")
+    expect(onExtraAction).toHaveBeenCalledWith("open")
+    expect(onOk).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe("renderConfirmView", () => {
+  it("renders confirm/cancel buttons and dispatches navigation, y/n, esc, enter, and click", () => {
+    const onResult = vi.fn()
+    const node = renderConfirmView({
+      title: "Delete account",
+      message: "Remove account work?",
+      confirmLabel: "Delete",
+      cancelLabel: "Keep",
+      defaultFocused: "confirm",
+      theme: THEME,
+      onResult,
+    }) as unknown as MockNode
+
+    assertNoNegativeMargins(node)
+    const [, footerBox] = node.props.children as MockNode[]
+    expect(footerBox?.props.justifyContent).toBe("flex-end")
+    expect(footerBox?.props.backgroundColor).toBe(THEME.footerBg)
+    const buttons = collectNodes(footerBox?.props.children, (n) => n.type === "box")
+    expect(buttons).toHaveLength(2)
+    expect(buttons[0]?.props.backgroundColor).toBeUndefined()
+    expect(buttons[1]?.props.backgroundColor).toBe(THEME.actionPrimaryBg)
+
+    ;(buttons[0]?.props.onMouseUp as () => void)()
+    ;(buttons[1]?.props.onMouseUp as () => void)()
+    expect(onResult).toHaveBeenNthCalledWith(1, false)
+    expect(onResult).toHaveBeenNthCalledWith(2, true)
+
+    keyboardHandlers[0]!(makeKey({ name: "left" }))
+    keyboardHandlers[0]!(makeKey({ name: "return" }))
+    keyboardHandlers[0]!(makeKey({ name: "y" }))
+    keyboardHandlers[0]!(makeKey({ name: "n" }))
+    keyboardHandlers[0]!(makeKey({ name: "escape" }))
+
+    expect(onResult).toHaveBeenNthCalledWith(3, false)
+    expect(onResult).toHaveBeenNthCalledWith(4, true)
+    expect(onResult).toHaveBeenNthCalledWith(5, false)
+    expect(onResult).toHaveBeenNthCalledWith(6, false)
+  })
+})
+
+describe("renderPromptView", () => {
+  it("renders description, focused input, submit footer action, and handles enter/escape", () => {
+    const onSubmit = vi.fn()
+    const onCancel = vi.fn()
+
+    const node = renderPromptView({
+      title: "Set agy_path",
+      description: "Path to the agy executable.",
+      placeholder: "agy",
+      initialValue: "/usr/bin/agy",
+      theme: THEME,
+      onSubmit,
+      onCancel,
+    }) as unknown as MockNode
+
+    assertNoNegativeMargins(node)
+    const input = collectNodes(node, (n) => n.type === "input")[0]
+    expect(input).toBeDefined()
+    expect(input?.props.focused).toBe(true)
+    expect(input?.props.value).toBe("/usr/bin/agy")
+    expect(input?.props.placeholder).toBe("agy")
+
+    ;(input?.props.onInput as (v: string) => void)("/opt/agy")
+    const enterKey = makeKey({ name: "return" })
+    ;(input?.props.onKeyDown as KeyHandler)(enterKey)
+    expect(onSubmit).toHaveBeenCalledWith("/opt/agy")
+    expect(enterKey.preventDefault).toHaveBeenCalledTimes(1)
+
+    const fallbackEsc = makeKey({ name: "escape" })
+    keyboardHandlers[0]!(fallbackEsc)
+    expect(onCancel).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe("renderLoginCodeView", () => {
+  it("wraps URL with char wrapMode, binds copy/submit/cancel on both onKeyDown and useKeyboard", () => {
+    const onCopyUrl = vi.fn()
+    const onSubmit = vi.fn()
+    const onCancel = vi.fn()
+
+    const node = renderLoginCodeView({
+      title: "Add account",
+      intro: "Open this sign-in URL in a browser:",
+      url: "https://accounts.google.com/o/oauth2/auth?very=long",
+      statusMessage: "Browser opened automatically. Paste the code below.",
+      theme: THEME,
+      onCopyUrl,
+      onSubmit,
+      onCancel,
+    }) as unknown as MockNode
+
+    assertNoNegativeMargins(node)
+    const texts = collectNodes(node, (n) => n.type === "text")
+    const urlText = texts.find((t) => textOf(t).startsWith("https://accounts.google.com"))
+    expect(urlText?.props.fg).toBe(THEME.textBase)
+    expect(urlText?.props.wrapMode).toBe("char")
+    expect(texts.find((t) => textOf(t).includes("Browser opened automatically"))?.props.fg).toBe(THEME.textMuted)
+
+    const input = collectNodes(node, (n) => n.type === "input")[0]
+    expect(input?.props.id).toBe("antigravity-login-code")
+    expect(input?.props.focused).toBe(true)
+
+    const inputKeyDown = input?.props.onKeyDown as KeyHandler
+    const altC = makeKey({ name: "c", option: true })
+    inputKeyDown(altC)
+    expect(onCopyUrl).toHaveBeenCalledTimes(1)
+    expect(altC.preventDefault).toHaveBeenCalledTimes(1)
+    expect(altC.stopPropagation).toHaveBeenCalledTimes(1)
+
+    const plainC = makeKey({ name: "c" })
+    inputKeyDown(plainC)
+    expect(onCopyUrl).toHaveBeenCalledTimes(1)
+    expect(plainC.preventDefault).not.toHaveBeenCalled()
+
+    // Submit ignores blank trimmed values.
+    const blankSubmit = makeKey({ name: "return" })
+    inputKeyDown(blankSubmit)
+    expect(onSubmit).not.toHaveBeenCalled()
+
+    ;(input?.props.onInput as (v: string) => void)("  4/abc-code  ")
+    const validSubmit = makeKey({ name: "return" })
+    inputKeyDown(validSubmit)
+    expect(onSubmit).toHaveBeenCalledWith("4/abc-code")
+
+    // Global useKeyboard respects defaultPrevented and handles ctrl+shift+c + esc.
+    keyboardHandlers[0]!(altC)
+    expect(onCopyUrl).toHaveBeenCalledTimes(1)
+
+    const ctrlShiftC = makeKey({ name: "c", ctrl: true, shift: true })
+    keyboardHandlers[0]!(ctrlShiftC)
+    expect(onCopyUrl).toHaveBeenCalledTimes(2)
+
+    const escKey = makeKey({ name: "escape" })
+    keyboardHandlers[0]!(escKey)
+    expect(onCancel).toHaveBeenCalledTimes(1)
+
+    const [, footerBox] = node.props.children as MockNode[]
+    const footerActions = collectNodes(footerBox?.props.children, (n) => n.type === "box")
+    expect(footerActions).toHaveLength(2)
+    ;(footerActions[0]?.props.onMouseUp as () => void)()
+    expect(onCopyUrl).toHaveBeenCalledTimes(3)
+    ;(footerActions[1]?.props.onMouseUp as () => void)()
+    expect(onSubmit).toHaveBeenCalledTimes(2)
   })
 })

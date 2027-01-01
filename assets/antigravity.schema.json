@@ -55,7 +55,7 @@
     "agy_path": {
       "default": "agy",
       "type": "string",
-      "description": "Executable name or path of the agy binary used for all agy subprocesses."
+      "description": "Executable name in PATH (default: agy) or absolute path to the agy binary used for all agy subprocesses."
     },
     "acp_min_version": {
       "default": "1.5.22",
