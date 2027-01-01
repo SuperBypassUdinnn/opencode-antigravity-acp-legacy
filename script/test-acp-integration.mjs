@@ -978,6 +978,7 @@ async function scenarioBridgeTransport() {
   const name = "bridge: acp_mcp_transport=bridge routes MCP through opencode-tools with no native mcpServers"
   const sessionID = "ses_acp_bridge_transport"
   try {
+    if (!mcpServerPath) return recordFinding(name, "NOT PERFORMED", "MCP fixture was not written")
     await stopServer()
     await startServer({
       acp_mcp_transport: "bridge",
@@ -1062,6 +1063,7 @@ async function scenarioBridgeResourcesPrompts() {
   const name = "bridge: resources/prompts exposure via opencode-tools (live agy dependent)"
   const sessionID = "ses_acp_bridge_resources_prompts"
   try {
+    if (!mcpServerPath) return recordFinding(name, "NOT PERFORMED", "MCP fixture was not written")
     await stopServer()
     await startServer({
       acp_mcp_transport: "bridge",
@@ -1131,7 +1133,6 @@ async function main() {
       await scenarioMcp(false)
       await stopServer()
 
-      await startServer({ acp_mcp_transport: "bridge", mcpServers: { "echo-mcp": { type: "local", command: ["node", mcpServerPath] } } })
       await scenarioBridgeTransport()
       await scenarioBridgeMirrorCleanup()
       await scenarioBridgeResourcesPrompts()
