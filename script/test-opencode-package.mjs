@@ -69,6 +69,10 @@ writeFileSync(
     agy_path: fakeAgy,
     acp_min_version: "1.5.22",
     acp_mcp_scope: "managed",
+    // Upstream OpenCode releases do not expose fork-only ctx.session.tool, so
+    // bridge mode fails closed; explicitly verify the native mirrored MCP
+    // server and 429 degrade-retry path here.
+    acp_mcp_transport: "native",
     acp_permission_fallback: "deny",
   }),
 )
