@@ -31,6 +31,22 @@ export interface BridgePlan {
   diagnostics: Array<{ level: "warn" | "debug"; message: string; fields?: Record<string, unknown> }>
 }
 
+/**
+ * Runtime bridge status captured by v2.ts for Doctor/TUI reporting.
+ * `mirrorDiagnostics` carries content-free mirror handling messages only
+ * (no secrets or raw home paths); `reloadFailures` is reserved for Task 8.
+ */
+export interface McpBridgeRuntimeStatus {
+  transport: "native" | "bridge"
+  active: boolean
+  surfaces: ReadonlyArray<BridgeSurface>
+  degraded: boolean
+  missingHostApis: string[]
+  failClosedReason?: BridgeFailClosedReason
+  mirrorDiagnostics: string[]
+  reloadFailures?: string[]
+}
+
 export function planBridge(input: BridgePlanInput): BridgePlan {
   const diagnostics: BridgePlan["diagnostics"] = []
 

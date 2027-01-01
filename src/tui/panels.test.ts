@@ -436,6 +436,14 @@ describe("formatDoctorReport", () => {
         },
         toolParts: { mode: "narration", narration: "summary" },
         expose: { enabled: false, allowlist: [], bridgeInjected: false, capabilities: [] },
+        mcp: {
+          transport: "native",
+          bridge: { active: false, surfaces: [], degraded: false, missingHostApis: [] },
+          ignoredHomeMirrorEntries: [],
+          customRootWarnings: [],
+          mirrorDiagnostics: [],
+          reloadFailures: [],
+        },
         staleSessionMappings: [],
         renameWarnings: [],
         incidents: [{ scope: "runtime", message: "spawn warning", appealUrl: "https://example.com/incident" }],
@@ -461,6 +469,7 @@ describe("formatDoctorReport", () => {
     expect(output).toContain("https://example.com/incident")
     expect(output).toContain("copy-only")
     expect(output).toContain("Tool exposure: disabled")
+    expect(output).toContain("MCP transport: native")
   })
 
   it("falls back to the short account ID when no active account email is attached", () => {
@@ -485,6 +494,14 @@ describe("formatDoctorReport", () => {
       compaction: { configured: "opencode-managed", bounds: { percentMin: 50, percentMax: 95, tokenFloor: 131072 } },
       toolParts: { mode: "narration", narration: "summary" },
       expose: { enabled: false, allowlist: [], bridgeInjected: false, capabilities: [] },
+      mcp: {
+        transport: "native",
+        bridge: { active: false, surfaces: [], degraded: false, missingHostApis: [] },
+        ignoredHomeMirrorEntries: [],
+        customRootWarnings: [],
+        mirrorDiagnostics: [],
+        reloadFailures: [],
+      },
       staleSessionMappings: [],
       renameWarnings: [],
       incidents: [],
@@ -519,6 +536,14 @@ describe("formatDoctorReport", () => {
       compaction: { configured: "85%", bounds: { percentMin: 50, percentMax: 95, tokenFloor: 131072 } },
       toolParts: { mode: "narration", narration: "summary" },
       expose: { enabled: false, allowlist: [], bridgeInjected: false, capabilities: [] },
+      mcp: {
+        transport: "native",
+        bridge: { active: false, surfaces: [], degraded: false, missingHostApis: [] },
+        ignoredHomeMirrorEntries: [],
+        customRootWarnings: [],
+        mirrorDiagnostics: [],
+        reloadFailures: [],
+      },
       staleSessionMappings: [],
       renameWarnings: [],
       incidents: [],
@@ -527,6 +552,255 @@ describe("formatDoctorReport", () => {
     expect(output).toContain("static until refreshed")
     expect(output).toContain("not reachable")
     expect(output).toContain("copy-only")
+  })
+
+  it("reports native MCP transport without bridge lines", () => {
+    const output = formatDoctorReport(
+      {
+        agy: { path: "/usr/bin/agy", reachable: true },
+        acp: { available: true, capabilities: [] },
+        activeProfile: undefined,
+        benches: [],
+        config: { usable: true, diagnostics: [], ignoredKeys: [], provenance: {} },
+        deid: {
+          integration: false,
+          mode: "partial",
+          active: false,
+          vaultDetected: false,
+          vaultReadable: false,
+          hooks: [],
+          diagnostics: [],
+          strict: {
+            denyRulesArmed: false,
+            mediaListSource: "off",
+            mediaExtensionCount: 0,
+            inboundScan: "off",
+          },
+        },
+        migrationBackups: [],
+        legacyArtifacts: [],
+        compaction: { configured: "opencode-managed", bounds: { percentMin: 50, percentMax: 95, tokenFloor: 131072 } },
+        toolParts: { mode: "narration", narration: "summary" },
+        expose: { enabled: false, allowlist: [], bridgeInjected: false, capabilities: [] },
+        mcp: {
+          transport: "native",
+          bridge: { active: false, surfaces: [], degraded: false, missingHostApis: [] },
+          ignoredHomeMirrorEntries: [],
+          customRootWarnings: [],
+          mirrorDiagnostics: [],
+          reloadFailures: [],
+        },
+        staleSessionMappings: [],
+        renameWarnings: [],
+        incidents: [],
+      },
+      now,
+    )
+    expect(output).toContain("MCP transport: native")
+    expect(output).not.toContain("active surfaces")
+    expect(output).not.toContain("Ignored home mirror entries")
+    expect(output).not.toContain("Custom root warning")
+    expect(output).not.toContain("Mirror diagnostic")
+  })
+
+  it("reports bridge with full MCP surfaces", () => {
+    const output = formatDoctorReport(
+      {
+        agy: { path: "/usr/bin/agy", reachable: true },
+        acp: { available: true, capabilities: [] },
+        activeProfile: undefined,
+        benches: [],
+        config: { usable: true, diagnostics: [], ignoredKeys: [], provenance: {} },
+        deid: {
+          integration: false,
+          mode: "partial",
+          active: false,
+          vaultDetected: false,
+          vaultReadable: false,
+          hooks: [],
+          diagnostics: [],
+          strict: {
+            denyRulesArmed: false,
+            mediaListSource: "off",
+            mediaExtensionCount: 0,
+            inboundScan: "off",
+          },
+        },
+        migrationBackups: [],
+        legacyArtifacts: [],
+        compaction: { configured: "opencode-managed", bounds: { percentMin: 50, percentMax: 95, tokenFloor: 131072 } },
+        toolParts: { mode: "narration", narration: "summary" },
+        expose: { enabled: false, allowlist: [], bridgeInjected: false, capabilities: [] },
+        mcp: {
+          transport: "bridge",
+          bridge: { active: true, surfaces: ["tools", "resources", "prompts"], degraded: false, missingHostApis: [] },
+          ignoredHomeMirrorEntries: [],
+          customRootWarnings: [],
+          mirrorDiagnostics: [],
+          reloadFailures: [],
+        },
+        staleSessionMappings: [],
+        renameWarnings: [],
+        incidents: [],
+      },
+      now,
+    )
+    expect(output).toContain("MCP transport: bridge")
+    expect(output).toContain("active surfaces: tools, resources, prompts")
+    expect(output).not.toContain("degraded")
+  })
+
+  it("reports degraded bridge with missing host API names", () => {
+    const output = formatDoctorReport(
+      {
+        agy: { path: "/usr/bin/agy", reachable: true },
+        acp: { available: true, capabilities: [] },
+        activeProfile: undefined,
+        benches: [],
+        config: { usable: true, diagnostics: [], ignoredKeys: [], provenance: {} },
+        deid: {
+          integration: false,
+          mode: "partial",
+          active: false,
+          vaultDetected: false,
+          vaultReadable: false,
+          hooks: [],
+          diagnostics: [],
+          strict: {
+            denyRulesArmed: false,
+            mediaListSource: "off",
+            mediaExtensionCount: 0,
+            inboundScan: "off",
+          },
+        },
+        migrationBackups: [],
+        legacyArtifacts: [],
+        compaction: { configured: "opencode-managed", bounds: { percentMin: 50, percentMax: 95, tokenFloor: 131072 } },
+        toolParts: { mode: "narration", narration: "summary" },
+        expose: { enabled: false, allowlist: [], bridgeInjected: false, capabilities: [] },
+        mcp: {
+          transport: "bridge",
+          bridge: {
+            active: true,
+            surfaces: ["tools"],
+            degraded: true,
+            missingHostApis: ["resources", "readResource", "prompts", "prompt"],
+          },
+          ignoredHomeMirrorEntries: [],
+          customRootWarnings: [],
+          mirrorDiagnostics: [],
+          reloadFailures: [],
+        },
+        staleSessionMappings: [],
+        renameWarnings: [],
+        incidents: [],
+      },
+      now,
+    )
+    expect(output).toContain("MCP transport: bridge")
+    expect(output).toContain("Bridge: degraded (tools-only; missing: resources, readResource, prompts, prompt)")
+  })
+
+  it("reports fail-closed bridge with the reason", () => {
+    const output = formatDoctorReport(
+      {
+        agy: { path: "/usr/bin/agy", reachable: true },
+        acp: { available: true, capabilities: [] },
+        activeProfile: undefined,
+        benches: [],
+        config: { usable: true, diagnostics: [], ignoredKeys: [], provenance: {} },
+        deid: {
+          integration: false,
+          mode: "partial",
+          active: false,
+          vaultDetected: false,
+          vaultReadable: false,
+          hooks: [],
+          diagnostics: [],
+          strict: {
+            denyRulesArmed: false,
+            mediaListSource: "off",
+            mediaExtensionCount: 0,
+            inboundScan: "off",
+          },
+        },
+        migrationBackups: [],
+        legacyArtifacts: [],
+        compaction: { configured: "opencode-managed", bounds: { percentMin: 50, percentMax: 95, tokenFloor: 131072 } },
+        toolParts: { mode: "narration", narration: "summary" },
+        expose: { enabled: false, allowlist: [], bridgeInjected: false, capabilities: [] },
+        mcp: {
+          transport: "bridge",
+          bridge: {
+            active: false,
+            surfaces: [],
+            degraded: false,
+            missingHostApis: [],
+            failClosedReason: "missing_session_tool",
+          },
+          ignoredHomeMirrorEntries: [],
+          customRootWarnings: [],
+          mirrorDiagnostics: [],
+          reloadFailures: [],
+        },
+        staleSessionMappings: [],
+        renameWarnings: [],
+        incidents: [],
+      },
+      now,
+    )
+    expect(output).toContain("MCP transport: bridge")
+    expect(output).toContain("Bridge: inactive (fail-closed: missing_session_tool)")
+  })
+
+  it("reports ignored mirror entries, custom root warnings, and mirror diagnostics", () => {
+    const output = formatDoctorReport(
+      {
+        agy: { path: "/usr/bin/agy", reachable: true },
+        acp: { available: true, capabilities: [] },
+        activeProfile: undefined,
+        benches: [],
+        config: { usable: true, diagnostics: [], ignoredKeys: [], provenance: {} },
+        deid: {
+          integration: false,
+          mode: "partial",
+          active: false,
+          vaultDetected: false,
+          vaultReadable: false,
+          hooks: [],
+          diagnostics: [],
+          strict: {
+            denyRulesArmed: false,
+            mediaListSource: "off",
+            mediaExtensionCount: 0,
+            inboundScan: "off",
+          },
+        },
+        migrationBackups: [],
+        legacyArtifacts: [],
+        compaction: { configured: "opencode-managed", bounds: { percentMin: 50, percentMax: 95, tokenFloor: 131072 } },
+        toolParts: { mode: "narration", narration: "summary" },
+        expose: { enabled: false, allowlist: [], bridgeInjected: false, capabilities: [] },
+        mcp: {
+          transport: "bridge",
+          bridge: { active: true, surfaces: ["tools"], degraded: false, missingHostApis: [] },
+          ignoredHomeMirrorEntries: ["config/mcp_config.json"],
+          customRootWarnings: [
+            "acp_mcp_transport is bridge but the effective config uses a user-owned or legacy Gemini root",
+          ],
+          mirrorDiagnostics: ['acp_home_mirror entry "config/mcp_config.json" is ignored while bridge transport is active'],
+          reloadFailures: [],
+        },
+        staleSessionMappings: [],
+        renameWarnings: [],
+        incidents: [],
+      },
+      now,
+    )
+    expect(output).toContain("Ignored home mirror entries: config/mcp_config.json")
+    expect(output).toContain("Custom root warning:")
+    expect(output).toContain("Mirror diagnostic:")
+    expect(output).not.toContain("Mirror reload failure")
   })
 })
 
@@ -2094,6 +2368,14 @@ describe("restored regression suites (panels)", () => {
         compaction: { configured: "85%", bounds: { percentMin: 50, percentMax: 95, tokenFloor: 131072 } },
         toolParts: { mode: "narration", narration: "summary" },
         expose: { enabled: true, allowlist: ["gamepad-list"], bridgeInjected: true, capabilities: ["gamepad-list"] },
+        mcp: {
+          transport: "native",
+          bridge: { active: false, surfaces: [], degraded: false, missingHostApis: [] },
+          ignoredHomeMirrorEntries: [],
+          customRootWarnings: [],
+          mirrorDiagnostics: [],
+          reloadFailures: [],
+        },
         staleSessionMappings: [],
         renameWarnings: [],
         incidents: [],
@@ -2103,6 +2385,7 @@ describe("restored regression suites (panels)", () => {
     expect(output).toContain("Tool exposure: enabled (bridge injected)")
     expect(output).toContain("capabilities: gamepad-list")
     expect(output).toContain("Allowlist: gamepad-list")
+    expect(output).toContain("MCP transport: native")
   })
 
   it("showReauth aborts on cancel when account is already signed in", async () => {
@@ -2172,6 +2455,14 @@ describe("restored regression suites (panels)", () => {
       compaction: { configured: "85%", bounds: { percentMin: 50, percentMax: 95, tokenFloor: 131072 } },
       toolParts: { mode: "narration", narration: "summary" },
       expose: { enabled: false, allowlist: [], bridgeInjected: false, capabilities: [] },
+      mcp: {
+        transport: "native",
+        bridge: { active: false, surfaces: [], degraded: false, missingHostApis: [] },
+        ignoredHomeMirrorEntries: [],
+        customRootWarnings: [],
+        mirrorDiagnostics: [],
+        reloadFailures: [],
+      },
       staleSessionMappings: [],
       renameWarnings: [],
       incidents: [],

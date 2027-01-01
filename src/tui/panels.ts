@@ -1874,6 +1874,30 @@ export function formatDoctorReport(report: DoctorReport, collectedAt?: number): 
   if (expose.allowlist.length > 0) {
     lines.push(`Allowlist: ${expose.allowlist.join(", ")}`)
   }
+  const mcp = report.mcp
+  lines.push(`MCP transport: ${mcp.transport}`)
+  if (mcp.transport === "bridge") {
+    const bridge = mcp.bridge
+    if (bridge.failClosedReason !== undefined) {
+      lines.push(`Bridge: inactive (fail-closed: ${bridge.failClosedReason})`)
+    } else if (bridge.degraded) {
+      lines.push(`Bridge: degraded (tools-only; missing: ${bridge.missingHostApis.join(", ")})`)
+    } else {
+      lines.push(`active surfaces: ${bridge.surfaces.join(", ")}`)
+    }
+  }
+  if (mcp.ignoredHomeMirrorEntries.length > 0) {
+    lines.push(`Ignored home mirror entries: ${mcp.ignoredHomeMirrorEntries.join(", ")}`)
+  }
+  for (const warning of mcp.customRootWarnings) {
+    lines.push(`Custom root warning: ${warning}`)
+  }
+  for (const diagnostic of mcp.mirrorDiagnostics) {
+    lines.push(`Mirror diagnostic: ${diagnostic}`)
+  }
+  for (const failure of mcp.reloadFailures) {
+    lines.push(`Mirror reload failure: ${failure}`)
+  }
   lines.push("")
   lines.push("All commands above are copy-only: run them manually. Doctor never repairs state silently.")
   return lines.join("\n")

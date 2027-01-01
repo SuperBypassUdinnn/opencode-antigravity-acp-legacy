@@ -39,7 +39,7 @@ import {
   type LocalToolBridgeServerHandle,
 } from "./plugin/expose/host-server"
 import { detectMcpHostAPI } from "./plugin/expose/mcp-host"
-import { planBridge, type BridgeFailClosedReason } from "./plugin/expose/bridge-plan"
+import { planBridge, type BridgeFailClosedReason, type McpBridgeRuntimeStatus } from "./plugin/expose/bridge-plan"
 import { configureFileSink, createLogger } from "./plugin/logger"
 import { loadConfigState } from "./plugin/config/index"
 import { managedGeminiDir } from "./plugin/config/schema"
@@ -290,16 +290,9 @@ export const AntigravityV2Plugin = Plugin.define({
     let manager: ProfileRuntimeManager | undefined
     let bridgeServer: LocalToolBridgeServerHandle | undefined
     // Bridge runtime status captured for Task 7 Doctor wiring. Populated in
-    // bridge mode only; native mode leaves it undefined.
-    interface BridgeRuntimeStatus {
-      transport: "native" | "bridge"
-      active: boolean
-      surfaces: ReadonlyArray<"tools" | "resources" | "prompts">
-      degraded: boolean
-      missingHostApis: string[]
-      failClosedReason: BridgeFailClosedReason | undefined
-    }
-    let bridgeRuntimeStatus: BridgeRuntimeStatus | undefined
+    // bridge mode only; native mode leaves it undefined. Task 8 populates
+    // reloadFailures.
+    let bridgeRuntimeStatus: McpBridgeRuntimeStatus | undefined
     if (mcpTransport === "native") {
       // Native mode: keep the existing loopback server start condition and do
       // not pass MCP surfaces or the host API into the server.
@@ -343,8 +336,10 @@ export const AntigravityV2Plugin = Plugin.define({
             active: true,
             surfaces: plan.mcpSurfaces ?? ["tools"],
             degraded: plan.degraded,
-            missingHostApis: plan.missingHostApis,
+            missingHostApis: [...plan.missingHostApis],
             failClosedReason: plan.failClosedReason,
+            mirrorDiagnostics: [],
+            reloadFailures: [],
           }
         } catch (error) {
           onDiagnostic("warn", "ACP: failed to start LocalToolBridgeServer in bridge mode; failing closed", {
@@ -356,8 +351,10 @@ export const AntigravityV2Plugin = Plugin.define({
             active: false,
             surfaces: [],
             degraded: plan.degraded,
-            missingHostApis: plan.missingHostApis,
+            missingHostApis: [...plan.missingHostApis],
             failClosedReason: "bridge_start_failed",
+            mirrorDiagnostics: [],
+            reloadFailures: [],
           }
         }
       } else if (!plan.startServer) {
@@ -366,8 +363,10 @@ export const AntigravityV2Plugin = Plugin.define({
           active: false,
           surfaces: [],
           degraded: plan.degraded,
-          missingHostApis: plan.missingHostApis,
+          missingHostApis: [...plan.missingHostApis],
           failClosedReason: plan.failClosedReason,
+          mirrorDiagnostics: [],
+          reloadFailures: [],
         }
       }
     }
@@ -550,6 +549,7 @@ export const AntigravityV2Plugin = Plugin.define({
       permissionFallback: acpConfig.acp_permission_fallback,
       mcpScope: acpConfig.acp_mcp_scope,
       geminiDir: acpConfig.acp_gemini_dir,
+      mcpTransport: acpConfig.acp_mcp_transport,
       homeMirror: acpConfig.acp_home_mirror,
       disableTelemetry: true,
       maxConcurrentChildren: acpConfig.acp_max_concurrent_children,
@@ -636,6 +636,19 @@ export const AntigravityV2Plugin = Plugin.define({
         shellBridged: nativeShellBridged,
       },
       healthStore,
+      // Bridge-mode mirror events flow into the runtime bridge status so
+      // Doctor reports ignored entries, cleanup outcomes, and custom-root
+      // warnings. Message strings only; no secrets or raw home paths.
+      onMcpMirrorEvent: (event) => {
+        if (bridgeRuntimeStatus === undefined) return
+        try {
+          bridgeRuntimeStatus.mirrorDiagnostics.push(event.message)
+        } catch (error) {
+          onDiagnostic("debug", "ACP: failed to record MCP mirror event", {
+            error: error instanceof Error ? error.message : String(error),
+          })
+        }
+      },
     })
     manager.setNativeSubagentBridged(nativeSubagentBridged)
     // The manager resolves session -> profile -> persistent gemini root, so it
@@ -764,6 +777,14 @@ export const AntigravityV2Plugin = Plugin.define({
           capabilities: [],
           hostToolExecuteSupported: sessionToolAPI !== undefined,
         },
+        mcp: {
+          transport: acpConfig.acp_mcp_transport,
+          bridge: { active: false, surfaces: [], degraded: false, missingHostApis: [] },
+          ignoredHomeMirrorEntries: [],
+          customRootWarnings: [],
+          mirrorDiagnostics: [],
+          reloadFailures: [],
+        },
         staleSessionMappings: [],
         renameWarnings: [],
         incidents: [],
@@ -804,8 +825,28 @@ export const AntigravityV2Plugin = Plugin.define({
         sessionBindings,
         healthStore,
         host: ctx.session,
+        mcpHost: ctx.mcp,
         probeAgy,
         legacyAccountsStatus: legacyAccounts,
+        // Snapshot of the runtime bridge status: copy arrays so Doctor
+        // collection stays read-only even if the status is later mutated.
+        mcpBridgeStatus:
+          bridgeRuntimeStatus !== undefined
+            ? {
+                transport: bridgeRuntimeStatus.transport,
+                active: bridgeRuntimeStatus.active,
+                surfaces: [...bridgeRuntimeStatus.surfaces],
+                degraded: bridgeRuntimeStatus.degraded,
+                missingHostApis: [...bridgeRuntimeStatus.missingHostApis],
+                ...(bridgeRuntimeStatus.failClosedReason !== undefined
+                  ? { failClosedReason: bridgeRuntimeStatus.failClosedReason }
+                  : {}),
+                mirrorDiagnostics: [...bridgeRuntimeStatus.mirrorDiagnostics],
+                ...(bridgeRuntimeStatus.reloadFailures !== undefined
+                  ? { reloadFailures: [...bridgeRuntimeStatus.reloadFailures] }
+                  : {}),
+              }
+            : undefined,
       })
     }
     const dashboardRpc = await registerDashboardRpc(ctx, {
@@ -833,6 +874,12 @@ export const AntigravityV2Plugin = Plugin.define({
     const startupAccounts = await profileService.list()
     const legacyMode = acpConfig.acp_gemini_dir !== "" || acpConfig.acp_mcp_scope !== "managed"
     const noAccountsConfigured = startupAccounts.length === 0 && !legacyMode
+    // Bridge mode with a user-owned or legacy Gemini root: warn once at
+    // startup without modifying any user files. Runtime-manager re-emits this
+    // per stack and Doctor reflects it in the mcp section.
+    if (mcpTransport === "bridge" && legacyMode) {
+      onDiagnostic("warn", "acp_mcp_transport is bridge with a user-owned or legacy Gemini root; native MCP configuration there may still load while bridge remains active, and no user files are modified")
+    }
 
     // Register the antigravity-acp provider with static ACP catalog models.
     registrations.push(await ctx.provider.transform((editor) => {

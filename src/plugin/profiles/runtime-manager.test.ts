@@ -3,7 +3,7 @@
 // Key Components: ProfileRuntimeManager, ProfileStack, makeManager, stackInfo
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs"
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { tmpdir } from "node:os"
 import type { AcpModelInfo } from "../acp/types"
@@ -105,6 +105,12 @@ function makeManager(overrides: {
   }
   onDiagnostic?: (level: "warn" | "debug", message: string, fields?: Record<string, unknown>) => void
   onAvailableModels?: (profileID: string, models: readonly AcpModelInfo[]) => void
+  onMcpMirrorEvent?: (event: {
+    kind: "ignored-entry" | "cleanup" | "custom-root-warning"
+    message: string
+    entry?: string
+    status?: string
+  }) => void
 } = {}): {
   manager: ProfileRuntimeManager
   storage: { get: (key: string) => Promise<unknown>; set: (key: string, value: unknown) => Promise<void>; remove: (key: string) => Promise<void> }
@@ -157,6 +163,7 @@ function makeManager(overrides: {
     ...(overrides.policyEnforcer !== undefined ? { policyEnforcer: overrides.policyEnforcer } : {}),
     onDiagnostic: overrides.onDiagnostic,
     ...(overrides.onAvailableModels !== undefined ? { onAvailableModels: overrides.onAvailableModels } : {}),
+    ...(overrides.onMcpMirrorEvent !== undefined ? { onMcpMirrorEvent: overrides.onMcpMirrorEvent } : {}),
   })
   return {
     manager,
@@ -1296,6 +1303,178 @@ describe("ProfileRuntimeManager shared conversations (Batch A Task 2)", () => {
         profileID: "free-tier",
         models: [{ modelId: "gemini-4-neon-high", name: "Gemini 4 Neon (High)" }],
       })
+    } finally {
+      await manager.dispose()
+    }
+  })
+})
+
+describe("ProfileRuntimeManager bridge mirror handling", () => {
+  function mirrorRoot(home: string): string {
+    return join(home, ".gemini")
+  }
+
+  it("native mode still mirrors config/mcp_config.json into derived profile roots", async () => {
+    const realHome = makeRoot()
+    const home = tempProfileHome()
+    mkdirSync(join(realHome, ".gemini", "config"), { recursive: true })
+    writeFileSync(join(realHome, ".gemini", "config", "mcp_config.json"), "{\"mcp\":true}", "utf8")
+    const { manager } = makeManager({
+      baseEnv: { HOME: realHome, PATH: "/bin" },
+      transportConfig: { mcpScope: "managed", geminiDir: "" },
+    })
+    try {
+      manager.getStack(stackInfo("alpha", home))
+      const target = join(mirrorRoot(home), "config", "mcp_config.json")
+      expect(lstatSync(target).isSymbolicLink()).toBe(true)
+      expect(readlinkSync(target)).toBe(join(realHome, ".gemini", "config", "mcp_config.json"))
+    } finally {
+      await manager.dispose()
+    }
+  })
+
+  it("bridge mode removes a plugin-owned mcp_config mirror symlink, keeps mirroring skills.json, and emits cleanup events", async () => {
+    const realHome = makeRoot()
+    const home = tempProfileHome()
+    mkdirSync(join(realHome, ".gemini", "config"), { recursive: true })
+    writeFileSync(join(realHome, ".gemini", "config", "mcp_config.json"), "{\"mcp\":true}", "utf8")
+    writeFileSync(join(realHome, ".gemini", "config", "skills.json"), "{\"skills\":[]}", "utf8")
+
+    const profileGemini = mirrorRoot(home)
+    const targetDir = join(profileGemini, "config")
+    mkdirSync(targetDir, { recursive: true })
+    const mcpTarget = join(targetDir, "mcp_config.json")
+    symlinkSync(join(realHome, ".gemini", "config", "mcp_config.json"), mcpTarget, "file")
+
+    const events: Array<{ kind: string; message: string; entry?: string; status?: string }> = []
+    const diagnostics: Array<{ level: string; message: string }> = []
+    const { manager } = makeManager({
+      baseEnv: { HOME: realHome, PATH: "/bin" },
+      transportConfig: { mcpScope: "managed", geminiDir: "", mcpTransport: "bridge" },
+      onDiagnostic: (level, message) => diagnostics.push({ level, message }),
+      onMcpMirrorEvent: (event) => events.push(event),
+    })
+    try {
+      manager.getStack(stackInfo("alpha", home))
+
+      // The ignored entry's plugin-owned link is removed and never re-mirrored.
+      expect(() => lstatSync(mcpTarget)).toThrow()
+      // Non-ignored entries still mirror.
+      const skillsTarget = join(targetDir, "skills.json")
+      expect(lstatSync(skillsTarget).isSymbolicLink()).toBe(true)
+      expect(readlinkSync(skillsTarget)).toBe(join(realHome, ".gemini", "config", "skills.json"))
+
+      expect(events.some((e) => e.kind === "ignored-entry")).toBe(true)
+      expect(events.some((e) => e.kind === "cleanup" && e.status === "removed")).toBe(true)
+      expect(diagnostics.some((d) => d.level === "warn")).toBe(true)
+    } finally {
+      await manager.dispose()
+    }
+  })
+
+  it("bridge mode preserves foreign symlinks and regular files at the ignored mirror entry", async () => {
+    const realHome = makeRoot()
+    const userGemini = join(makeRoot(), ".gemini")
+    mkdirSync(join(userGemini, "config"), { recursive: true })
+    writeFileSync(join(userGemini, "config", "mcp_config.json"), "{\"mcp\":true}", "utf8")
+    writeFileSync(join(userGemini, "config", "skills.json"), "{\"skills\":[]}", "utf8")
+
+    const foreignHome = tempProfileHome()
+    const foreignDir = join(mirrorRoot(foreignHome), "config")
+    mkdirSync(foreignDir, { recursive: true })
+    const foreignFile = join(makeRoot(), "foreign-mcp.json")
+    writeFileSync(foreignFile, "{}", "utf8")
+    const foreignTarget = join(foreignDir, "mcp_config.json")
+    symlinkSync(foreignFile, foreignTarget, "file")
+    const foreignEvents: Array<{ kind: string; status?: string }> = []
+    const { manager: foreignManager } = makeManager({
+      baseEnv: { HOME: realHome, PATH: "/bin" },
+      transportConfig: { mcpScope: "managed", geminiDir: "", mcpTransport: "bridge" },
+      onMcpMirrorEvent: (event) => foreignEvents.push(event),
+    })
+    try {
+      foreignManager.getStack(stackInfo("alpha", foreignHome))
+      expect(readlinkSync(foreignTarget)).toBe(foreignFile)
+      expect(foreignEvents.some((e) => e.kind === "cleanup" && e.status === "foreign-symlink")).toBe(true)
+    } finally {
+      await foreignManager.dispose()
+    }
+
+    const regularHome = tempProfileHome()
+    const regularDir = join(mirrorRoot(regularHome), "config")
+    mkdirSync(regularDir, { recursive: true })
+    writeFileSync(join(regularDir, "mcp_config.json"), "{\"native\":true}", "utf8")
+    const regularEvents: Array<{ kind: string; status?: string }> = []
+    const { manager: regularManager } = makeManager({
+      baseEnv: { HOME: realHome, PATH: "/bin" },
+      transportConfig: { mcpScope: "managed", geminiDir: "", mcpTransport: "bridge" },
+      onMcpMirrorEvent: (event) => regularEvents.push(event),
+    })
+    try {
+      regularManager.getStack(stackInfo("alpha", regularHome))
+      expect(readFileSync(join(regularDir, "mcp_config.json"), "utf8")).toBe("{\"native\":true}")
+      expect(regularEvents.some((e) => e.kind === "cleanup" && e.status === "regular-file")).toBe(true)
+    } finally {
+      await regularManager.dispose()
+    }
+  })
+
+  it("bridge mode emits a custom-root warning for explicit geminiDir without touching user files", async () => {
+    const realHome = makeRoot()
+    const home = tempProfileHome()
+    const explicitDir = makeRoot()
+    mkdirSync(join(explicitDir, "config"), { recursive: true })
+    const userMcp = join(explicitDir, "config", "mcp_config.json")
+    writeFileSync(userMcp, "{}", "utf8")
+
+    const events: Array<{ kind: string; message: string }> = []
+    const diagnostics: Array<{ level: string; message: string }> = []
+    const { manager } = makeManager({
+      baseEnv: { HOME: realHome, PATH: "/bin" },
+      transportConfig: { mcpScope: "custom", geminiDir: explicitDir, mcpTransport: "bridge" },
+      onDiagnostic: (level, message) => diagnostics.push({ level, message }),
+      onMcpMirrorEvent: (event) => events.push({ kind: event.kind, message: event.message }),
+    })
+    try {
+      manager.getStack(stackInfo("alpha", home))
+      expect(events.some((e) => e.kind === "custom-root-warning")).toBe(true)
+      expect(diagnostics.some((d) => d.level === "warn" && d.message.includes("user-owned or legacy"))).toBe(true)
+      // The user file is never modified.
+      expect(readFileSync(userMcp, "utf8")).toBe("{}")
+    } finally {
+      await manager.dispose()
+    }
+  })
+
+  it("bridge mode emits a custom-root warning for a legacy-mode built-in profile", async () => {
+    const realHome = makeRoot()
+    const home = tempProfileHome()
+    const events: Array<{ kind: string }> = []
+    const { manager } = makeManager({
+      baseEnv: { HOME: realHome, PATH: "/bin" },
+      transportConfig: { mcpScope: "managed", geminiDir: "", mcpTransport: "bridge" },
+      onMcpMirrorEvent: (event) => events.push({ kind: event.kind }),
+    })
+    try {
+      manager.getStack({ ...profile("default", home), legacyMode: true })
+      expect(events.some((e) => e.kind === "custom-root-warning")).toBe(true)
+    } finally {
+      await manager.dispose()
+    }
+  })
+
+  it("native mode emits no mirror events", async () => {
+    const realHome = makeRoot()
+    const home = tempProfileHome()
+    const events: Array<{ kind: string }> = []
+    const { manager } = makeManager({
+      baseEnv: { HOME: realHome, PATH: "/bin" },
+      transportConfig: { mcpScope: "managed", geminiDir: "", mcpTransport: "native" },
+      onMcpMirrorEvent: (event) => events.push({ kind: event.kind }),
+    })
+    try {
+      manager.getStack(stackInfo("alpha", home))
+      expect(events).toEqual([])
     } finally {
       await manager.dispose()
     }

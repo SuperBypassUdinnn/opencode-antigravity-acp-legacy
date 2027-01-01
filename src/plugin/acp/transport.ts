@@ -250,6 +250,8 @@ export interface AcpTransportConfig {
   autoApprove: boolean
   mcpScope: "managed" | "isolated" | "inherit" | "custom"
   geminiDir: string
+  // The effective acp_mcp_transport value. undefined is treated as "native".
+  mcpTransport?: "native" | "bridge"
   // When true, a missing custom geminiDir is created on spawn (used for the
   // derived named-profile root <profile.home>/.gemini). Explicit user
   // acp_gemini_dir configuration keeps the strict missing-directory error.

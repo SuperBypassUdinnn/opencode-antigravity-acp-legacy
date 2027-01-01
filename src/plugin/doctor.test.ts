@@ -13,6 +13,7 @@ import { managedGeminiDir } from "./config/schema"
 import { builtinProfileHome } from "./profiles/home"
 import { DEFAULT_STRICT_MEDIA_EXTENSIONS } from "./deid/strict-settings"
 import type { LegacyAccountsResult } from "./migration/legacy-accounts"
+import type { McpBridgeRuntimeStatus } from "./expose/bridge-plan"
 import type { ProfileHealthStore } from "./profiles/health"
 import type { SessionProfileStore } from "./profiles/store"
 
@@ -75,6 +76,8 @@ function baseInput(home: string, directory: string, overrides: Partial<{
   healthStore: Record<string, { kind: string; message: string; appealUrl?: string }>
   host: unknown
   legacyAccountsStatus: LegacyAccountsResult
+  mcpHost: unknown
+  mcpBridgeStatus: McpBridgeRuntimeStatus
 }> = {}) {
   const paths = resolvePluginPaths(injectedEnv(home), home)
   return {
@@ -85,8 +88,10 @@ function baseInput(home: string, directory: string, overrides: Partial<{
     sessionBindings: makeSessionBindings(overrides.sessionBindings ?? {}),
     healthStore: makeHealthStore(overrides.healthStore ?? {}),
     host: overrides.host ?? undefined,
+    mcpHost: overrides.mcpHost,
     probeAgy: overrides.probeAgy ?? baseProbeAgy,
     legacyAccountsStatus: overrides.legacyAccountsStatus,
+    mcpBridgeStatus: overrides.mcpBridgeStatus,
   }
 }
 
@@ -460,6 +465,195 @@ describe("collectDoctorReport expose", () => {
     expect(report.expose.bridgeInjected).toBe(false)
     expect(report.expose.presets).toEqual(["preset:v1"])
     expect(report.expose.diagnostic).toContain("ctx.session.tool")
+  })
+})
+
+describe("collectDoctorReport mcp", () => {
+  function writeConfig(home: string, config: Record<string, unknown>): void {
+    const configDir = join(home, ".config", "opencode")
+    mkdirSync(configDir, { recursive: true })
+    writeJson(join(configDir, "antigravity.json"), config)
+  }
+
+  it("reports native transport with an inactive bridge by default", async () => {
+    const home = makeRoot()
+    const directory = makeRoot()
+    writeConfig(home, { acp_mcp_transport: "native" })
+
+    const report = await collectDoctorReport(baseInput(home, directory))
+
+    expect(report.mcp.transport).toBe("native")
+    expect(report.mcp.bridge).toEqual({
+      active: false,
+      surfaces: [],
+      degraded: false,
+      missingHostApis: [],
+    })
+    expect(report.mcp.bridge.failClosedReason).toBeUndefined()
+    expect(report.mcp.ignoredHomeMirrorEntries).toEqual([])
+    expect(report.mcp.customRootWarnings).toEqual([])
+    expect(report.mcp.mirrorDiagnostics).toEqual([])
+    expect(report.mcp.reloadFailures).toEqual([])
+  })
+
+  it("reports bridge with ignored home mirror entries taken from config and defaults", async () => {
+    const home = makeRoot()
+    const directory = makeRoot()
+    writeConfig(home, {
+      acp_mcp_transport: "bridge",
+      acp_home_mirror: ["config/skills.json", "config/mcp_config.json"],
+    })
+
+    const report = await collectDoctorReport(baseInput(home, directory))
+
+    expect(report.mcp.transport).toBe("bridge")
+    expect(report.mcp.ignoredHomeMirrorEntries).toEqual(["config/mcp_config.json"])
+  })
+
+  it("ignores invalid entries in acp_home_mirror instead of listing them", async () => {
+    const home = makeRoot()
+    const directory = makeRoot()
+    writeConfig(home, {
+      acp_mcp_transport: "bridge",
+      acp_home_mirror: ["config/mcp_config.json", "../escape", "antigravity-cli"],
+    })
+
+    const report = await collectDoctorReport(baseInput(home, directory))
+
+    expect(report.mcp.ignoredHomeMirrorEntries).toEqual(["config/mcp_config.json"])
+  })
+
+  it("reports custom root warnings for non-managed scope and explicit gemini dir in bridge mode", async () => {
+    const home = makeRoot()
+    const directory = makeRoot()
+    const geminiDir = join(home, "user-gemini")
+
+    writeConfig(home, { acp_mcp_transport: "bridge", acp_mcp_scope: "custom" })
+    const scopeReport = await collectDoctorReport(baseInput(home, directory))
+    expect(scopeReport.mcp.transport).toBe("bridge")
+    expect(scopeReport.mcp.customRootWarnings.length).toBeGreaterThan(0)
+    for (const warning of scopeReport.mcp.customRootWarnings) {
+      expect(warning).toContain("bridge")
+      expect(warning).toContain("native MCP configuration")
+      expect(warning).toContain("never modified")
+    }
+
+    writeConfig(home, { acp_mcp_transport: "bridge", acp_gemini_dir: geminiDir })
+    const dirReport = await collectDoctorReport(baseInput(home, directory))
+    expect(dirReport.mcp.customRootWarnings.length).toBeGreaterThan(0)
+
+    writeConfig(home, { acp_mcp_transport: "native", acp_mcp_scope: "custom" })
+    const nativeReport = await collectDoctorReport(baseInput(home, directory))
+    expect(nativeReport.mcp.customRootWarnings).toEqual([])
+  })
+
+  it("falls back to host feature detection when no runtime status is provided", async () => {
+    const home = makeRoot()
+    const directory = makeRoot()
+    writeConfig(home, { acp_mcp_transport: "bridge" })
+    const host = {
+      tool: {
+        execute: vi.fn(async () => ({ status: "completed", callID: "c1", content: [] })),
+        definitions: vi.fn(async () => []),
+      },
+    }
+
+    const report = await collectDoctorReport(baseInput(home, directory, { host }))
+
+    expect(report.mcp.bridge.active).toBe(true)
+    expect(report.mcp.bridge.surfaces).toEqual(["tools"])
+    expect(report.mcp.bridge.degraded).toBe(true)
+    expect(report.mcp.bridge.missingHostApis).toEqual(["resources", "readResource", "prompts", "prompt"])
+    expect(report.mcp.bridge.failClosedReason).toBeUndefined()
+  })
+
+  it("falls back to full surfaces when the host exposes both session.tool and MCP APIs", async () => {
+    const home = makeRoot()
+    const directory = makeRoot()
+    writeConfig(home, { acp_mcp_transport: "bridge" })
+    const host = {
+      tool: {
+        execute: vi.fn(async () => ({ status: "completed", callID: "c1", content: [] })),
+        definitions: vi.fn(async () => []),
+      },
+      mcp: {
+        resources: vi.fn(async () => ({ data: { resources: [], templates: [] } })),
+        readResource: vi.fn(async () => ({ data: undefined })),
+        prompts: vi.fn(async () => []),
+        prompt: vi.fn(async () => ({ data: undefined })),
+      },
+    }
+
+    const report = await collectDoctorReport(baseInput(home, directory, { host, mcpHost: host.mcp }))
+
+    expect(report.mcp.bridge.active).toBe(true)
+    expect(report.mcp.bridge.surfaces).toEqual(["tools", "resources", "prompts"])
+    expect(report.mcp.bridge.degraded).toBe(false)
+    expect(report.mcp.bridge.missingHostApis).toEqual([])
+  })
+
+  it("fails closed when the host lacks ctx.session.tool in bridge mode", async () => {
+    const home = makeRoot()
+    const directory = makeRoot()
+    writeConfig(home, { acp_mcp_transport: "bridge" })
+    const host = {}
+
+    const report = await collectDoctorReport(baseInput(home, directory, { host }))
+
+    expect(report.mcp.bridge.active).toBe(false)
+    expect(report.mcp.bridge.surfaces).toEqual([])
+    expect(report.mcp.bridge.failClosedReason).toBe("missing_session_tool")
+    expect(report.mcp.bridge.degraded).toBe(false)
+  })
+
+  it("uses the provided runtime status snapshot and stays read-only", async () => {
+    const home = makeRoot()
+    const directory = makeRoot()
+    writeConfig(home, { acp_mcp_transport: "native" })
+    const status: McpBridgeRuntimeStatus = {
+      transport: "bridge",
+      active: true,
+      surfaces: ["tools", "resources", "prompts"],
+      degraded: false,
+      missingHostApis: [],
+      failClosedReason: undefined,
+      mirrorDiagnostics: ['acp_home_mirror entry "config/mcp_config.json" is ignored'],
+      reloadFailures: [],
+    }
+
+    const report = await collectDoctorReport(baseInput(home, directory, { mcpBridgeStatus: status }))
+
+    expect(report.mcp.transport).toBe("native")
+    expect(report.mcp.bridge).toMatchObject({
+      active: true,
+      surfaces: ["tools", "resources", "prompts"],
+      degraded: false,
+      missingHostApis: [],
+    })
+    expect(report.mcp.mirrorDiagnostics).toEqual([
+      'acp_home_mirror entry "config/mcp_config.json" is ignored',
+    ])
+    expect(report.mcp.reloadFailures).toEqual([])
+
+    // Read-only guarantee: mutating report arrays never touches the input status.
+    report.mcp.mirrorDiagnostics.push("must not leak")
+    expect(status.mirrorDiagnostics).toEqual([
+      'acp_home_mirror entry "config/mcp_config.json" is ignored',
+    ])
+    expect(report.mcp.mirrorDiagnostics).toEqual([
+      'acp_home_mirror entry "config/mcp_config.json" is ignored',
+      "must not leak",
+    ])
+    expect(report.mcp.reloadFailures).toEqual([])
+
+    // Mutating the input status never touches the report arrays either.
+    status.mirrorDiagnostics.push("must not leak back")
+    expect(report.mcp.mirrorDiagnostics).toEqual([
+      'acp_home_mirror entry "config/mcp_config.json" is ignored',
+      "must not leak",
+    ])
+    report.mcp.reloadFailures.push("must not leak")
+    expect(status.reloadFailures).toEqual([])
   })
 })
 

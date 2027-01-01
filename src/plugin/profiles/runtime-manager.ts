@@ -43,7 +43,12 @@ import { provisionPolicyEnforcer } from "../policy-enforcer/provision"
 import { resolvePluginPaths } from "../paths"
 import { createSessionProfileStore, RESERVED_LEGACY_PROFILE_ID, type SessionProfileStore } from "./store"
 import { buildProfileRuntimeEnvironment } from "./dotfiles"
-import { DEFAULT_HOME_MIRROR_ENTRIES, ensureHomeMirror } from "./home-mirror"
+import {
+  DEFAULT_HOME_MIRROR_ENTRIES,
+  ensureHomeMirror,
+  cleanupBridgeMcpMirrorLink,
+  isMcpConfigMirrorEntry,
+} from "./home-mirror"
 import { ensureSharedConversationsLink } from "./shared-conversations"
 import { isDefaultHomeProfile, type ProfileInfo } from "./service"
 import type { ProfileHealthStore } from "./health"
@@ -68,6 +73,15 @@ export interface ProfileRuntimeManagerOptions {
   mcp?: McpCatalog
   forms?: FormGateway
   onDiagnostic?: (level: "warn" | "debug", message: string, fields?: Record<string, unknown>) => void
+  // Reports bridge-mode mirror handling events (ignored entries, cleanup
+  // outcomes, custom-root warnings) to the owner for Doctor state. Keep absent
+  // for native mode; no-op when undefined.
+  onMcpMirrorEvent?: (event: {
+    kind: "ignored-entry" | "cleanup" | "custom-root-warning"
+    message: string
+    entry?: string
+    status?: string
+  }) => void
   // Invoked whenever a profile stack receives non-empty availableModels from
   // session/new, session/load, or session/fork.
   onAvailableModels?: (profileID: string, models: readonly AcpModelInfo[]) => void
@@ -124,6 +138,12 @@ export class ProfileRuntimeManager {
   private readonly mcp: McpCatalog | undefined
   private readonly forms: FormGateway | undefined
   private readonly onDiagnostic: (level: "warn" | "debug", message: string, fields?: Record<string, unknown>) => void
+  private readonly onMcpMirrorEvent: ((event: {
+    kind: "ignored-entry" | "cleanup" | "custom-root-warning"
+    message: string
+    entry?: string
+    status?: string
+  }) => void) | undefined
   private readonly onAvailableModels: ((profileID: string, models: readonly AcpModelInfo[]) => void) | undefined
   private readonly buildProfileRuntimeEnvironment: typeof buildProfileRuntimeEnvironment
   private readonly baseEnv: NodeJS.ProcessEnv
@@ -149,6 +169,7 @@ export class ProfileRuntimeManager {
     this.mcp = opts.mcp
     this.forms = opts.forms
     this.onDiagnostic = opts.onDiagnostic ?? (() => {})
+    this.onMcpMirrorEvent = opts.onMcpMirrorEvent
     this.onAvailableModels = opts.onAvailableModels
     this.buildProfileRuntimeEnvironment = opts.buildProfileRuntimeEnvironment
     this.baseEnv = opts.baseEnv ?? process.env
@@ -203,6 +224,21 @@ export class ProfileRuntimeManager {
    */
   async getStackForModel(profile: ProfileInfo, _modelId: string): Promise<ProfileStack> {
     return this.getStack(profile)
+  }
+
+  private emitMcpMirrorEvent(event: {
+    kind: "ignored-entry" | "cleanup" | "custom-root-warning"
+    message: string
+    entry?: string
+    status?: string
+  }): void {
+    try {
+      this.onMcpMirrorEvent?.(event)
+    } catch (error) {
+      this.onDiagnostic("debug", "ACP: onMcpMirrorEvent callback failed", {
+        error: error instanceof Error ? error.message : String(error),
+      })
+    }
   }
 
   hasLiveRuntime(profileID: string): boolean {
@@ -442,9 +478,43 @@ export class ProfileRuntimeManager {
       mcpScope = "custom"
       geminiDir = join(profile.home, ".gemini")
       ensureGeminiDir = true
-      const mirrorRealHome = spawnEnv.REAL_HOME ?? this.baseEnv.HOME ?? homedir()
-      const mirrorEntries = this.transportConfig.homeMirror ?? DEFAULT_HOME_MIRROR_ENTRIES
-      if (mirrorEntries.length > 0) {
+    }
+    const mirrorRealHome = spawnEnv.REAL_HOME ?? this.baseEnv.HOME ?? homedir()
+    const mirrorEntries = this.transportConfig.homeMirror ?? DEFAULT_HOME_MIRROR_ENTRIES
+    if (deriveRoot && mirrorEntries.length > 0) {
+      if (this.transportConfig.mcpTransport === "bridge") {
+        // Bridge mode: never mirror config/mcp_config.json into derived
+        // profile roots. Ignore the entry, remove only verified plugin-owned
+        // mirror symlinks, preserve foreign symlinks and regular files with
+        // warnings, and keep mirroring the remaining entries.
+        const keptEntries: string[] = []
+        for (const entry of mirrorEntries) {
+          if (isMcpConfigMirrorEntry(entry)) {
+            const message = `acp_home_mirror entry "${entry}" is ignored while acp_mcp_transport is "bridge"; config/mcp_config.json is not mirrored into derived profile roots`
+            this.onDiagnostic("warn", message, { entry, transport: "bridge" })
+            this.emitMcpMirrorEvent({ kind: "ignored-entry", message, entry })
+            const cleanup = cleanupBridgeMcpMirrorLink({
+              geminiRoot: geminiDir,
+              userGeminiRoot: join(mirrorRealHome, ".gemini"),
+              onDiagnostic: this.onDiagnostic,
+            })
+            const cleanupLevel = cleanup.status === "removed" ? "debug" : "warn"
+            const cleanupMessage = `acp_home_mirror "${entry}" ${cleanup.status} in derived gemini root${cleanup.reason !== undefined ? ` (${cleanup.reason})` : ""}`
+            this.onDiagnostic(cleanupLevel, cleanupMessage, { entry, status: cleanup.status, target: cleanup.target })
+            this.emitMcpMirrorEvent({ kind: "cleanup", message: cleanupMessage, entry, status: cleanup.status })
+          } else {
+            keptEntries.push(entry)
+          }
+        }
+        ensureHomeMirror({
+          geminiRoot: geminiDir,
+          userGeminiRoot: join(mirrorRealHome, ".gemini"),
+          entries: keptEntries,
+          onDiagnostic: this.onDiagnostic,
+        })
+      } else {
+        // Native mode: exact current behavior, including mirroring
+        // config/mcp_config.json.
         ensureHomeMirror({
           geminiRoot: geminiDir,
           userGeminiRoot: join(mirrorRealHome, ".gemini"),
@@ -452,6 +522,16 @@ export class ProfileRuntimeManager {
           onDiagnostic: this.onDiagnostic,
         })
       }
+    }
+
+    // In bridge mode, user-owned or legacy Gemini roots (explicit
+    // acp_gemini_dir, or non-managed mcpScope/legacyMode where the derived
+    // root is not used) are never modified; native MCP configuration there may
+    // still load while bridge remains active.
+    if (this.transportConfig.mcpTransport === "bridge" && !deriveRoot) {
+      const message = `acp_mcp_transport is "bridge" but the profile gemini root is user-owned or legacy (${geminiDir}); native MCP configuration there may still load while bridge remains active, and user files are never modified`
+      this.onDiagnostic("warn", message, { geminiDir, mcpScope, transport: "bridge" })
+      this.emitMcpMirrorEvent({ kind: "custom-root-warning", message })
     }
     // Shared conversations (Batch A Task 2): link only plugin-managed derived
     // roots. Fail-open degradation keeps the profile on a profile-scoped store
