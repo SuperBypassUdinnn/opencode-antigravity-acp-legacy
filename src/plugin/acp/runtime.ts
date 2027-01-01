@@ -243,13 +243,16 @@ export interface AcpRuntimeOptions {
   // server is appended to every resolved MCP list. When bridgeUrl and
   // bridgeToken are also non-empty, both are forwarded into buildBridgeEntry
   // and primary allowlisted opencode-tools hops auto-select allow_once for
-  // single-gate OpenCode permission evaluation.
+  // single-gate OpenCode permission evaluation. When `mcpSurfaces` is present
+  // (bridge MCP mode), the bridge is appended even when `enabled` is false and
+  // `ACP_MCP_SURFACES` is forwarded into the bridge entry.
   toolExposure?: {
     enabled: boolean
     allowlist: string[]
     bridgeUrl?: string
     bridgeToken?: string
     isToolPermitted?: (toolName: string) => boolean
+    mcpSurfaces?: ReadonlyArray<"tools" | "resources" | "prompts">
   }
 }
 
@@ -481,6 +484,7 @@ export class AcpRuntime {
     bridgeUrl?: string
     bridgeToken?: string
     isToolPermitted?: (toolName: string) => boolean
+    mcpSurfaces?: ReadonlyArray<"tools" | "resources" | "prompts">
   }
   // Permission requests currently awaiting a gateway decision, keyed by agy
   // session id and then by JSON-RPC request id so concurrent requests from
@@ -2676,19 +2680,23 @@ export class AcpRuntime {
   }
 
   /**
-   * True when tool exposure is enabled with both non-empty loopback bridge
-   * credentials and a non-null resolved opencode-tools bridge entry.
+   * True when both non-empty loopback bridge credentials are configured and a
+   * non-null opencode-tools bridge entry resolves, and exposure is active
+   * either through `enabled` or through `mcpSurfaces` (bridge MCP mode without
+   * `acp_tool_expose`).
    */
   private isBridgedBridgeActive(): boolean {
     const exposure = this.toolExposure
-    if (!exposure?.enabled) return false
+    if (!exposure) return false
     if (nonEmptyString(exposure.bridgeUrl) === undefined) return false
     if (nonEmptyString(exposure.bridgeToken) === undefined) return false
+    if (!exposure.enabled && exposure.mcpSurfaces === undefined) return false
     return (
       buildBridgeEntry({
         allowlist: exposure.allowlist,
         bridgeUrl: exposure.bridgeUrl,
         bridgeToken: exposure.bridgeToken,
+        mcpSurfaces: exposure.mcpSurfaces,
       }) !== null
     )
   }
@@ -2730,6 +2738,10 @@ export class AcpRuntime {
       }
       return innerToolName
     }
+    // MCP-only mode (enabled false, mcpSurfaces present) without the permit
+    // hook does not auto-allow: fall through to the permission gateway. The
+    // allowlist fallback only applies when exposure is enabled.
+    if (!exposure.enabled) return undefined
     return isToolAllowlisted({ id: innerToolName, name: innerToolName }, exposure.allowlist)
       ? innerToolName
       : undefined
@@ -2737,31 +2749,38 @@ export class AcpRuntime {
 
   /**
    * Append the opencode-tools bridge to the resolved MCP list when tool
-   * exposure is enabled with a non-empty allowlist, before the result is
-   * cached. A null bridge (empty allowlist after normalization) appends
-   * nothing and emits no diagnostic (I3 silence). The bridge is appended after
-   * whatever the catalog returned, so catalog servers are preserved. Never logs
-   * bridge credentials, URLs, or allowlist entries beyond counts.
+   * exposure is active (enabled, or `mcpSurfaces` present for bridge MCP mode)
+   * and a non-null bridge entry resolves. A null bridge appends nothing and
+   * emits no diagnostic (I3 silence). The bridge is appended after whatever
+   * the catalog returned, so catalog servers are preserved. Never logs bridge
+   * credentials, URLs, or allowlist entries beyond counts.
    */
   private maybeAppendBridge(servers: AcpMcpServer[]): AcpMcpServer[] {
-    if (!this.toolExposure?.enabled) return servers
+    const exposure = this.toolExposure
+    if (!exposure || (!exposure.enabled && exposure.mcpSurfaces === undefined)) return servers
     const bridge = buildBridgeEntry({
-      allowlist: this.toolExposure.allowlist,
-      bridgeUrl: this.toolExposure.bridgeUrl,
-      bridgeToken: this.toolExposure.bridgeToken,
+      allowlist: exposure.allowlist,
+      bridgeUrl: exposure.bridgeUrl,
+      bridgeToken: exposure.bridgeToken,
+      mcpSurfaces: exposure.mcpSurfaces,
     })
     if (bridge === null) return servers
     const bridgeActive =
-      nonEmptyString(this.toolExposure.bridgeUrl) !== undefined &&
-      nonEmptyString(this.toolExposure.bridgeToken) !== undefined
+      nonEmptyString(exposure.bridgeUrl) !== undefined &&
+      nonEmptyString(exposure.bridgeToken) !== undefined
     const capabilityCount = bridgeActive
-      ? expandAllowlistTokens(this.toolExposure.allowlist).filter((token) => !HARD_DENYLIST.has(token)).length
-      : normalizeAllowlist(this.toolExposure.allowlist).length
-    this.onDiagnostic("debug", "ACP: tool exposure bridge injected into resolved MCP servers", {
-      allowlistSize: this.toolExposure.allowlist.length,
+      ? expandAllowlistTokens(exposure.allowlist).filter((token) => !HARD_DENYLIST.has(token)).length
+      : normalizeAllowlist(exposure.allowlist).length
+    const fields: Record<string, unknown> = {
+      allowlistSize: exposure.allowlist.length,
       capabilityCount,
       bridgeActive,
-    })
+    }
+    if (exposure.mcpSurfaces !== undefined) {
+      fields.mcpSurfaces = [...exposure.mcpSurfaces].join(",")
+      fields.mcpSurfaceCount = exposure.mcpSurfaces.length
+    }
+    this.onDiagnostic("debug", "ACP: tool exposure bridge injected into resolved MCP servers", fields)
     return [...servers, bridge]
   }
 

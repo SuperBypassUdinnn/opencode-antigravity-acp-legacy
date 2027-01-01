@@ -4,7 +4,7 @@
 
 import { describe, expect, it, vi } from "vitest"
 import { mcpSignature, toAcpMcpServers } from "../mcp-mirror"
-import { createOpencodeMcpCatalog } from "./opencode-mcp-catalog"
+import { createMcpServerSelection, createOpencodeMcpCatalog, listEnabledMcpServers } from "./opencode-mcp-catalog"
 
 const transformList: readonly [string, unknown][] = [
   ["local", { type: "local", command: ["node", "server.mjs"], environment: { A: "1" } }],
@@ -178,5 +178,104 @@ describe("OpencodeMcpConfig mapping", () => {
     expect(result.servers).toEqual([
       { name: "local", command: "node", args: ["server.mjs"], env: [{ name: "A", value: "1" }] },
     ])
+  })
+})
+
+describe("listEnabledMcpServers", () => {
+  const transformList: readonly [string, unknown][] = [
+    ["local", { type: "local", command: ["node", "server.mjs"] as unknown as string }],
+    ["remote", { type: "remote", url: "http://127.0.0.1:4190/mcp/memory" }],
+    ["headers", { type: "remote", url: "https://example.test/mcp", headers: { Authorization: "Bearer x" } }],
+    ["disabled-server", { type: "local", command: "node" }],
+  ]
+
+  function makeOptions(overrides: { include?: string[]; exclude?: string[]; listStatus?: unknown } = {}) {
+    return {
+      transform: { list: () => transformList },
+      list: async () => overrides.listStatus ?? { data: [{ status: "enabled" }, { status: "enabled" }, { status: "enabled" }, { status: "disabled" }] },
+      include: overrides.include ?? [],
+      exclude: overrides.exclude ?? [],
+    }
+  }
+
+  it("returns enabled transform entries in list order", async () => {
+    const configs = await listEnabledMcpServers(makeOptions())
+    expect(configs.map((c) => c.name)).toEqual(["local", "remote", "headers"])
+  })
+
+  it("excludes disabled servers and logs at debug", async () => {
+    const diagnostics: { level: string; message: string }[] = []
+    const configs = await listEnabledMcpServers({ ...makeOptions(), onDiagnostic: (level, message) => diagnostics.push({ level, message }) })
+    expect(configs.map((c) => c.name)).toEqual(["local", "remote", "headers"])
+    expect(diagnostics).toContainEqual({ level: "debug", message: 'ACP: skipping disabled MCP server "disabled-server"' })
+  })
+
+  it("applies include", async () => {
+    const configs = await listEnabledMcpServers(makeOptions({ include: ["remote"] }))
+    expect(configs.map((c) => c.name)).toEqual(["remote"])
+  })
+
+  it("exclude wins over include", async () => {
+    const configs = await listEnabledMcpServers(makeOptions({ include: ["local", "remote"], exclude: ["local"] }))
+    expect(configs.map((c) => c.name)).toEqual(["remote"])
+  })
+
+  it("treats every transform entry as enabled when status is unavailable", async () => {
+    const configs = await listEnabledMcpServers(makeOptions({ listStatus: { data: undefined as unknown } }))
+    expect(configs.map((c) => c.name).sort()).toEqual(["disabled-server", "headers", "local", "remote"])
+  })
+})
+
+describe("createMcpServerSelection", () => {
+  const transformList: readonly [string, unknown][] = [
+    ["local", { type: "local", command: ["node", "a.mjs"] as unknown as string }],
+    ["remote", { type: "remote", url: "http://127.0.0.1:1/mcp" }],
+    ["excluded", { type: "local", command: "node" }],
+  ]
+
+  function makeSelection(overrides: { include?: string[]; exclude?: string[] } = {}) {
+    return createMcpServerSelection({
+      transform: { list: () => transformList },
+      list: async () => ({ data: [{ status: "enabled" }, { status: "enabled" }, { status: "disabled" }] }),
+      include: overrides.include ?? [],
+      exclude: overrides.exclude ?? [],
+    })
+  }
+
+  it("lists selected servers in deterministic order", async () => {
+    const selection = makeSelection()
+    const configs = await selection.list()
+    expect(configs.map((c) => c.name)).toEqual(["local", "remote"])
+  })
+
+  it("names returns selected server names in list order", async () => {
+    const selection = makeSelection()
+    expect(await selection.names()).toEqual(["local", "remote"])
+  })
+
+  it("applies include and exclude with exclude winning", async () => {
+    const includeOnly = makeSelection({ include: ["excluded", "local"] })
+    expect(await includeOnly.names()).toEqual(["local"])
+
+    const excludeWins = makeSelection({ include: ["local", "remote"], exclude: ["local"] })
+    expect(await excludeWins.names()).toEqual(["remote"])
+  })
+
+  it("excludes a disabled server even when include lists it", async () => {
+    const selection = makeSelection({ include: ["excluded"] })
+    expect(await selection.names()).toEqual([])
+  })
+
+  it("re-resolves on every call so toggles take effect", async () => {
+    let enabled = true
+    const selection = createMcpServerSelection({
+      transform: { list: () => transformList },
+      list: async () => ({ data: [{ status: "enabled" }, { status: "enabled" }, enabled ? { status: "enabled" } : { status: "disabled" }] }),
+      include: [],
+      exclude: [],
+    })
+    expect(await selection.names()).toEqual(["local", "remote", "excluded"])
+    enabled = false
+    expect(await selection.names()).toEqual(["local", "remote"])
   })
 })

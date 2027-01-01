@@ -35,7 +35,7 @@ function isBridgeSurface(value: string): value is BridgeSurface {
   return KNOWN_SURFACES.has(value as BridgeSurface)
 }
 
-function normalizeSurfaces(surfaces: readonly string[] | undefined): BridgeSurface[] {
+export function normalizeSurfaces(surfaces: readonly string[] | undefined): BridgeSurface[] {
   const result: BridgeSurface[] = ["tools"]
   const seen = new Set<BridgeSurface>(result)
   if (surfaces === undefined) return result

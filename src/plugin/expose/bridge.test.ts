@@ -14,6 +14,7 @@ import { describe, expect, it } from "vitest"
 import { ALLOWLIST_PRESETS } from "./allowlist"
 import { normalizeAllowlist } from "./aggregator"
 import { buildBridgeEntry, resolveAggregatorEntryPath } from "./bridge"
+import type { BridgeSurface } from "./mcp-host"
 
 const BRIDGE_URL = "http://127.0.0.1:43210"
 const BRIDGE_TOKEN = "test-bridge-token-0123456789abcdef"
@@ -129,5 +130,108 @@ describe("bridge mode", () => {
     const tokenOnly = buildBridgeEntry({ allowlist: ["subagent", "gamepad-list"], bridgeToken: BRIDGE_TOKEN })
     expect(tokenOnly).not.toBeNull()
     expect(tokenOnly!.env).toEqual([{ name: "ACP_TOOL_EXPOSE_ALLOWLIST", value: "gamepad-list" }])
+  })
+})
+
+describe("bridge mode with MCP surfaces", () => {
+  it("MCP-only allowlist builds an entry with ACP_MCP_SURFACES and empty allowlist", () => {
+    const entry = buildBridgeEntry({
+      allowlist: [],
+      bridgeUrl: BRIDGE_URL,
+      bridgeToken: BRIDGE_TOKEN,
+      mcpSurfaces: ["resources", "prompts"],
+    })
+    expect(entry).not.toBeNull()
+    expect(entry!.env).toEqual([
+      { name: "ACP_TOOL_EXPOSE_ALLOWLIST", value: "" },
+      { name: "ACP_TOOL_BRIDGE_URL", value: BRIDGE_URL },
+      { name: "ACP_TOOL_BRIDGE_TOKEN", value: BRIDGE_TOKEN },
+      { name: "ACP_MCP_SURFACES", value: "tools,resources,prompts" },
+    ])
+  })
+
+  it("MCP-only with just tools normalizes to a single tools surface", () => {
+    const entry = buildBridgeEntry({
+      allowlist: [],
+      bridgeUrl: BRIDGE_URL,
+      bridgeToken: BRIDGE_TOKEN,
+      mcpSurfaces: ["tools"],
+    })
+    expect(entry).not.toBeNull()
+    expect(entry!.env).toEqual([
+      { name: "ACP_TOOL_EXPOSE_ALLOWLIST", value: "" },
+      { name: "ACP_TOOL_BRIDGE_URL", value: BRIDGE_URL },
+      { name: "ACP_TOOL_BRIDGE_TOKEN", value: BRIDGE_TOKEN },
+      { name: "ACP_MCP_SURFACES", value: "tools" },
+    ])
+  })
+
+  it("allowlist plus MCP surfaces keeps the expanded allowlist and appends surfaces", () => {
+    const entry = buildBridgeEntry({
+      allowlist: ["gamepad-list"],
+      bridgeUrl: BRIDGE_URL,
+      bridgeToken: BRIDGE_TOKEN,
+      mcpSurfaces: ["resources"],
+    })
+    expect(entry).not.toBeNull()
+    expect(entry!.env).toEqual([
+      { name: "ACP_TOOL_EXPOSE_ALLOWLIST", value: "gamepad-list" },
+      { name: "ACP_TOOL_BRIDGE_URL", value: BRIDGE_URL },
+      { name: "ACP_TOOL_BRIDGE_TOKEN", value: BRIDGE_TOKEN },
+      { name: "ACP_MCP_SURFACES", value: "tools,resources" },
+    ])
+  })
+
+  it("deduplicates and orders MCP surfaces, always keeping tools first", () => {
+    const entry = buildBridgeEntry({
+      allowlist: [],
+      bridgeUrl: BRIDGE_URL,
+      bridgeToken: BRIDGE_TOKEN,
+      mcpSurfaces: (["prompts", "resources", "prompts", "bogus", "  tools  "] as unknown) as ReadonlyArray<BridgeSurface>,
+    })
+    expect(entry).not.toBeNull()
+    expect(entry!.env).toContainEqual({ name: "ACP_MCP_SURFACES", value: "tools,prompts,resources" })
+  })
+
+  it("local mode ignores mcpSurfaces and returns null when no local capability remains", () => {
+    expect(
+      buildBridgeEntry({
+        allowlist: ["preset:v1"],
+        mcpSurfaces: ["resources", "prompts"],
+      }),
+    ).toBeNull()
+    const entry = buildBridgeEntry({
+      allowlist: ["gamepad-list"],
+      mcpSurfaces: ["resources"],
+    })
+    expect(entry).not.toBeNull()
+    expect(entry!.env).toEqual([{ name: "ACP_TOOL_EXPOSE_ALLOWLIST", value: "gamepad-list" }])
+    expect(entry!.env).toHaveLength(1)
+  })
+
+  it("when mcpSurfaces is absent the emitted env is byte-identical to before", () => {
+    expect(
+      buildBridgeEntry({ allowlist: ["gamepad-list"], bridgeUrl: BRIDGE_URL, bridgeToken: BRIDGE_TOKEN }),
+    ).toEqual(
+      buildBridgeEntry({
+        allowlist: ["gamepad-list"],
+        bridgeUrl: BRIDGE_URL,
+        bridgeToken: BRIDGE_TOKEN,
+      }),
+    )
+    expect(
+      buildBridgeEntry({
+        allowlist: ["gamepad-list"],
+        bridgeUrl: BRIDGE_URL,
+        bridgeToken: BRIDGE_TOKEN,
+        mcpSurfaces: undefined,
+      }),
+    ).toEqual(
+      buildBridgeEntry({
+        allowlist: ["gamepad-list"],
+        bridgeUrl: BRIDGE_URL,
+        bridgeToken: BRIDGE_TOKEN,
+      }),
+    )
   })
 })

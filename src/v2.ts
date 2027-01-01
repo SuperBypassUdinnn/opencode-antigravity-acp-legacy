@@ -13,7 +13,7 @@ import {
   detectShadowSessionAPI,
 } from "./plugin/acp/host/opencode-shadow-subagent"
 import { selectToolDisplay } from "./plugin/acp/tool-display"
-import { createOpencodeMcpCatalog } from "./plugin/acp/host/opencode-mcp-catalog"
+import { createOpencodeMcpCatalog, createMcpServerSelection } from "./plugin/acp/host/opencode-mcp-catalog"
 import { createOpencodePermissionGateway } from "./plugin/acp/host/opencode-permission-gateway"
 import { applyPromptPolicy } from "./plugin/acp/host/opencode-prompt-policy"
 import type { AcpToolNarrationMode } from "./plugin/acp/dialect"
@@ -25,7 +25,7 @@ import { ACP_STATIC_CATALOG, mergeCatalog } from "./plugin/acp/catalog"
 import { acpModelLimits } from "./plugin/acp/model-limits"
 import { acpRepresentativeWireId, acpVariantSettings, groupAcpModelFamilies } from "./plugin/acp/model-families"
 import { probeAgentPresence } from "./plugin/acp/agent-presence"
-import type { CredentialSource, ToolPartGateway } from "./plugin/acp/ports"
+import type { CredentialSource, McpCatalog, ToolPartGateway } from "./plugin/acp/ports"
 import { AGY_OVERLAY_TEXT, buildAgyOverlay } from "./plugin/acp/agy-overlay"
 import { createPromptPolicy } from "./plugin/acp/prompt-policy"
 import { filterExposedTools, isHardDenylisted, isToolAllowlisted } from "./plugin/expose/allowlist"
@@ -34,9 +34,12 @@ import { CAPABILITIES } from "./plugin/expose/capabilities/gamepad-list"
 import {
   createBridgedCallTracker,
   detectSessionToolAPI,
+  selectMcpToolDefinitions,
   startLocalToolBridgeServer,
   type LocalToolBridgeServerHandle,
 } from "./plugin/expose/host-server"
+import { detectMcpHostAPI } from "./plugin/expose/mcp-host"
+import { planBridge, type BridgeFailClosedReason } from "./plugin/expose/bridge-plan"
 import { configureFileSink, createLogger } from "./plugin/logger"
 import { loadConfigState } from "./plugin/config/index"
 import { managedGeminiDir } from "./plugin/config/schema"
@@ -272,22 +275,100 @@ export const AntigravityV2Plugin = Plugin.define({
     const bridgedCalls = createBridgedCallTracker()
     const exposeEnabled = acpConfig.acp_tool_expose === true
     const exposeAllowlist = acpConfig.acp_tool_expose_allowlist ?? []
+    const mcpTransport = acpConfig.acp_mcp_transport
+    const mcpHostDetection = detectMcpHostAPI(ctx.mcp)
+    const plan = planBridge({
+      transport: mcpTransport,
+      toolExposeEnabled: exposeEnabled,
+      allowlist: exposeAllowlist,
+      sessionToolAvailable: sessionToolAPI !== undefined,
+      mcpHost: { available: mcpHostDetection.available, missing: mcpHostDetection.missing },
+    })
+    for (const diagnostic of plan.diagnostics) {
+      onDiagnostic(diagnostic.level, diagnostic.message, diagnostic.fields)
+    }
     let manager: ProfileRuntimeManager | undefined
     let bridgeServer: LocalToolBridgeServerHandle | undefined
-    if (exposeEnabled && exposeAllowlist.length > 0 && sessionToolAPI !== undefined) {
-      try {
-        bridgeServer = await startLocalToolBridgeServer({
-          sessionTool: sessionToolAPI,
-          allowlist: exposeAllowlist,
-          resolveSessionContext: (conversationId) => manager?.resolveSessionContext(conversationId),
-          listAgents: () => listBridgeAgents(ctx.agent),
-          bridgedCalls,
-          onDiagnostic,
-        })
-      } catch (error) {
-        onDiagnostic("warn", "ACP: failed to start LocalToolBridgeServer; continuing without OpenCode tool bridge", {
-          error: error instanceof Error ? error.name : String(error),
-        })
+    // Bridge runtime status captured for Task 7 Doctor wiring. Populated in
+    // bridge mode only; native mode leaves it undefined.
+    interface BridgeRuntimeStatus {
+      transport: "native" | "bridge"
+      active: boolean
+      surfaces: ReadonlyArray<"tools" | "resources" | "prompts">
+      degraded: boolean
+      missingHostApis: string[]
+      failClosedReason: BridgeFailClosedReason | undefined
+    }
+    let bridgeRuntimeStatus: BridgeRuntimeStatus | undefined
+    if (mcpTransport === "native") {
+      // Native mode: keep the existing loopback server start condition and do
+      // not pass MCP surfaces or the host API into the server.
+      if (exposeEnabled && exposeAllowlist.length > 0 && sessionToolAPI !== undefined) {
+        try {
+          bridgeServer = await startLocalToolBridgeServer({
+            sessionTool: sessionToolAPI,
+            allowlist: exposeAllowlist,
+            resolveSessionContext: (conversationId) => manager?.resolveSessionContext(conversationId),
+            listAgents: () => listBridgeAgents(ctx.agent),
+            bridgedCalls,
+            onDiagnostic,
+          })
+        } catch (error) {
+          onDiagnostic("warn", "ACP: failed to start LocalToolBridgeServer; continuing without OpenCode tool bridge", {
+            error: error instanceof Error ? error.name : String(error),
+          })
+        }
+      }
+    } else {
+      // Bridge mode: start the loopback server when the plan says so (even
+      // without acp_tool_expose), wiring the MCP host API and selected
+      // surfaces into the server. Never fall back to native MCP.
+      if (plan.startServer && sessionToolAPI !== undefined) {
+        try {
+          bridgeServer = await startLocalToolBridgeServer({
+            sessionTool: sessionToolAPI,
+            allowlist: plan.toolAllowlist,
+            resolveSessionContext: (conversationId) => manager?.resolveSessionContext(conversationId),
+            listAgents: () => listBridgeAgents(ctx.agent),
+            bridgedCalls,
+            onDiagnostic,
+            mcp: {
+              listServers: () => mcpSelection.names(),
+              ...(mcpHostDetection.api !== undefined ? { host: mcpHostDetection.api } : {}),
+              surfaces: plan.mcpSurfaces ?? ["tools"],
+            },
+          })
+          bridgeRuntimeStatus = {
+            transport: "bridge",
+            active: true,
+            surfaces: plan.mcpSurfaces ?? ["tools"],
+            degraded: plan.degraded,
+            missingHostApis: plan.missingHostApis,
+            failClosedReason: plan.failClosedReason,
+          }
+        } catch (error) {
+          onDiagnostic("warn", "ACP: failed to start LocalToolBridgeServer in bridge mode; failing closed", {
+            error: error instanceof Error ? error.name : String(error),
+          })
+          bridgeServer = undefined
+          bridgeRuntimeStatus = {
+            transport: "bridge",
+            active: false,
+            surfaces: [],
+            degraded: plan.degraded,
+            missingHostApis: plan.missingHostApis,
+            failClosedReason: "bridge_start_failed",
+          }
+        }
+      } else if (!plan.startServer) {
+        bridgeRuntimeStatus = {
+          transport: "bridge",
+          active: false,
+          surfaces: [],
+          degraded: plan.degraded,
+          missingHostApis: plan.missingHostApis,
+          failClosedReason: plan.failClosedReason,
+        }
       }
     }
     let exposedToolIds = new Set<string>()
@@ -297,13 +378,22 @@ export const AntigravityV2Plugin = Plugin.define({
       if (bridgeServer === undefined || sessionToolAPI === undefined) return undefined
       try {
         const defs = await sessionToolAPI.definitions()
-        const exposed = filterExposedTools(defs, exposeAllowlist)
+        const exposed = filterExposedTools(defs, plan.toolAllowlist)
         const ids = exposed.map((tool) => tool.id)
         const seen = new Set(ids)
+        if (mcpTransport === "bridge") {
+          const selectedServers = await mcpSelection.names()
+          const mcpTools = selectMcpToolDefinitions(defs, selectedServers)
+          for (const tool of mcpTools) {
+            if (seen.has(tool.id)) continue
+            ids.push(tool.id)
+            seen.add(tool.id)
+          }
+        }
         for (const factory of Object.values(CAPABILITIES)) {
           const adapter = factory()
           if (seen.has(adapter.toolName)) continue
-          if (!isToolAllowlisted({ id: adapter.id, name: adapter.toolName }, exposeAllowlist)) continue
+          if (!isToolAllowlisted({ id: adapter.id, name: adapter.toolName }, plan.toolAllowlist)) continue
           ids.push(adapter.toolName)
           seen.add(adapter.toolName)
         }
@@ -323,9 +413,6 @@ export const AntigravityV2Plugin = Plugin.define({
         })
         return undefined
       }
-    }
-    if (bridgeServer !== undefined) {
-      await refreshExposedTools()
     }
     const isToolPermitted = (toolName: string): boolean => {
       if (isHardDenylisted({ id: toolName, name: toolName })) return false
@@ -433,13 +520,26 @@ export const AntigravityV2Plugin = Plugin.define({
         return []
       },
     }
-    const acpMcp = createOpencodeMcpCatalog({
+    const acpMcp: McpCatalog =
+      mcpTransport === "bridge"
+        ? { list: async () => [], signature: () => "" }
+        : createOpencodeMcpCatalog({
+            transform: acpMcpTransform,
+            list: () => ctx.mcp.list(),
+            include: acpConfig.acp_mcp_include,
+            exclude: acpConfig.acp_mcp_exclude,
+            onDiagnostic,
+          })
+    const mcpSelection = createMcpServerSelection({
       transform: acpMcpTransform,
       list: () => ctx.mcp.list(),
       include: acpConfig.acp_mcp_include,
       exclude: acpConfig.acp_mcp_exclude,
       onDiagnostic,
     })
+    if (bridgeServer !== undefined) {
+      await refreshExposedTools()
+    }
 
     const acpTransportConfig = {
       agyPath: acpConfig.agy_path,
@@ -466,12 +566,13 @@ export const AntigravityV2Plugin = Plugin.define({
       revertPruneOnRecycle: acpConfig.acp_revert_prune_on_recycle,
       toolExposure: {
         enabled: exposeEnabled,
-        allowlist: exposeAllowlist,
+        allowlist: plan.toolAllowlist,
         ...(bridgeServer !== undefined
           ? {
               bridgeUrl: bridgeServer.url,
               bridgeToken: bridgeServer.token,
               isToolPermitted,
+              ...(mcpTransport === "bridge" ? { mcpSurfaces: plan.mcpSurfaces } : {}),
             }
           : {}),
       },

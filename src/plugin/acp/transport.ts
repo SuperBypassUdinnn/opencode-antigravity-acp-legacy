@@ -316,6 +316,7 @@ export interface AcpTransportConfig {
     bridgeUrl?: string
     bridgeToken?: string
     isToolPermitted?: (toolName: string) => boolean
+    mcpSurfaces?: ReadonlyArray<"tools" | "resources" | "prompts">
   }
   // Proactive session/fork checkpointing (Option B). Defaults to 0 in
   // bare runtime fixtures so existing tests stay unchanged; v2.ts forwards
