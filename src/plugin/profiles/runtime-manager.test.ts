@@ -1367,6 +1367,12 @@ describe("ProfileRuntimeManager bridge mirror handling", () => {
       expect(events.some((e) => e.kind === "ignored-entry")).toBe(true)
       expect(events.some((e) => e.kind === "cleanup" && e.status === "removed")).toBe(true)
       expect(diagnostics.some((d) => d.level === "warn")).toBe(true)
+      // No raw home/target paths leak into mirror event messages.
+      for (const event of events) {
+        expect(event.message).not.toContain(mcpTarget)
+        expect(event.message).not.toContain(realHome)
+        expect(event.message).not.toContain(home)
+      }
     } finally {
       await manager.dispose()
     }
@@ -1386,16 +1392,21 @@ describe("ProfileRuntimeManager bridge mirror handling", () => {
     writeFileSync(foreignFile, "{}", "utf8")
     const foreignTarget = join(foreignDir, "mcp_config.json")
     symlinkSync(foreignFile, foreignTarget, "file")
-    const foreignEvents: Array<{ kind: string; status?: string }> = []
+    const foreignEvents: Array<{ kind: string; status?: string; message?: string }> = []
     const { manager: foreignManager } = makeManager({
       baseEnv: { HOME: realHome, PATH: "/bin" },
       transportConfig: { mcpScope: "managed", geminiDir: "", mcpTransport: "bridge" },
-      onMcpMirrorEvent: (event) => foreignEvents.push(event),
+      onMcpMirrorEvent: (event) => foreignEvents.push({ kind: event.kind, status: event.status, message: event.message }),
     })
     try {
       foreignManager.getStack(stackInfo("alpha", foreignHome))
       expect(readlinkSync(foreignTarget)).toBe(foreignFile)
       expect(foreignEvents.some((e) => e.kind === "cleanup" && e.status === "foreign-symlink")).toBe(true)
+      // No raw home/target paths leak into mirror event messages.
+      for (const event of foreignEvents) {
+        expect(event.message ?? "").not.toContain(foreignFile)
+        expect(event.message ?? "").not.toContain(foreignTarget)
+      }
     } finally {
       await foreignManager.dispose()
     }
@@ -1404,16 +1415,19 @@ describe("ProfileRuntimeManager bridge mirror handling", () => {
     const regularDir = join(mirrorRoot(regularHome), "config")
     mkdirSync(regularDir, { recursive: true })
     writeFileSync(join(regularDir, "mcp_config.json"), "{\"native\":true}", "utf8")
-    const regularEvents: Array<{ kind: string; status?: string }> = []
+    const regularEvents: Array<{ kind: string; status?: string; message?: string }> = []
     const { manager: regularManager } = makeManager({
       baseEnv: { HOME: realHome, PATH: "/bin" },
       transportConfig: { mcpScope: "managed", geminiDir: "", mcpTransport: "bridge" },
-      onMcpMirrorEvent: (event) => regularEvents.push(event),
+      onMcpMirrorEvent: (event) => regularEvents.push({ kind: event.kind, status: event.status, message: event.message }),
     })
     try {
       regularManager.getStack(stackInfo("alpha", regularHome))
       expect(readFileSync(join(regularDir, "mcp_config.json"), "utf8")).toBe("{\"native\":true}")
       expect(regularEvents.some((e) => e.kind === "cleanup" && e.status === "regular-file")).toBe(true)
+      for (const event of regularEvents) {
+        expect(event.message ?? "").not.toContain(regularDir)
+      }
     } finally {
       await regularManager.dispose()
     }
@@ -1439,6 +1453,10 @@ describe("ProfileRuntimeManager bridge mirror handling", () => {
       manager.getStack(stackInfo("alpha", home))
       expect(events.some((e) => e.kind === "custom-root-warning")).toBe(true)
       expect(diagnostics.some((d) => d.level === "warn" && d.message.includes("user-owned or legacy"))).toBe(true)
+      // No raw geminiDir leaks into mirror event messages.
+      for (const event of events) {
+        expect(event.message).not.toContain(explicitDir)
+      }
       // The user file is never modified.
       expect(readFileSync(userMcp, "utf8")).toBe("{}")
     } finally {

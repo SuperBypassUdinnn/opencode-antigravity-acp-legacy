@@ -800,7 +800,7 @@ describe("formatDoctorReport", () => {
     expect(output).toContain("Ignored home mirror entries: config/mcp_config.json")
     expect(output).toContain("Custom root warning:")
     expect(output).toContain("Mirror diagnostic:")
-    expect(output).not.toContain("Mirror reload failure")
+    expect(output).not.toContain("Reload failure")
   })
 })
 

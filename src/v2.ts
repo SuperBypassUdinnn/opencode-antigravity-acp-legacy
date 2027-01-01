@@ -39,7 +39,7 @@ import {
   type LocalToolBridgeServerHandle,
 } from "./plugin/expose/host-server"
 import { detectMcpHostAPI } from "./plugin/expose/mcp-host"
-import { planBridge, type BridgeFailClosedReason, type McpBridgeRuntimeStatus } from "./plugin/expose/bridge-plan"
+import { planBridge, type McpBridgeRuntimeStatus } from "./plugin/expose/bridge-plan"
 import { configureFileSink, createLogger } from "./plugin/logger"
 import { loadConfigState } from "./plugin/config/index"
 import { managedGeminiDir } from "./plugin/config/schema"
@@ -641,6 +641,8 @@ export const AntigravityV2Plugin = Plugin.define({
       // warnings. Message strings only; no secrets or raw home paths.
       onMcpMirrorEvent: (event) => {
         if (bridgeRuntimeStatus === undefined) return
+        // Avoid unbounded duplicate strings across repeated stack creation.
+        if (bridgeRuntimeStatus.mirrorDiagnostics.includes(event.message)) return
         try {
           bridgeRuntimeStatus.mirrorDiagnostics.push(event.message)
         } catch (error) {

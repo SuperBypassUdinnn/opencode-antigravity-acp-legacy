@@ -95,7 +95,19 @@ export function cleanupBridgeMcpMirrorLink(input: {
   }
 
   if (targetStat.isSymbolicLink()) {
-    const currentLink = readlinkSync(target)
+    let currentLink: string
+    try {
+      currentLink = readlinkSync(target)
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err)
+      emitDiagnostic(
+        onDiagnostic,
+        "warn",
+        `Failed to read acp_home_mirror mirror symlink target; leaving it untouched`,
+        { entry, target, error: message },
+      )
+      return { entry, status: "error", target, reason: message }
+    }
     if (symlinkPointsToSource(target, currentLink, source)) {
       try {
         unlinkSync(target)

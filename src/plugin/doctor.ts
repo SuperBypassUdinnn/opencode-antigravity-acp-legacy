@@ -44,7 +44,6 @@ import { usesBuiltinDerivedRoot } from "./profiles/service"
 import {
   DEFAULT_HOME_MIRROR_ENTRIES,
   isMcpConfigMirrorEntry,
-  MCP_CONFIG_MIRROR_ENTRY,
   validateMirrorEntry,
 } from "./profiles/home-mirror"
 

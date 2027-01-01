@@ -499,8 +499,8 @@ export class ProfileRuntimeManager {
               onDiagnostic: this.onDiagnostic,
             })
             const cleanupLevel = cleanup.status === "removed" ? "debug" : "warn"
-            const cleanupMessage = `acp_home_mirror "${entry}" ${cleanup.status} in derived gemini root${cleanup.reason !== undefined ? ` (${cleanup.reason})` : ""}`
-            this.onDiagnostic(cleanupLevel, cleanupMessage, { entry, status: cleanup.status, target: cleanup.target })
+            const cleanupMessage = `acp_home_mirror "${entry}" ${cleanup.status} in derived gemini root`
+            this.onDiagnostic(cleanupLevel, cleanupMessage, { entry, status: cleanup.status, target: cleanup.target, ...(cleanup.reason !== undefined ? { reason: cleanup.reason } : {}) })
             this.emitMcpMirrorEvent({ kind: "cleanup", message: cleanupMessage, entry, status: cleanup.status })
           } else {
             keptEntries.push(entry)
@@ -529,7 +529,7 @@ export class ProfileRuntimeManager {
     // root is not used) are never modified; native MCP configuration there may
     // still load while bridge remains active.
     if (this.transportConfig.mcpTransport === "bridge" && !deriveRoot) {
-      const message = `acp_mcp_transport is "bridge" but the profile gemini root is user-owned or legacy (${geminiDir}); native MCP configuration there may still load while bridge remains active, and user files are never modified`
+      const message = `acp_mcp_transport is "bridge" but the profile gemini root is user-owned or legacy; native MCP configuration there may still load while bridge remains active, and user files are never modified`
       this.onDiagnostic("warn", message, { geminiDir, mcpScope, transport: "bridge" })
       this.emitMcpMirrorEvent({ kind: "custom-root-warning", message })
     }

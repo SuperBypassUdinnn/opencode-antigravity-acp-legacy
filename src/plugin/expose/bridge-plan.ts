@@ -11,7 +11,7 @@
 
 import type { BridgeSurface } from "./mcp-host"
 
-export type BridgeFailClosedReason = "missing_session_tool" | "missing_bridge_credentials" | "bridge_start_failed"
+type BridgeFailClosedReason = "missing_session_tool" | "missing_bridge_credentials" | "bridge_start_failed"
 
 export interface BridgePlanInput {
   transport: "native" | "bridge"

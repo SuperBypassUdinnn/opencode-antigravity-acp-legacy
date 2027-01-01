@@ -1896,7 +1896,7 @@ export function formatDoctorReport(report: DoctorReport, collectedAt?: number): 
     lines.push(`Mirror diagnostic: ${diagnostic}`)
   }
   for (const failure of mcp.reloadFailures) {
-    lines.push(`Mirror reload failure: ${failure}`)
+    lines.push(`Reload failure: ${failure}`)
   }
   lines.push("")
   lines.push("All commands above are copy-only: run them manually. Doctor never repairs state silently.")
