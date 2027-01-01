@@ -1,5 +1,5 @@
 // Purpose: Per-profile ACP runtime management creating one lazy ProfileStack (transport + runtime) per profile with a profile-specific child env and isolated gemini root.
-// Data & Logic Flow: getStack and getStackForModel return the lazy per-profile stack, strip any inherited AGY_CLI_AUTO_COMPACT_OVERRIDE, keep the real HOME with cache paths, and point named profiles at --gemini-dir <profile.home>/.gemini.
+// Data & Logic Flow: getStack and getStackForModel return the lazy per-profile stack, pin AGY_CLI_AUTO_COMPACT_OVERRIDE to 99% so OpenCode manages compaction, keep the real HOME with cache paths, and point named profiles at --gemini-dir <profile.home>/.gemini.
 // Key Components: ProfileRuntimeManager, ProfileStack, ProfileRuntimeManagerOptions, getStack, getStackForModel, createStack
 
 /**
@@ -497,9 +497,11 @@ export class ProfileRuntimeManager {
       blockedVariables: this.blockedVariables,
       isDefaultHome: isDefaultHomeProfile(profile),
     })
-    // OpenCode's own compaction configuration governs solely; strip any
-    // inherited AGY_CLI_AUTO_COMPACT_OVERRIDE and never inject one.
-    delete spawnEnv.AGY_CLI_AUTO_COMPACT_OVERRIDE
+    // OpenCode's own compaction configuration governs solely; pin
+    // AGY_CLI_AUTO_COMPACT_OVERRIDE to 99% instead of inheriting host values
+    // so agy does not auto-compact early (~50%) before OpenCode triggers
+    // compaction.
+    spawnEnv.AGY_CLI_AUTO_COMPACT_OVERRIDE = "99%"
     // Verified per-model windows are stored under per-model keys so concurrent
     // sessions for different models never clobber each other (spec 7.1.1).
     const verifiedWindowStore = createVerifiedWindowStore(this.storage, profile.id)
