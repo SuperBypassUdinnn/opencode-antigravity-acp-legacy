@@ -29,6 +29,7 @@ interface FocusInputRef {
   readonly isDestroyed?: boolean
   readonly value?: string
   focus(): void
+  gotoLineEnd?(): void
 }
 
 export interface InfoViewKeyEvent {
@@ -340,8 +341,14 @@ export function renderPromptView(props: {
   readonly onCancel: () => void
 }) {
   const [value, setValue] = createSignal(props.initialValue ?? "")
+  let hasInput = false
+  let inputRef: FocusInputRef | undefined
   const submit = (raw?: string) => {
-    props.onSubmit(raw ?? value())
+    if (raw !== undefined) {
+      props.onSubmit(raw)
+      return
+    }
+    props.onSubmit(hasInput ? value() : (inputRef?.value ?? value()))
   }
   const handleKey = (key: HandledKeyEvent) => {
     if (hasModifier(key)) return
@@ -362,19 +369,19 @@ export function renderPromptView(props: {
     if (key.defaultPrevented) return
     handleKey(key)
   })
-  let inputRef: FocusInputRef | undefined
   const children = (
     <box flexDirection="column" gap={1}>
       {props.description !== undefined ? (
         <text fg={props.theme?.textMuted} wrapMode="word">{props.description}</text>
       ) : null}
-      <box paddingLeft={1} paddingRight={1} backgroundColor={props.theme?.footerBg}>
+      <box paddingLeft={1} paddingRight={1} height={1} backgroundColor={props.theme?.footerBg}>
         <input
           ref={(r: FocusInputRef) => {
             inputRef = r
             setTimeout(() => {
               if (!inputRef || r.isDestroyed) return
               r.focus()
+              r.gotoLineEnd?.()
             }, 1)
           }}
           width="100%"
@@ -386,9 +393,13 @@ export function renderPromptView(props: {
           textColor={props.theme?.textBase}
           focusedTextColor={props.theme?.textBase}
           cursorColor={props.theme?.textBase}
-          value={value()}
-          onInput={(next) => setValue(next)}
+          value={props.initialValue}
+          onInput={(next) => {
+            hasInput = true
+            setValue(next)
+          }}
           onSubmit={(next) => {
+            hasInput = true
             setValue(next)
             submit(next)
           }}
@@ -489,7 +500,7 @@ export function renderLoginCodeView(props: {
       <text fg={props.theme?.textMuted} wrapMode="word">
         {props.codePrompt ?? "Paste the authorization code below:"}
       </text>
-      <box paddingLeft={1} paddingRight={1} backgroundColor={props.theme?.footerBg}>
+      <box paddingLeft={1} paddingRight={1} height={1} backgroundColor={props.theme?.footerBg}>
         <input
           id="antigravity-login-code"
           ref={(r: FocusInputRef) => {

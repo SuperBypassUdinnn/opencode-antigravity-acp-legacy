@@ -356,12 +356,36 @@ describe("renderPromptView", () => {
     expect(input?.props.focused).toBe(true)
     expect(input?.props.value).toBe("/usr/bin/agy")
     expect(input?.props.placeholder).toBe("agy")
+    expect(input?.props.textColor).toBe(THEME.textBase)
+    expect(input?.props.focusedTextColor).toBe(THEME.textBase)
+    expect(input?.props.cursorColor).toBe(THEME.textBase)
+    expect(input?.props.backgroundColor).toBe(THEME.footerBg)
+
+    vi.useFakeTimers()
+    try {
+      const focusSpy = vi.fn()
+      const gotoLineEndSpy = vi.fn()
+      ;(input?.props.ref as (el: { isDestroyed?: boolean; focus(): void; gotoLineEnd?(): void }) => void)({
+        isDestroyed: false,
+        focus: focusSpy,
+        gotoLineEnd: gotoLineEndSpy,
+      })
+      vi.advanceTimersByTime(10)
+      expect(focusSpy).toHaveBeenCalledTimes(1)
+      expect(gotoLineEndSpy).toHaveBeenCalledTimes(1)
+    } finally {
+      vi.useRealTimers()
+    }
 
     ;(input?.props.onInput as (v: string) => void)("/opt/agy")
     const enterKey = makeKey({ name: "return" })
     ;(input?.props.onKeyDown as KeyHandler)(enterKey)
     expect(onSubmit).toHaveBeenCalledWith("/opt/agy")
     expect(enterKey.preventDefault).toHaveBeenCalledTimes(1)
+
+    ;(input?.props.onInput as (v: string) => void)("")
+    ;(input?.props.onKeyDown as KeyHandler)(makeKey({ name: "return" }))
+    expect(onSubmit).toHaveBeenCalledWith("")
 
     const fallbackEsc = makeKey({ name: "escape" })
     keyboardHandlers[0]!(fallbackEsc)
