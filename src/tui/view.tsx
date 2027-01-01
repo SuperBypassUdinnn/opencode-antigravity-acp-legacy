@@ -3,7 +3,7 @@
 // Key Components: DIALOG_CARD_INSET, DialogCardTheme, DialogFooterActionItem, InfoViewKeyEvent, resolveInfoKeyAction, resolveConfirmKeyAction, resolveLoginCodeKeyAction, resolveAlertKeyAction, renderWideContent, renderInfoView, renderAlertView, renderConfirmView, renderPromptView, renderLoginCodeView, renderProfileBadge
 /** @jsxImportSource @opentui/solid */
 
-import { createSignal } from "solid-js"
+import { createSignal, getOwner, onCleanup } from "solid-js"
 import { useKeyboard, type JSX } from "@opentui/solid"
 import type { Plugin } from "@opencode/plugin/tui"
 
@@ -20,9 +20,15 @@ export interface DialogCardTheme {
 }
 
 export interface DialogFooterActionItem {
-  readonly title: string
+  readonly title: string | (() => string)
   readonly key: string
   readonly onTrigger?: () => void
+}
+
+interface FocusInputRef {
+  readonly isDestroyed?: boolean
+  readonly value?: string
+  focus(): void
 }
 
 export interface InfoViewKeyEvent {
@@ -109,6 +115,13 @@ export function resolveAlertKeyAction(
   return resolveInfoKeyAction(key, extraBindings)
 }
 
+// tsconfig.json uses jsx: "react-jsx" (no babel-preset-solid), so passing a
+// signal accessor directly lets @opentui/solid's insert() bind it inside
+// createRenderEffect for live terminal updates.
+function reactiveText(value: string | (() => string)): string {
+  return value as unknown as string
+}
+
 function renderFooterActionItem(item: DialogFooterActionItem, theme?: DialogCardTheme) {
   return (
     <box
@@ -118,7 +131,7 @@ function renderFooterActionItem(item: DialogFooterActionItem, theme?: DialogCard
       flexShrink={0}
       onMouseUp={item.onTrigger}
     >
-      <text fg={theme?.textBase}>{item.title}</text>
+      <text fg={theme?.textBase}>{reactiveText(item.title)}</text>
       <text fg={theme?.textMuted}>{" " + item.key}</text>
     </box>
   )
@@ -349,22 +362,41 @@ export function renderPromptView(props: {
     if (key.defaultPrevented) return
     handleKey(key)
   })
-  const children = [
-    ...(props.description !== undefined
-      ? [<text fg={props.theme?.textMuted} wrapMode="word">{props.description}</text>]
-      : []),
-    <input
-      focused={true}
-      placeholder={props.placeholder}
-      value={value()}
-      onInput={(next) => setValue(next)}
-      onSubmit={(next) => {
-        setValue(next)
-        submit(next)
-      }}
-      onKeyDown={handleKey}
-    />,
-  ]
+  let inputRef: FocusInputRef | undefined
+  const children = (
+    <box flexDirection="column" gap={1}>
+      {props.description !== undefined ? (
+        <text fg={props.theme?.textMuted} wrapMode="word">{props.description}</text>
+      ) : null}
+      <box paddingLeft={1} paddingRight={1} backgroundColor={props.theme?.footerBg}>
+        <input
+          ref={(r: FocusInputRef) => {
+            inputRef = r
+            setTimeout(() => {
+              if (!inputRef || r.isDestroyed) return
+              r.focus()
+            }, 1)
+          }}
+          width="100%"
+          focused={true}
+          placeholder={props.placeholder}
+          placeholderColor={props.theme?.textMuted}
+          backgroundColor={props.theme?.footerBg}
+          focusedBackgroundColor={props.theme?.footerBg}
+          textColor={props.theme?.textBase}
+          focusedTextColor={props.theme?.textBase}
+          cursorColor={props.theme?.textBase}
+          value={value()}
+          onInput={(next) => setValue(next)}
+          onSubmit={(next) => {
+            setValue(next)
+            submit(next)
+          }}
+          onKeyDown={handleKey}
+        />
+      </box>
+    </box>
+  )
   return renderDialogCardShell({
     title: props.title,
     theme: props.theme,
@@ -390,16 +422,42 @@ export function renderLoginCodeView(props: {
 }) {
   const [code, setCode] = createSignal("")
   const [copyFeedback, setCopyFeedback] = createSignal<string | undefined>(undefined)
+  const [copyLabel, setCopyLabel] = createSignal<string>("copy url")
+  let copyResetTimer: ReturnType<typeof setTimeout> | undefined
+  let inputRef: FocusInputRef | undefined
+  if (getOwner() !== null) {
+    onCleanup(() => {
+      if (copyResetTimer !== undefined) {
+        clearTimeout(copyResetTimer)
+        copyResetTimer = undefined
+      }
+    })
+  }
   const triggerCopy = () => {
     const copied = props.onCopyUrl()
+    if (copyResetTimer !== undefined) {
+      clearTimeout(copyResetTimer)
+      copyResetTimer = undefined
+    }
     if (copied === true) {
       setCopyFeedback("Copied URL to clipboard.")
+      setCopyLabel("copied!")
+      copyResetTimer = setTimeout(() => {
+        setCopyLabel("copy url")
+        copyResetTimer = undefined
+      }, 2_000)
     } else if (copied === false) {
       setCopyFeedback("Clipboard unavailable; copy the URL manually.")
+      setCopyLabel("copy failed")
+      copyResetTimer = setTimeout(() => {
+        setCopyLabel("copy url")
+        copyResetTimer = undefined
+      }, 2_000)
     }
   }
   const submit = (raw?: string) => {
-    const trimmed = (raw ?? code()).trim()
+    const candidate = raw ?? (code() !== "" ? code() : (inputRef?.value ?? ""))
+    const trimmed = candidate.trim()
     if (trimmed === "") return
     props.onSubmit(trimmed)
   }
@@ -422,35 +480,50 @@ export function renderLoginCodeView(props: {
     if (key.defaultPrevented) return
     handleKey(key)
   })
-  const displayedStatus = () => copyFeedback() ?? props.statusMessage
-  const children = [
-    <text fg={props.theme?.textMuted} wrapMode="word">{props.intro}</text>,
-    <text fg={props.theme?.textBase} wrapMode="char">{props.url}</text>,
-    ...(displayedStatus() !== undefined && displayedStatus() !== ""
-      ? [<text fg={props.theme?.textMuted} wrapMode="word">{displayedStatus()}</text>]
-      : []),
-    <text fg={props.theme?.textMuted} wrapMode="word">
-      {props.codePrompt ?? "Paste the authorization code below:"}
-    </text>,
-    <input
-      id="antigravity-login-code"
-      focused={true}
-      placeholder={props.placeholder ?? "Authorization code"}
-      value={code()}
-      onInput={(next) => setCode(next)}
-      onSubmit={(next) => {
-        setCode(next)
-        submit(next)
-      }}
-      onKeyDown={handleKey}
-    />,
-  ]
+  const displayedStatus = () => copyFeedback() ?? props.statusMessage ?? ""
+  const children = (
+    <box flexDirection="column" gap={1}>
+      <text fg={props.theme?.textMuted} wrapMode="word">{props.intro}</text>
+      <text fg={props.theme?.textBase} wrapMode="char">{props.url}</text>
+      <text fg={props.theme?.textMuted} wrapMode="word">{reactiveText(displayedStatus)}</text>
+      <text fg={props.theme?.textMuted} wrapMode="word">
+        {props.codePrompt ?? "Paste the authorization code below:"}
+      </text>
+      <box paddingLeft={1} paddingRight={1} backgroundColor={props.theme?.footerBg}>
+        <input
+          id="antigravity-login-code"
+          ref={(r: FocusInputRef) => {
+            inputRef = r
+            setTimeout(() => {
+              if (!inputRef || r.isDestroyed) return
+              r.focus()
+            }, 1)
+          }}
+          width="100%"
+          focused={true}
+          placeholder={props.placeholder ?? "Authorization code"}
+          placeholderColor={props.theme?.textMuted}
+          backgroundColor={props.theme?.footerBg}
+          focusedBackgroundColor={props.theme?.footerBg}
+          textColor={props.theme?.textBase}
+          focusedTextColor={props.theme?.textBase}
+          cursorColor={props.theme?.textBase}
+          onInput={(next) => setCode(next)}
+          onSubmit={(next) => {
+            setCode(next)
+            submit(next)
+          }}
+          onKeyDown={handleKey}
+        />
+      </box>
+    </box>
+  )
   return renderDialogCardShell({
     title: props.title,
     theme: props.theme,
     onClose: props.onCancel,
     footerActions: [
-      { title: "copy url", key: props.copyHint ?? "alt+c", onTrigger: triggerCopy },
+      { title: () => copyLabel(), key: props.copyHint ?? "alt+c", onTrigger: triggerCopy },
       { title: "submit", key: "enter", onTrigger: () => submit() },
     ],
     children,

@@ -1044,6 +1044,16 @@ export const AntigravityTuiPlugin = {
             await showQuickAccountPicker(makeDashboardContext())
           },
         },
+        {
+          id: "antigravity.quota",
+          title: "Antigravity quota",
+          group: "Antigravity",
+          palette: true,
+          slash: { name: "ag-quota", aliases: ["antigravity-quota"] },
+          run: async () => {
+            await showQuota(makeDashboardContext())
+          },
+        },
       ],
     }))
   },

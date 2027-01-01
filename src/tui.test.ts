@@ -1250,6 +1250,28 @@ describe("dashboard loop, session resolution (C-17), and slash commands", () => 
     expect(switcher?.palette).toBe(true)
   })
 
+  it("registers /ag-quota with alias /antigravity-quota and opens quota dialog", async () => {
+    const quotaGet = vi.fn().mockResolvedValue({
+      ok: true,
+      accountID: "system",
+      buckets: [],
+      fetchedAt: Date.now(),
+    })
+    const h = host({
+      rpc: {
+        status: vi.fn().mockResolvedValue({ accountCount: 1, defaultAccount: account("system"), login: { signedIn: true, message: "ok" } }),
+        quotaGet,
+      },
+    })
+    const quotaCmd = h.commands.find((c) => c.id === "antigravity.quota")
+    expect(quotaCmd?.slash).toEqual({ name: "ag-quota", aliases: ["antigravity-quota"] })
+    expect(quotaCmd?.title).toBe("Antigravity quota")
+    expect(quotaCmd?.group).toBe("Antigravity")
+    expect(quotaCmd?.palette).toBe(true)
+    await quotaCmd!.run!()
+    expect(quotaGet).toHaveBeenCalledWith({ accountID: "system", force: false })
+  })
+
   it("loops back to the menu after an area completes, exits on cancel, and refetches status", async () => {
     const { ctx, ui, rpc } = makeContext({
       rpc: {

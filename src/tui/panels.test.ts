@@ -975,7 +975,11 @@ function makePanelHarness(overrides: {
         queueMicrotask(() => {
           mockKeyboardHandlers.length = 0
           const node = render()
-          dialogSnapshots.push(JSON.stringify(node))
+          dialogSnapshots.push(
+            JSON.stringify(node, (key, value: unknown) =>
+              key === "children" && typeof value === "function" ? (value as () => unknown)() : value,
+            ),
+          )
           const step = dialogSteps.shift() ?? { kind: "close" }
           const actions = step.kind === "sequence" ? step.actions : [step]
           for (const action of actions) {

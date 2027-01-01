@@ -83,6 +83,7 @@ function assertNoNegativeMargins(root: unknown): void {
 function textOf(node: MockNode): string {
   const children = node.props.children
   if (typeof children === "string") return children
+  if (typeof children === "function") return String((children as () => unknown)())
   if (Array.isArray(children)) return children.filter((c) => typeof c === "string").join("")
   return ""
 }
@@ -395,6 +396,17 @@ describe("renderLoginCodeView", () => {
     const input = collectNodes(node, (n) => n.type === "input")[0]
     expect(input?.props.id).toBe("antigravity-login-code")
     expect(input?.props.focused).toBe(true)
+    expect(input?.props.textColor).toBe(THEME.textBase)
+    expect(input?.props.focusedTextColor).toBe(THEME.textBase)
+    expect(input?.props.cursorColor).toBe(THEME.textBase)
+    expect(input?.props.backgroundColor).toBe(THEME.footerBg)
+    expect(input?.props.value).toBeUndefined()
+
+    const focusSpy = vi.fn()
+    ;(input?.props.ref as (el: { isDestroyed?: boolean; focus(): void }) => void)({
+      isDestroyed: false,
+      focus: focusSpy,
+    })
 
     const inputKeyDown = input?.props.onKeyDown as KeyHandler
     const altC = makeKey({ name: "c", option: true })
@@ -437,5 +449,53 @@ describe("renderLoginCodeView", () => {
     expect(onCopyUrl).toHaveBeenCalledTimes(3)
     ;(footerActions[1]?.props.onMouseUp as () => void)()
     expect(onSubmit).toHaveBeenCalledTimes(2)
+  })
+
+  it("exposes reactive copy feedback label and status when onCopyUrl returns true or false", async () => {
+    vi.useFakeTimers()
+    try {
+      const onCopyUrl = vi.fn().mockReturnValueOnce(true).mockReturnValueOnce(false)
+      const node = renderLoginCodeView({
+        title: "Add account",
+        intro: "Open:",
+        url: "https://example.com/auth",
+        statusMessage: "Initial status.",
+        theme: THEME,
+        onCopyUrl,
+        onSubmit: vi.fn(),
+        onCancel: vi.fn(),
+      }) as unknown as MockNode
+
+      const input = collectNodes(node, (n) => n.type === "input")[0]
+      const focusSpy = vi.fn()
+      ;(input?.props.ref as (el: { isDestroyed?: boolean; focus(): void }) => void)({
+        isDestroyed: false,
+        focus: focusSpy,
+      })
+      vi.advanceTimersByTime(10)
+      expect(focusSpy).toHaveBeenCalledTimes(1)
+
+      const [, footerBox] = node.props.children as MockNode[]
+      const footerActions = collectNodes(footerBox?.props.children, (n) => n.type === "box")
+      const copyTitle = () => {
+        const textNode = collectNodes(footerActions[0], (n) => n.type === "text")[0]
+        return textNode ? textOf(textNode) : ""
+      }
+      const statusTexts = collectNodes(node, (n) => n.type === "text")
+      const statusNode = statusTexts.find((t) => textOf(t) === "Initial status.")
+      expect(statusNode).toBeDefined()
+      expect(copyTitle()).toBe("copy url")
+      ;(footerActions[0]?.props.onMouseUp as () => void)()
+      expect(copyTitle()).toBe("copied!")
+      expect(statusNode ? textOf(statusNode) : "").toBe("Copied URL to clipboard.")
+      vi.advanceTimersByTime(2_000)
+      expect(copyTitle()).toBe("copy url")
+
+      ;(footerActions[0]?.props.onMouseUp as () => void)()
+      expect(copyTitle()).toBe("copy failed")
+      expect(statusNode ? textOf(statusNode) : "").toBe("Clipboard unavailable; copy the URL manually.")
+    } finally {
+      vi.useRealTimers()
+    }
   })
 })
