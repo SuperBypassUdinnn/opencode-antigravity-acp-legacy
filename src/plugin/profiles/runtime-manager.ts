@@ -38,6 +38,7 @@ import {
   resolveSubagentGeminiRoot,
   subagentReporterPaths,
 } from "../acp/host/subagent-reporter-provision"
+import { EXTERNAL_POLICY_RULES_FILENAME } from "../policy-enforcer/contract"
 import { PolicyEnforcerController } from "../policy-enforcer/controller"
 import { provisionPolicyEnforcer } from "../policy-enforcer/provision"
 import { resolvePluginPaths } from "../paths"
@@ -117,6 +118,7 @@ export interface ProfileRuntimeManagerOptions {
     shellAllowlist?: readonly string[]
     subagentBridged?: boolean
     shellBridged?: boolean
+    externalRulesPath?: string
   }
 }
 
@@ -195,6 +197,9 @@ export class ProfileRuntimeManager {
             shellBridged: policyEnforcer.shellBridged === true,
             allowlist: policyEnforcer.allowlist ?? [],
             shellAllowlist: policyEnforcer.shellAllowlist ?? [],
+            externalRulesPath:
+              policyEnforcer.externalRulesPath ??
+              join(resolvePluginPaths(this.baseEnv).stateDir, "policy-enforcer", EXTERNAL_POLICY_RULES_FILENAME),
             onDiagnostic: this.onDiagnostic,
           })
         : undefined

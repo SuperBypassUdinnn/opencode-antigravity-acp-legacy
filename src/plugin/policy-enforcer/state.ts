@@ -60,6 +60,7 @@ export function createPolicyEnforcerState(input: {
   guardEnabled: boolean
   shellBridged?: boolean
   shellGuardEnabled?: boolean
+  externalRulesPath?: string
   conversations?: Readonly<Record<string, PolicyConversationState>>
 }): PolicyEnforcerState {
   return {
@@ -69,6 +70,7 @@ export function createPolicyEnforcerState(input: {
     guardEnabled: input.guardEnabled,
     shellBridged: input.shellBridged,
     shellGuardEnabled: input.shellGuardEnabled,
+    ...(input.externalRulesPath !== undefined ? { externalRulesPath: input.externalRulesPath } : {}),
     conversations: input.conversations ?? {},
   }
 }

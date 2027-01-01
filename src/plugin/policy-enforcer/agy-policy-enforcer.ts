@@ -3,10 +3,16 @@
 // Key Components: main.
 
 import { readFileSync } from "node:fs"
+import { homedir } from "node:os"
 import {
+  areExternalPolicyRules,
   arePolicyEnforcerState,
   evaluatePreToolUse,
+  FILE_WRITE_TOOL_NAMES,
   isPlainRecord,
+  normalizeClaimRegistry,
+  type ClaimRegistrySnapshot,
+  type ExternalPolicyRules,
   type PolicyEnforcerState,
 } from "./contract"
 import {
@@ -17,6 +23,74 @@ import {
 interface ParsedPayload {
   readonly toolName: string | undefined
   readonly conversationId: string | undefined
+  readonly toolInput: unknown
+  readonly cwd: string | undefined
+}
+
+function readExternalRules(path: string, logPath: string): ExternalPolicyRules | undefined {
+  let raw: string
+  try {
+    raw = readFileSync(path, "utf8")
+  } catch (error) {
+    const code = (error as { code?: unknown } | null)?.code
+    if (code === "ENOENT") return undefined
+    appendPolicyEnforcerLog(logPath, {
+      event: "external-rules-unreadable",
+      error: error instanceof Error ? error.message : String(error),
+    })
+    return undefined
+  }
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(raw)
+  } catch (error) {
+    appendPolicyEnforcerLog(logPath, {
+      event: "external-rules-corrupt",
+      error: error instanceof Error ? error.message : String(error),
+    })
+    return undefined
+  }
+  if (!areExternalPolicyRules(parsed)) {
+    appendPolicyEnforcerLog(logPath, {
+      event: "external-rules-invalid",
+      error: "external policy rules failed structural validation",
+    })
+    return undefined
+  }
+  return parsed
+}
+
+function readClaimRegistry(path: string, logPath: string): ClaimRegistrySnapshot | undefined {
+  let raw: string
+  try {
+    raw = readFileSync(path, "utf8")
+  } catch (error) {
+    const code = (error as { code?: unknown } | null)?.code
+    if (code === "ENOENT") return undefined
+    appendPolicyEnforcerLog(logPath, {
+      event: "claim-registry-unreadable",
+      error: error instanceof Error ? error.message : String(error),
+    })
+    return undefined
+  }
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(raw)
+  } catch (error) {
+    appendPolicyEnforcerLog(logPath, {
+      event: "claim-registry-corrupt",
+      error: error instanceof Error ? error.message : String(error),
+    })
+    return undefined
+  }
+  const normalized = normalizeClaimRegistry(parsed)
+  if (normalized === undefined) {
+    appendPolicyEnforcerLog(logPath, {
+      event: "claim-registry-invalid",
+      error: "claim registry failed structural validation",
+    })
+  }
+  return normalized
 }
 
 function failOpen(logPath: string, entry: {
@@ -46,7 +120,14 @@ function parsePayload(stdin: string): ParsedPayload | undefined {
     typeof parsed.conversationId === "string" && parsed.conversationId.length > 0
       ? parsed.conversationId
       : undefined
-  return { toolName, conversationId }
+  const toolInput = toolCall?.input ?? toolCall?.args ?? parsed.input
+  const cwd =
+    typeof parsed.cwd === "string" && parsed.cwd.length > 0
+      ? parsed.cwd
+      : typeof toolCall?.cwd === "string" && toolCall.cwd.length > 0
+        ? toolCall.cwd
+        : undefined
+  return { toolName, conversationId, toolInput, cwd }
 }
 
 export function main(argv: string[], stdin: string): { stdout: string; exitCode: number } {
@@ -88,10 +169,25 @@ export function main(argv: string[], stdin: string): { stdout: string; exitCode:
     })
   }
   try {
+    const externalRules =
+      state.externalRulesPath !== undefined
+        ? readExternalRules(state.externalRulesPath, logPath)
+        : undefined
+    const claimRegistry =
+      externalRules?.claimRegistryPath !== undefined &&
+      payload.toolName !== undefined &&
+      FILE_WRITE_TOOL_NAMES.has(payload.toolName)
+        ? readClaimRegistry(externalRules.claimRegistryPath, logPath)
+        : undefined
     const decision = evaluatePreToolUse({
       state,
       toolName: payload.toolName,
       conversationId: payload.conversationId,
+      toolInput: payload.toolInput,
+      homeDir: homedir(),
+      cwd: payload.cwd,
+      externalRules,
+      claimRegistry,
     })
     if (decision === undefined) return { stdout: "{}", exitCode: 0 }
     return { stdout: JSON.stringify(decision), exitCode: 0 }

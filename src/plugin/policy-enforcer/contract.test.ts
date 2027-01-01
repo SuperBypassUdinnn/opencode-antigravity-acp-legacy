@@ -4,8 +4,12 @@
 
 import { describe, expect, it } from "vitest"
 import {
+  areExternalPolicyRules,
   arePolicyEnforcerState,
   evaluatePreToolUse,
+  externalPolicySessionShort,
+  normalizeClaimRegistry,
+  type ExternalPolicyRules,
   type PolicyEnforcerState,
 } from "./contract"
 
@@ -247,6 +251,193 @@ describe("arePolicyEnforcerState", () => {
     ).toBe(false)
   })
 
+  it("validates externalRulesPath, external rules, claim registry, and session short id", () => {
+    expect(arePolicyEnforcerState(modeAState({ externalRulesPath: "/state/external-rules.json" }))).toBe(true)
+    expect(arePolicyEnforcerState({ ...modeAState(), externalRulesPath: 123 })).toBe(false)
+    expect(areExternalPolicyRules({ protectedRoots: ["/repo"], claimRegistryPath: "/r.json", claimTtlMs: 60_000, sessionRoots: { c: "r" } })).toBe(true)
+    expect(areExternalPolicyRules({ protectedRoots: [123] })).toBe(false)
+    expect(areExternalPolicyRules({ claimTtlMs: 0 })).toBe(false)
+    expect(areExternalPolicyRules({ sessionRoots: { c: 1 } })).toBe(false)
+    expect(normalizeClaimRegistry({ claims: { "/a": [{ s: "ses_1", t: 10, r: "ses_r" }, { bad: true }] } })).toEqual({
+      version: 1,
+      claims: { "/a": [{ s: "ses_1", t: 10, r: "ses_r" }] },
+    })
+    expect(externalPolicySessionShort("ses_d98a957c5ffeiX292WWn5oWdKp")).toBe("d98a957c")
+  })
+})
+
+describe("evaluatePreToolUse external protected-root and claim guards", () => {
+  const homeDir = "/home/tester"
+  const repo = "/home/tester/.config/opencode"
+  const rules: ExternalPolicyRules = {
+    protectedRoots: ["~/.config/opencode", "/home/tester/.scripts"],
+    claimRegistryPath: "/state/registry.json",
+    claimTtlMs: 60_000,
+    sessionRoots: {
+      ses_child_a: "ses_root1234",
+      ses_child_b: "ses_root1234",
+    },
+  }
+  const baseState = modeAState({
+    subagentBridged: false,
+    shellBridged: false,
+    shellGuardEnabled: false,
+    conversations: {
+      "conv-1": { openCodeSessionID: "ses_root1234", allowNativeRunCommand: true },
+      "conv-sibling": { openCodeSessionID: "ses_child_b", allowNativeRunCommand: true },
+      "conv-other": { openCodeSessionID: "ses_other999", allowNativeRunCommand: true },
+    },
+  })
+
+  it("denies file writes/edits to a protected main tree with worktree remediation", () => {
+    for (const toolName of ["write_file", "edit_file", "replace_file_content", "write_to_file"]) {
+      const decision = evaluatePreToolUse({
+        state: baseState,
+        toolName,
+        conversationId: "conv-1",
+        toolInput: { Path: "~/.config/opencode/AGENTS.md" },
+        homeDir,
+        externalRules: rules,
+      })
+      expect(decision).toMatchObject({ decision: "deny" })
+      if (decision !== undefined && "reason" in decision) {
+        expect(decision.reason).toContain(`${repo}/.worktrees/root1234/AGENTS.md`)
+        expect(decision.reason).toContain("edit/write")
+      }
+    }
+  })
+
+  it("resolves relative paths against cwd and fails open for unmapped conversations", () => {
+    expect(
+      evaluatePreToolUse({
+        state: baseState,
+        toolName: "edit_file",
+        conversationId: "conv-1",
+        toolInput: { path: "AGENTS.md" },
+        homeDir,
+        cwd: repo,
+        externalRules: rules,
+      }),
+    ).toMatchObject({ decision: "deny" })
+
+    expect(
+      evaluatePreToolUse({
+        state: baseState,
+        toolName: "edit_file",
+        conversationId: "conv-unmapped",
+        toolInput: { Path: `${repo}/AGENTS.md` },
+        homeDir,
+        externalRules: rules,
+      }),
+    ).toBeUndefined()
+  })
+
+  it("allows edits inside .worktrees/ when unclaimed and blocks foreign live claims everywhere", () => {
+    const ownWtFile = `${repo}/.worktrees/root1234/AGENTS.md`
+    const otherWtFile = `${repo}/.worktrees/other999/AGENTS.md`
+    const registry = {
+      version: 1 as const,
+      claims: {
+        [otherWtFile]: [{ s: "ses_child_a", t: 1_000, r: "ses_root1234" }],
+        [ownWtFile]: [{ s: "ses_other999", t: 1_000 }],
+      },
+    }
+
+    // Sibling of ses_child_a shares ses_root1234 -> allowed.
+    expect(
+      evaluatePreToolUse({
+        state: baseState,
+        toolName: "edit_file",
+        conversationId: "conv-sibling",
+        toolInput: { Path: otherWtFile },
+        homeDir,
+        externalRules: rules,
+        claimRegistry: registry,
+        nowMs: 2_000,
+      }),
+    ).toBeUndefined()
+
+    // Foreign session editing claimed file in worktree -> denied.
+    const denied = evaluatePreToolUse({
+      state: baseState,
+      toolName: "edit_file",
+      conversationId: "conv-other",
+      toolInput: { Path: otherWtFile },
+      homeDir,
+      externalRules: rules,
+      claimRegistry: registry,
+      nowMs: 2_000,
+    })
+    expect(denied).toMatchObject({ decision: "deny" })
+    if (denied !== undefined && "reason" in denied) {
+      expect(denied.reason).toContain("ses_child_a")
+    }
+
+    // Expired claim -> allowed.
+    expect(
+      evaluatePreToolUse({
+        state: baseState,
+        toolName: "edit_file",
+        conversationId: "conv-1",
+        toolInput: { Path: ownWtFile },
+        homeDir,
+        externalRules: rules,
+        claimRegistry: registry,
+        nowMs: 100_000,
+      }),
+    ).toBeUndefined()
+  })
+
+  it("blocks shell writes to protected main trees regardless of Mode A shell guard, while allowing reads and git commands", () => {
+    const blocked = evaluatePreToolUse({
+      state: baseState,
+      toolName: "run_command",
+      conversationId: "conv-1",
+      toolInput: { CommandLine: "echo hi >> ~/.scripts/ghx" },
+      homeDir,
+      externalRules: rules,
+    })
+    expect(blocked).toMatchObject({ decision: "deny" })
+    if (blocked !== undefined && "reason" in blocked) {
+      expect(blocked.reason).toContain("/home/tester/.scripts/.worktrees/root1234")
+    }
+
+    expect(
+      evaluatePreToolUse({
+        state: baseState,
+        toolName: "run_command",
+        conversationId: "conv-1",
+        toolInput: { CommandLine: "sed -i 's/a/b/' /home/tester/.config/opencode/AGENTS.md" },
+        homeDir,
+        externalRules: rules,
+      }),
+    ).toMatchObject({ decision: "deny" })
+
+    // Allowed: worktree path, read-only git, and /dev/null redirects.
+    expect(
+      evaluatePreToolUse({
+        state: baseState,
+        toolName: "run_command",
+        conversationId: "conv-1",
+        toolInput: { CommandLine: `echo hi > ${repo}/.worktrees/root1234/note.md` },
+        homeDir,
+        externalRules: rules,
+      }),
+    ).toBeUndefined()
+    expect(
+      evaluatePreToolUse({
+        state: baseState,
+        toolName: "run_command",
+        conversationId: "conv-1",
+        toolInput: { CommandLine: "git -C ~/.config/opencode status 2>/dev/null" },
+        homeDir,
+        externalRules: rules,
+      }),
+    ).toBeUndefined()
+  })
+})
+
+describe("arePolicyEnforcerState (continued)", () => {
   it("accepts pre-Batch-B state without the new shell fields and extended state with them", () => {
     // Pre-Batch-B v: 1 state omits shellBridged/shellGuardEnabled/allowNativeRunCommand (all optional).
     expect(
