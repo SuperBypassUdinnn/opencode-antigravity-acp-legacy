@@ -682,6 +682,7 @@ export const AntigravityV2Plugin = Plugin.define({
           throw new Error("ACP: bridge exposed tool refresh unavailable; deferring catalog signature")
         }
         const selectedServers = await mcpSelection.names()
+        const selectedSet = new Set(selectedServers)
         let resources: McpHostResource[] = []
         let templates: McpHostResourceTemplate[] = []
         let prompts: McpHostPrompt[] = []
@@ -689,6 +690,7 @@ export const AntigravityV2Plugin = Plugin.define({
           try {
             const resourceData = await mcpHostDetection.api.resources({ sessionID: lastObservedSessionID })
             resources = resourceData.resources ?? []
+            templates = resourceData.templates ?? []
           } catch (error) {
             onDiagnostic("debug", "ACP: bridge catalog signature: host resources metadata unavailable", {
               error: error instanceof Error ? error.name : String(error),
@@ -706,10 +708,15 @@ export const AntigravityV2Plugin = Plugin.define({
         return computeBridgeCatalogSignature({
           servers: selectedServers,
           toolIds: ids,
-          resources,
-          templates,
-          prompts,
+          resources: resources.filter((r) => selectedSet.has(r.server)),
+          templates: templates.filter((t) => selectedSet.has(t.server)),
+          prompts: prompts.filter((p) => selectedSet.has(p.server)),
         })
+      }
+
+      const recordReloadFailure = (message: string): void => {
+        if (bridgeRuntimeStatus.reloadFailures?.includes(message)) return
+        bridgeRuntimeStatus.reloadFailures?.push(message)
       }
 
       const onChanged = async (signature: string): Promise<void> => {
@@ -717,13 +724,12 @@ export const AntigravityV2Plugin = Plugin.define({
         onDiagnostic("debug", "ACP: bridge catalog signature changed; refreshing agy MCP descriptors", {
           serverCount: selectedServers.length,
         })
-        try {
-          await activeManager.refreshMcpCatalog()
-        } catch (error) {
-          const message = "bridge MCP catalog refresh failed"
-          bridgeRuntimeStatus.reloadFailures?.push(message)
-          onDiagnostic("warn", `ACP: ${message}`, {
-            error: error instanceof Error ? error.name : String(error),
+        const result = activeManager.refreshMcpCatalog()
+        if (result.failed > 0) {
+          recordReloadFailure(`bridge MCP catalog refresh failed on ${result.failed} stack(s)`)
+          onDiagnostic("warn", "ACP: bridge MCP catalog refresh partially failed", {
+            refreshed: result.refreshed,
+            failed: result.failed,
           })
         }
       }
@@ -733,14 +739,19 @@ export const AntigravityV2Plugin = Plugin.define({
         onChanged,
         onDiagnostic,
         onReloadFailure: (message: string): void => {
-          bridgeRuntimeStatus.reloadFailures?.push(message)
+          recordReloadFailure(message)
         },
       })
     }
     // Task 8: observe tool transforms in bridge mode and trigger a catalog
     // refresh check. The callback never mutates tools; it only asks the
     // refresher to recompute the catalog signature on the next debounce tick.
-    if (isBridgeMode && refresher !== undefined && typeof ctx.tool.transform === "function") {
+    if (
+      isBridgeMode &&
+      refresher !== undefined &&
+      ctx.tool !== undefined &&
+      typeof ctx.tool.transform === "function"
+    ) {
       try {
         const reg = await ctx.tool.transform(() => {
           try {
@@ -1174,7 +1185,7 @@ export const AntigravityV2Plugin = Plugin.define({
         const eventType = (event as { type?: unknown }).type
         if (eventType === "mcp.resources.changed" || eventType === "mcp.prompts.changed") {
           if (isBridgeMode) {
-            refresher?.trigger(eventType as string)
+            refresher?.trigger(eventType)
           }
           continue
         }

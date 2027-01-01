@@ -24,6 +24,10 @@ function sortKey(...parts: unknown[]): string {
   return parts.map(norm).join("\u0000")
 }
 
+function codeUnitCompare(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0
+}
+
 function promptArgumentsKey(argumentsList: readonly { name: string; description?: string; required?: boolean }[] | undefined): string {
   if (argumentsList === undefined) return EMPTY
   return argumentsList
@@ -34,25 +38,30 @@ function promptArgumentsKey(argumentsList: readonly { name: string; description?
 export function computeBridgeCatalogSignature(input: BridgeCatalogSignatureInput): string {
   const resources = [...input.resources].sort(
     (a, b) =>
-      sortKey(a.server, a.uri, a.name, a.description, a.mimeType).localeCompare(
+      codeUnitCompare(
+        sortKey(a.server, a.uri, a.name, a.description, a.mimeType),
         sortKey(b.server, b.uri, b.name, b.description, b.mimeType),
       ),
   )
   const templates = [...input.templates].sort(
     (a, b) =>
-      sortKey(a.server, a.uriTemplate, a.name, a.description, a.mimeType).localeCompare(
+      codeUnitCompare(
+        sortKey(a.server, a.uriTemplate, a.name, a.description, a.mimeType),
         sortKey(b.server, b.uriTemplate, b.name, b.description, b.mimeType),
       ),
   )
   const prompts = [...input.prompts].sort(
     (a, b) =>
-      sortKey(
-        a.server,
-        a.name,
-        a.title,
-        a.description,
-        promptArgumentsKey(a.arguments),
-      ).localeCompare(sortKey(b.server, b.name, b.title, b.description, promptArgumentsKey(b.arguments))),
+      codeUnitCompare(
+        sortKey(
+          a.server,
+          a.name,
+          a.title,
+          a.description,
+          promptArgumentsKey(a.arguments),
+        ),
+        sortKey(b.server, b.name, b.title, b.description, promptArgumentsKey(b.arguments)),
+      ),
   )
 
   const payload = {

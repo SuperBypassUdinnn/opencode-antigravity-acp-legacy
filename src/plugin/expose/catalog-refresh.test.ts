@@ -282,6 +282,45 @@ describe("createMcpCatalogRefreshController", () => {
     expect(h.diagnostics).toHaveLength(0)
   })
 
+  it("dispose during in-flight onChanged does not schedule a follow-up timer", async () => {
+    const onChangedCalls: string[] = []
+    let resolveFirst!: (value: string | undefined) => void
+    let resolveSecond!: (value: string | undefined) => void
+    const first = new Promise<string | undefined>((resolve) => {
+      resolveFirst = resolve
+    })
+    const second = new Promise<string | undefined>((resolve) => {
+      resolveSecond = resolve
+    })
+    let computeCall = 0
+    const h = makeHarness({
+      computeSignature: async () => {
+        computeCall += 1
+        return computeCall === 1 ? first : second
+      },
+      onChanged: async (signature: string) => {
+        onChangedCalls.push(signature)
+        // Slow onChanged so dispose() lands while it is in flight.
+        await h.tick()
+      },
+    })
+    h.controller.trigger("a")
+    h.fire(0)
+    resolveFirst("sig-1")
+    await h.tick() // first compute -> "sig-1" baseline (no onChanged)
+    expect(h.controller.baselineSignature()).toBe("sig-1")
+    // Second compute -> "sig-2" triggers onChanged (suspended in-flight).
+    h.controller.trigger("b")
+    h.fire(0)
+    resolveSecond("sig-2")
+    await h.tick()
+    expect(onChangedCalls).toEqual(["sig-2"])
+    // Dispose while onChanged is in flight.
+    h.controller.dispose()
+    await h.tick() // onChanged resumes; runCompute sees disposed=true -> no schedule
+    expect(h.scheduled).toHaveLength(0)
+  })
+
   it("triggers after dispose are no-ops", () => {
     const h = makeHarness()
     h.controller.dispose()

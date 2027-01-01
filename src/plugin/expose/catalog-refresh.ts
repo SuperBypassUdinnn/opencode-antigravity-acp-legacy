@@ -94,7 +94,7 @@ export function createMcpCatalogRefreshController(
       return
     }
     await handleSignature(signature)
-    if (pendingFollowUp) {
+    if (!disposed && pendingFollowUp) {
       pendingFollowUp = false
       schedule(runComputeTimer)
     }
