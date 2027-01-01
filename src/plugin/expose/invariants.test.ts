@@ -58,6 +58,15 @@ describe("I3: registry defaults for tool exposure keys", () => {
   })
 })
 
+describe("MCP bridge rollout invariant", () => {
+  it("acp_mcp_transport defaults to native so bridge stays opt-in", () => {
+    const def = settingDefinition("acp_mcp_transport")
+    expect(def).toBeDefined()
+    expect(def?.defaultValue).toBe("native")
+    expect(DEFAULT_CONFIG.acp_mcp_transport).toBe("native")
+  })
+})
+
 describe("I4: permission gateway is the only permission mechanism", () => {
   it("runtime.ts handles session/request_permission through the permission gateway", () => {
     expect(runtimeText).toContain("session/request_permission")

@@ -1,5 +1,5 @@
 // Purpose: Unit tests for the v3 setting registry covering key count/coverage, defaults, accounts/UUIDv4 validation, compaction/thought-level validation, classification metadata, and docs/schema parity.
-// Data & Logic Flow: Vitest suites assert SETTINGS has exactly 36 unique verified keys, DEFAULT_CONFIG matches defaults, AntigravityConfigSchema validates/invalidates inputs per key, ACCOUNT_ID_REGEX/isValidAccountId accept UUIDv4 and legacy slugs while rejecting invalid ids, and docs/SETTINGS.md plus assets/antigravity.schema.json contain every registry key and no obsolete key.
+// Data & Logic Flow: Vitest suites assert SETTINGS has exactly 37 unique verified keys, DEFAULT_CONFIG matches defaults, AntigravityConfigSchema validates/invalidates inputs per key, ACCOUNT_ID_REGEX/isValidAccountId accept UUIDv4 and legacy slugs while rejecting invalid ids, and docs/SETTINGS.md plus assets/antigravity.schema.json contain every registry key and no obsolete key.
 // Key Components: SETTINGS, DEFAULT_CONFIG, AntigravityConfigSchema, settingDefinition, ACCOUNT_ID_REGEX, isValidAccountId
 
 import { readFileSync } from "node:fs";
@@ -28,6 +28,7 @@ const REGISTRY_KEYS = [
   "acp_permission_fallback",
   "acp_auto_approve",
   "acp_mcp_scope",
+  "acp_mcp_transport",
   "acp_gemini_dir",
   "acp_home_mirror",
   "acp_mcp_include",
@@ -111,9 +112,9 @@ const schemaPath = new URL("../../../assets/antigravity.schema.json", import.met
 const docsPath = new URL("../../../docs/SETTINGS.md", import.meta.url);
 
 describe("setting registry key count and coverage", () => {
-  it("has exactly 36 verified v3 keys with unique names", () => {
-    expect(SETTINGS).toHaveLength(36);
-    expect(new Set(SETTINGS.map((def) => def.key)).size).toBe(36);
+  it("has exactly 37 verified v3 keys with unique names", () => {
+    expect(SETTINGS).toHaveLength(37);
+    expect(new Set(SETTINGS.map((def) => def.key)).size).toBe(37);
     for (const def of SETTINGS) {
       expect(def.status).toBe("verified");
     }
@@ -151,6 +152,7 @@ describe("setting defaults", () => {
     expect(DEFAULT_CONFIG.acp_permission_fallback).toBe("deny");
     expect(DEFAULT_CONFIG.acp_auto_approve).toBe(false);
     expect(DEFAULT_CONFIG.acp_mcp_scope).toBe("managed");
+    expect(DEFAULT_CONFIG.acp_mcp_transport).toBe("native");
     expect(DEFAULT_CONFIG.acp_gemini_dir).toBe("");
     expect(DEFAULT_CONFIG.acp_home_mirror).toEqual(["config/skills.json", "config/mcp_config.json"]);
     expect(DEFAULT_CONFIG.acp_mcp_include).toEqual([]);
@@ -463,6 +465,30 @@ describe("footer display settings", () => {
         if (other !== key) expect(parsed[other]).toBe(true);
       }
     }
+  });
+});
+
+describe("acp_mcp_transport", () => {
+  it("defaults to native and exposes spawn-time metadata", () => {
+    const parsed = AntigravityConfigSchema.parse({});
+    expect(parsed.acp_mcp_transport).toBe("native");
+    expect(DEFAULT_CONFIG.acp_mcp_transport).toBe("native");
+    expect(settingDefinition("acp_mcp_transport")).toMatchObject({
+      defaultValue: "native",
+      channel: "acp-config",
+      applies: "spawn",
+      status: "verified",
+      since: "1.6.5",
+      scope: "both",
+    });
+    expect(settingDefinition("acp_mcp_transport")?.risk).toBeUndefined();
+  });
+
+  it("accepts native and bridge and rejects other values", () => {
+    for (const transport of ["native", "bridge"]) {
+      expect(AntigravityConfigSchema.parse({ acp_mcp_transport: transport }).acp_mcp_transport).toBe(transport);
+    }
+    expect(() => AntigravityConfigSchema.parse({ acp_mcp_transport: "other" })).toThrow();
   });
 });
 
