@@ -47,6 +47,7 @@ import {
   quotaRows,
   showAccounts,
   showAddAccount,
+  showDashboard,
   showDoctor,
   showQuickAccountPicker,
   showQuota,
@@ -2715,5 +2716,50 @@ describe("restored regression suites (panels)", () => {
     expect(dialogSnapshots[2]).toContain("Doctor (1/3)")
     expect(dialogSnapshots[3]).toContain("v2-artifact-1")
     expect(dialogSnapshots[3]).toContain(new Date(now + 5_000).toISOString())
+  })
+
+  it("right-aligns account footer actions and preserves highlight within nested loops only", async () => {
+    const first = makeAccount("alpha", { currentDefault: true })
+    const second = makeAccount("beta")
+    const { ctx, ui } = makePanelHarness({
+      rpc: {
+        status: vi.fn().mockResolvedValue({
+          accountCount: 2,
+          defaultAccount: first,
+          login: { signedIn: true, message: "signed in" },
+        }),
+        accounts: vi.fn().mockResolvedValue({ accounts: [first, second] }),
+      },
+    })
+
+    // Enter Dashboard -> Accounts -> select second account -> back to Accounts
+    // (keeps "beta") -> back to Dashboard (keeps "accounts") -> re-enter
+    // Accounts (resets to undefined / first item) -> exit both.
+    ui.dialog.select
+      .mockResolvedValueOnce("accounts")
+      .mockResolvedValueOnce("beta")
+      .mockResolvedValueOnce("back")
+      .mockResolvedValueOnce(undefined)
+      .mockResolvedValueOnce("accounts")
+      .mockResolvedValueOnce(undefined)
+      .mockResolvedValueOnce(undefined)
+
+    await showDashboard(ctx)
+
+    const firstAccountsCall = ui.dialog.select.mock.calls[1]?.[0] as {
+      current?: string
+      actions?: Array<{ title: string; side?: string }>
+    }
+    expect(firstAccountsCall.current).toBeUndefined()
+    expect(firstAccountsCall.actions?.every((action) => action.side === "right")).toBe(true)
+
+    const returningAccountsCall = ui.dialog.select.mock.calls[3]?.[0] as { current?: string }
+    expect(returningAccountsCall.current).toBe("beta")
+
+    const returningDashboardCall = ui.dialog.select.mock.calls[4]?.[0] as { current?: string }
+    expect(returningDashboardCall.current).toBe("accounts")
+
+    const reenteredAccountsCall = ui.dialog.select.mock.calls[5]?.[0] as { current?: string }
+    expect(reenteredAccountsCall.current).toBeUndefined()
   })
 })
