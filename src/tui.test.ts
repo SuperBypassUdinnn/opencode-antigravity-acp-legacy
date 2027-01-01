@@ -1818,6 +1818,107 @@ describe("renderProfileBadge click targets, quota dedupe, live settings, and non
     })
   })
 
+  it("hides stale home/default badge on a bound session route until session status resolves", async () => {
+    let resolveSessionStatus!: (value: unknown) => void
+    const status = vi.fn().mockImplementation((input: { sessionID?: string }) => {
+      if (input.sessionID === undefined) {
+        return Promise.resolve({
+          accountCount: 2,
+          defaultAccount: account(UUID_A, { currentDefault: true }),
+          login: { signedIn: true, message: "ok", accountEmail: "default@example.com" },
+        })
+      }
+      return new Promise((resolve) => {
+        resolveSessionStatus = resolve
+      })
+    })
+    const h = host({
+      route: { type: "home" },
+      width: 120,
+      rpc: { status },
+    })
+    const homeClaim = h.ui.slot.mock.calls.find((call): call is [Extract<SlotClaim, { append: "home.footer.status" }>] => call[0].append === "home.footer.status")?.[0]
+    const promptClaim = h.ui.slot.mock.calls.find((call): call is [Extract<SlotClaim, { append: "prompt.footer.status" }>] => call[0].append === "prompt.footer.status")?.[0]
+
+    await createRoot(async (dispose) => {
+      await vi.waitFor(() => {
+        expect(renderedText(homeClaim!.render({}))).toBe("ag: default@example.com")
+      })
+
+      h.ui.router.current.mockReturnValue({ type: "session", sessionID: "sess-bound" })
+      expect(promptClaim!.render({ sessionID: "sess-bound", mode: "normal", showDetails: false })).toBeFalsy()
+      await vi.waitFor(() => {
+        expect(status).toHaveBeenCalledWith({ sessionID: "sess-bound" })
+      })
+      // Still pending: calling render again must not leak the stale default account or fire a duplicate RPC.
+      expect(promptClaim!.render({ sessionID: "sess-bound", mode: "normal", showDetails: false })).toBeFalsy()
+      expect(status).toHaveBeenCalledTimes(2)
+
+      resolveSessionStatus({
+        accountCount: 2,
+        activeAccount: account(UUID_B),
+        defaultAccount: account(UUID_A, { currentDefault: true }),
+        login: { signedIn: true, message: "ok", accountEmail: "bound@example.com" },
+      })
+      await vi.waitFor(() => {
+        expect(renderedText(promptClaim!.render({ sessionID: "sess-bound", mode: "normal", showDetails: false }))).toBe("ag: bound@example.com")
+      })
+      dispose()
+    })
+  })
+
+  it("retries session badge refresh on the next render after a transient rpc.status failure", async () => {
+    let sessionAttempts = 0
+    const status = vi.fn().mockImplementation((input: { sessionID?: string }) => {
+      if (input.sessionID === undefined) {
+        return Promise.resolve({
+          accountCount: 2,
+          defaultAccount: account(UUID_A, { currentDefault: true }),
+          login: { signedIn: true, message: "ok", accountEmail: "default@example.com" },
+        })
+      }
+      sessionAttempts += 1
+      if (sessionAttempts === 1) {
+        return Promise.reject(new Error("transient rpc failure"))
+      }
+      return Promise.resolve({
+        accountCount: 2,
+        activeAccount: account(UUID_B),
+        defaultAccount: account(UUID_A, { currentDefault: true }),
+        login: { signedIn: true, message: "ok", accountEmail: "bound@example.com" },
+      })
+    })
+    const h = host({
+      route: { type: "home" },
+      width: 120,
+      rpc: { status },
+    })
+    const homeClaim = h.ui.slot.mock.calls.find((call): call is [Extract<SlotClaim, { append: "home.footer.status" }>] => call[0].append === "home.footer.status")?.[0]
+    const promptClaim = h.ui.slot.mock.calls.find((call): call is [Extract<SlotClaim, { append: "prompt.footer.status" }>] => call[0].append === "prompt.footer.status")?.[0]
+
+    await createRoot(async (dispose) => {
+      await vi.waitFor(() => {
+        expect(renderedText(homeClaim!.render({}))).toBe("ag: default@example.com")
+      })
+
+      h.ui.router.current.mockReturnValue({ type: "session", sessionID: "sess-retry" })
+      expect(promptClaim!.render({ sessionID: "sess-retry", mode: "normal", showDetails: false })).toBeFalsy()
+      await vi.waitFor(() => {
+        expect(sessionAttempts).toBe(1)
+      })
+      // After failure settles, next render still hides stale default and schedules a retry.
+      expect(promptClaim!.render({ sessionID: "sess-retry", mode: "normal", showDetails: false })).toBeFalsy()
+      await vi.waitFor(() => {
+        expect(sessionAttempts).toBe(2)
+        expect(renderedText(promptClaim!.render({ sessionID: "sess-retry", mode: "normal", showDetails: false }))).toBe("ag: bound@example.com")
+      })
+      // Once committed, subsequent renders do not keep polling rpc.status.
+      expect(renderedText(promptClaim!.render({ sessionID: "sess-retry", mode: "normal", showDetails: false }))).toBe("ag: bound@example.com")
+      expect(sessionAttempts).toBe(2)
+      dispose()
+    })
+  })
+
   it("deduplicates concurrent quotaGet calls and discards stale responses after onStateChanged", async () => {
     let resolveFirst!: (value: unknown) => void
     const firstPromise = new Promise((resolve) => { resolveFirst = resolve })

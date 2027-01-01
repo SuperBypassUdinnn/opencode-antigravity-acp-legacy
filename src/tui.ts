@@ -457,6 +457,7 @@ export const AntigravityTuiPlugin = {
     let scheduled = false
     let scheduledAllowNonAcp = false
     let lastRefreshKey: string | undefined
+    let inFlightRefreshKey: string | undefined
 
     const refreshFooterPrefs = async (): Promise<FooterDisplayPrefs> => {
       if (typeof rpc.settingsList !== "function") return footerPrefs()
@@ -548,7 +549,8 @@ export const AntigravityTuiPlugin = {
       inFlight = true
       const sessionID = currentSessionID()
       const pendingID = sessionID === undefined ? pendingProfile.get() : undefined
-      lastRefreshKey = `${sessionID ?? "home"}:${pendingID ?? ""}:${ACP_PROVIDER_ID}`
+      const key = `${sessionID ?? "home"}:${pendingID ?? ""}:${ACP_PROVIDER_ID}`
+      inFlightRefreshKey = key
 
       try {
         if (pendingID !== undefined) {
@@ -562,6 +564,7 @@ export const AntigravityTuiPlugin = {
           const entry = accountsRes.accounts.find((a) => a.id === pendingID)
           if (entry !== undefined) {
             badgeForSessionID = undefined
+            lastRefreshKey = key
             setBadge({
               accountCount: accountsRes.accounts.length,
               accountID: entry.id,
@@ -581,6 +584,7 @@ export const AntigravityTuiPlugin = {
           pendingProfile.set(undefined)
           if (accountsRes.accounts.length === 0) {
             badgeForSessionID = sessionID
+            lastRefreshKey = `${sessionID ?? "home"}::${ACP_PROVIDER_ID}`
             setQuotaByAccount({})
             setBadge({ accountCount: 0, pending: false, signedIn: false, benched: false })
             return
@@ -591,14 +595,18 @@ export const AntigravityTuiPlugin = {
           ? await rpc.status({ sessionID, force: true })
           : await rpc.status({ sessionID })
         if (seq !== refreshSeq) return
+        const resolvedKey =
+          pendingID !== undefined ? `${sessionID ?? "home"}::${ACP_PROVIDER_ID}` : key
         const account = status.activeAccount ?? status.defaultAccount
         if (status.accountCount === 0 || account === undefined) {
           badgeForSessionID = sessionID
+          lastRefreshKey = resolvedKey
           setQuotaByAccount({})
           setBadge({ accountCount: 0, pending: false, signedIn: false, benched: false })
           return
         }
         badgeForSessionID = sessionID
+        lastRefreshKey = resolvedKey
         const email = status.login?.accountEmail ?? account.accountEmail
         setBadge({
           accountCount: status.accountCount,
@@ -612,10 +620,15 @@ export const AntigravityTuiPlugin = {
         void fetchFooterQuota(account.id)
       } catch (error) {
         // Keep the previous snapshot on transient RPC failure; never log accountEmail.
+        // Leave lastRefreshKey uncommitted so the next render retries.
         if (seq !== refreshSeq) return
+        if (lastRefreshKey === key) lastRefreshKey = undefined
         void error
       } finally {
-        if (seq === refreshSeq) inFlight = false
+        if (seq === refreshSeq) {
+          inFlight = false
+          inFlightRefreshKey = undefined
+        }
       }
     }
 
@@ -678,10 +691,10 @@ export const AntigravityTuiPlugin = {
       const sessionID = route.type === "session" ? route.sessionID : undefined
       const pendingID = sessionID === undefined ? pendingProfile.get() : undefined
       const key = `${sessionID ?? "home"}:${pendingID ?? ""}:${providerID}`
-      if (key !== lastRefreshKey) {
-        lastRefreshKey = key
+      if (key !== lastRefreshKey && key !== inFlightRefreshKey) {
         scheduleRefresh()
       }
+      if (sessionID !== undefined && badgeForSessionID !== sessionID) return undefined
       const snapshot = badge()
       if (snapshot === undefined) return undefined
       const prefs = footerPrefs()
