@@ -301,17 +301,12 @@ The bridge never forwards OpenCode tool definitions into agy, and generic
 in-session execution of OpenCode tools stays parked on upstream
 `anomalyco/opencode#47541` and `#71839`.
 
-## MCP transport: native (default) vs bridge
+## MCP transport: bridge (default) vs native
 
-`acp_mcp_transport` (`"native"` default, `"bridge"` opt-in) selects how OpenCode
+`acp_mcp_transport` (`"bridge"` default, `"native"` escape hatch) selects how OpenCode
 MCP capabilities reach `agy`:
 
-- `native` (default): current behavior — `acp_home_mirror` symlinks user-level
-  Gemini config assets (including `config/mcp_config.json`) into each derived
-  profile root, and `createOpencodeMcpCatalog` mirrors enabled OpenCode MCP
-  servers into each `agy acp` session as native `mcpServers`. Kept as the
-  escape hatch.
-- `bridge`: all OpenCode MCP tools, resources, and prompts reach `agy` only
+- `bridge` (default): all OpenCode MCP tools, resources, and prompts reach `agy` only
   through the single `opencode-tools` loopback bridge (one `opencode-tools`
   MCP server per host process, owned by OpenCode). In bridge mode:
   - `config/mcp_config.json` is ignored in `acp_home_mirror` with a doctor
@@ -329,16 +324,18 @@ MCP capabilities reach `agy`:
   - On older hosts without `ctx.session.tool` the bridge fails closed (no native
     MCP fallback); hosts with `ctx.session.tool` but without the resources and
     prompts `ctx.mcp` methods degrade to tools-only with a doctor warning.
-  - Resources and prompts requests require
-    `_meta["antigravity.google/conversation_id"]` resolving to a non-aux session
-    (403 otherwise); aux sessions stay tool-free.
-- Bridge mode is opt-in and the default stays `native` until owner-driven live
-  end-to-end parity proves bridge mode.
+  - Per-session bearer tokens bind `resources/*` and `prompts/*` requests to
+    the owning non-aux `openCodeSessionID` when `agy` omits `_meta`; `tools/call`
+    and the global token continue to require `_meta["antigravity.google/conversation_id"]`,
+    and aux sessions stay tool-free.
+- `native` (escape hatch): legacy behavior — `acp_home_mirror` symlinks user-level
+  Gemini config assets (including `config/mcp_config.json`) into each derived
+  profile root, and `createOpencodeMcpCatalog` mirrors enabled OpenCode MCP
+  servers into each `agy acp` session as native `mcpServers`.
 
-Live end-to-end verification against real `agy` in bridge mode — including the
-`_meta` conversation-id trace on resources/prompts and prompt-surface exposure
-— is owner-driven and NOT PERFORMED here; `script/test-acp-integration.mjs`
-carries the scripted (unrun) bridge scenarios.
+Whether `agy` exposes MCP prompts to the model (beyond protocol `prompts/list`
+and `prompts/get`) remains unverified; `script/test-acp-integration.mjs` carries
+the scripted bridge scenarios.
 
 ## npm name caveat
 

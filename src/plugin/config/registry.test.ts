@@ -152,7 +152,7 @@ describe("setting defaults", () => {
     expect(DEFAULT_CONFIG.acp_permission_fallback).toBe("deny");
     expect(DEFAULT_CONFIG.acp_auto_approve).toBe(false);
     expect(DEFAULT_CONFIG.acp_mcp_scope).toBe("managed");
-    expect(DEFAULT_CONFIG.acp_mcp_transport).toBe("native");
+    expect(DEFAULT_CONFIG.acp_mcp_transport).toBe("bridge");
     expect(DEFAULT_CONFIG.acp_gemini_dir).toBe("");
     expect(DEFAULT_CONFIG.acp_home_mirror).toEqual(["config/skills.json", "config/mcp_config.json"]);
     expect(DEFAULT_CONFIG.acp_mcp_include).toEqual([]);
@@ -469,12 +469,12 @@ describe("footer display settings", () => {
 });
 
 describe("acp_mcp_transport", () => {
-  it("defaults to native and exposes spawn-time metadata", () => {
+  it("defaults to bridge and exposes spawn-time metadata", () => {
     const parsed = AntigravityConfigSchema.parse({});
-    expect(parsed.acp_mcp_transport).toBe("native");
-    expect(DEFAULT_CONFIG.acp_mcp_transport).toBe("native");
+    expect(parsed.acp_mcp_transport).toBe("bridge");
+    expect(DEFAULT_CONFIG.acp_mcp_transport).toBe("bridge");
     expect(settingDefinition("acp_mcp_transport")).toMatchObject({
-      defaultValue: "native",
+      defaultValue: "bridge",
       channel: "acp-config",
       applies: "spawn",
       status: "verified",

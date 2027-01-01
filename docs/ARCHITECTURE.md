@@ -97,18 +97,13 @@ src/
 2. **Dispatch:** `ProfileRequestRouter.fetch` resolves the session profile and calls `AcpTransport.fetch`. `SseSynthesizer` streams frames incrementally (dropping updates after stream cancellation). Model selection composes family + variant tier via `session/set_model` (falling back to base id on rejection). Final usage derives `promptTokenCount` from attributed `usage_update` occupancy (clamped to base window), emits progressive occupancy-only deltas mid-turn, and scales `cachedContentTokenCount`. A 429/`RESOURCE_EXHAUSTED` with both `systemPrompt.append` and mirrored MCP servers before any update retries once without append.
 3. **Tools & auxiliary calls:** Built-in `agy` tools go through `ctx.permission.assert`; bridged `opencode-tools` calls run via `ctx.session.tool.execute` with a single OpenCode permission prompt. Auxiliary calls stay isolated and tool-free.
 
-## MCP Transport: Native vs Bridge
+## MCP Transport: Bridge vs Native
 
-`acp_mcp_transport` (`"native"` default, `"bridge"` opt-in, registered in
+`acp_mcp_transport` (`"bridge"` default, `"native"` escape hatch, registered in
 `src/plugin/config/registry.ts`) selects how OpenCode MCP capabilities reach
 `agy`:
 
-- `native` (default): current behavior — `acp_home_mirror` symlinks user-level
-  Gemini config assets (including `config/mcp_config.json`) into each derived
-  profile root, and `createOpencodeMcpCatalog` mirrors enabled OpenCode MCP
-  servers into each `agy acp` session as native `mcpServers`. Kept as the
-  escape hatch; behavior is unchanged from before the bridge migration.
-- `bridge`: all OpenCode MCP tools, resources, and prompts reach `agy` only
+- `bridge` (default): all OpenCode MCP tools, resources, and prompts reach `agy` only
   through the single `opencode-tools` loopback bridge (one `opencode-tools`
   MCP server per host process, owned by OpenCode). In bridge mode:
   - `config/mcp_config.json` is ignored in `acp_home_mirror` with a doctor
@@ -128,19 +123,21 @@ src/
     MCP fallback, `failClosedReason: "missing_session_tool"`); hosts with
     `ctx.session.tool` but without the resources/prompts `ctx.mcp` methods
     degrade to tools-only (`mcpSurfaces: ["tools"]`) with a doctor warning.
-  - Resources and prompts POST routes require
-    `_meta["antigravity.google/conversation_id"]` resolving to a non-aux
-    session (403 otherwise); aux sessions stay tool-free.
+  - Per-session bearer tokens bind `resources/*` and `prompts/*` requests to
+    the owning non-aux `openCodeSessionID` when `agy` omits `_meta`; `tools/call`
+    and the global token continue to require `_meta["antigravity.google/conversation_id"]`,
+    and aux sessions stay tool-free.
   - Bridge runtime status (`transport`, `active`, `surfaces`, `degraded`,
     `missingHostApis`, `failClosedReason`, `mirrorDiagnostics`,
     `reloadFailures`) is reported by Doctor and the TUI doctor view.
-- Bridge mode is opt-in and the default stays `native` until owner-driven live
-  end-to-end parity proves bridge mode.
+- `native` (escape hatch): legacy behavior — `acp_home_mirror` symlinks user-level
+  Gemini config assets (including `config/mcp_config.json`) into each derived
+  profile root, and `createOpencodeMcpCatalog` mirrors enabled OpenCode MCP
+  servers into each `agy acp` session as native `mcpServers`.
 
-Live end-to-end verification against real `agy` in bridge mode — including the
-`_meta` conversation-id trace on resources/prompts and prompt-surface exposure
-— is owner-driven and NOT PERFORMED here; `script/test-acp-integration.mjs`
-carries the scripted (unrun) bridge scenarios.
+Whether `agy` exposes MCP prompts to the model (beyond protocol `prompts/list`
+and `prompts/get`) remains unverified; `script/test-acp-integration.mjs` carries
+the scripted bridge scenarios.
 
 ## Config Schema v3, Storage Keys, Model Catalog, and Migration
 

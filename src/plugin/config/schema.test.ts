@@ -30,7 +30,7 @@ describe("v3 schema defaults", () => {
     expect(DEFAULT_CONFIG.acp_permission_fallback).toBe("deny");
     expect(DEFAULT_CONFIG.acp_auto_approve).toBe(false);
     expect(DEFAULT_CONFIG.acp_mcp_scope).toBe("managed");
-    expect(DEFAULT_CONFIG.acp_mcp_transport).toBe("native");
+    expect(DEFAULT_CONFIG.acp_mcp_transport).toBe("bridge");
     expect(DEFAULT_CONFIG.acp_gemini_dir).toBe("");
     expect(DEFAULT_CONFIG.acp_mcp_include).toEqual([]);
     expect(DEFAULT_CONFIG.acp_mcp_exclude).toEqual([]);
@@ -98,10 +98,10 @@ describe("acp mcp config", () => {
     expect(DEFAULT_CONFIG).toHaveProperty("acp_mcp_scope", "managed");
   });
 
-  it("defaults acp_mcp_transport to native", () => {
+  it("defaults acp_mcp_transport to bridge", () => {
     const parsed = AntigravityConfigSchema.parse({});
-    expect(parsed.acp_mcp_transport).toBe("native");
-    expect(DEFAULT_CONFIG).toHaveProperty("acp_mcp_transport", "native");
+    expect(parsed.acp_mcp_transport).toBe("bridge");
+    expect(DEFAULT_CONFIG).toHaveProperty("acp_mcp_transport", "bridge");
   });
 
   it("accepts native and bridge transports and rejects others", () => {

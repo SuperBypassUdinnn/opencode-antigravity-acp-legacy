@@ -70,7 +70,7 @@ const acpIdleMsSchema = z.number().int().min(1).default(600000);
 const acpPermissionFallbackSchema = z.enum(["deny", "allow"]).default("deny");
 const acpAutoApproveSchema = z.boolean().default(false);
 const acpMcpScopeSchema = z.enum(["managed", "isolated", "inherit", "custom"]).default("managed");
-const acpMcpTransportSchema = z.enum(["native", "bridge"]).default("native");
+const acpMcpTransportSchema = z.enum(["native", "bridge"]).default("bridge");
 const acpGeminiDirSchema = z.string().default("");
 const acpHomeMirrorSchema = z.array(z.string()).default(["config/skills.json", "config/mcp_config.json"]);
 const acpMcpIncludeSchema = z.array(z.string()).default([]);
@@ -302,13 +302,13 @@ export const SETTINGS: readonly SettingDefinition[] = [
   {
     key: "acp_mcp_transport",
     schema: acpMcpTransportSchema,
-    defaultValue: "native",
+    defaultValue: "bridge",
     channel: "acp-config",
     applies: "spawn",
     status: "verified",
     since: "1.6.5",
     scope: "both",
-    description: "Single explicit MCP transport switch. native (default) keeps the existing home mirror and ACP mcpServers behavior; bridge routes OpenCode MCP tools, resources, and prompts only through the opencode-tools loopback bridge, ignores the config/mcp_config.json entry in acp_home_mirror, and suppresses ACP native mcpServers. Default stays native until live end-to-end parity proves bridge mode.",
+    description: "Single explicit MCP transport switch. bridge (default) routes OpenCode MCP tools, resources, and prompts only through the opencode-tools loopback bridge, ignores the config/mcp_config.json entry in acp_home_mirror, and suppresses ACP native mcpServers; native keeps the legacy home mirror and ACP mcpServers behavior as an escape hatch.",
   },
   {
     key: "acp_gemini_dir",

@@ -59,11 +59,11 @@ describe("I3: registry defaults for tool exposure keys", () => {
 })
 
 describe("MCP bridge rollout invariant", () => {
-  it("acp_mcp_transport defaults to native so bridge stays opt-in", () => {
+  it("acp_mcp_transport defaults to bridge with native retained as escape hatch", () => {
     const def = settingDefinition("acp_mcp_transport")
     expect(def).toBeDefined()
-    expect(def?.defaultValue).toBe("native")
-    expect(DEFAULT_CONFIG.acp_mcp_transport).toBe("native")
+    expect(def?.defaultValue).toBe("bridge")
+    expect(DEFAULT_CONFIG.acp_mcp_transport).toBe("bridge")
   })
 })
 
