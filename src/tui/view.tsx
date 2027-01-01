@@ -38,6 +38,7 @@ export interface SettingChoiceOption {
 interface FocusInputRef {
   readonly isDestroyed?: boolean
   readonly value?: string
+  readonly editorView?: { setScrollMargin?(margin: number): void }
   focus(): void
   gotoLineEnd?(): void
 }
@@ -522,22 +523,30 @@ export function renderPromptView(props: {
       {props.description !== undefined ? (
         <text fg={props.theme?.textMuted} wrapMode="word">{props.description}</text>
       ) : null}
-      <box paddingLeft={1} paddingRight={1} height={1} backgroundColor={props.theme?.footerBg}>
+      <box
+        flexDirection="row"
+        paddingLeft={1}
+        paddingRight={1}
+        height={1}
+        backgroundColor={props.theme?.footerBg}
+      >
         <input
           ref={(r: FocusInputRef) => {
             inputRef = r
+            r.editorView?.setScrollMargin?.(0)
             setTimeout(() => {
               if (!inputRef || r.isDestroyed) return
+              r.editorView?.setScrollMargin?.(0)
               r.focus()
               r.gotoLineEnd?.()
             }, 1)
           }}
-          width="100%"
+          flexGrow={1}
           focused={true}
           placeholder={props.placeholder}
           placeholderColor={props.theme?.textMuted}
-          backgroundColor={props.theme?.footerBg}
-          focusedBackgroundColor={props.theme?.footerBg}
+          backgroundColor="transparent"
+          focusedBackgroundColor="transparent"
           textColor={props.theme?.textBase}
           focusedTextColor={props.theme?.textBase}
           cursorColor={props.theme?.textBase}
@@ -648,22 +657,30 @@ export function renderLoginCodeView(props: {
       <text fg={props.theme?.textMuted} wrapMode="word">
         {props.codePrompt ?? "Paste the authorization code below:"}
       </text>
-      <box paddingLeft={1} paddingRight={1} height={1} backgroundColor={props.theme?.footerBg}>
+      <box
+        flexDirection="row"
+        paddingLeft={1}
+        paddingRight={1}
+        height={1}
+        backgroundColor={props.theme?.footerBg}
+      >
         <input
           id="antigravity-login-code"
           ref={(r: FocusInputRef) => {
             inputRef = r
+            r.editorView?.setScrollMargin?.(0)
             setTimeout(() => {
               if (!inputRef || r.isDestroyed) return
+              r.editorView?.setScrollMargin?.(0)
               r.focus()
             }, 1)
           }}
-          width="100%"
+          flexGrow={1}
           focused={true}
           placeholder={props.placeholder ?? "Authorization code"}
           placeholderColor={props.theme?.textMuted}
-          backgroundColor={props.theme?.footerBg}
-          focusedBackgroundColor={props.theme?.footerBg}
+          backgroundColor="transparent"
+          focusedBackgroundColor="transparent"
           textColor={props.theme?.textBase}
           focusedTextColor={props.theme?.textBase}
           cursorColor={props.theme?.textBase}

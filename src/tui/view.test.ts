@@ -354,23 +354,42 @@ describe("renderPromptView", () => {
     const input = collectNodes(node, (n) => n.type === "input")[0]
     expect(input).toBeDefined()
     expect(input?.props.focused).toBe(true)
+    expect(input?.props.flexGrow).toBe(1)
     expect(input?.props.value).toBe("/usr/bin/agy")
     expect(input?.props.placeholder).toBe("agy")
     expect(input?.props.textColor).toBe(THEME.textBase)
     expect(input?.props.focusedTextColor).toBe(THEME.textBase)
     expect(input?.props.cursorColor).toBe(THEME.textBase)
-    expect(input?.props.backgroundColor).toBe(THEME.footerBg)
+    expect(input?.props.backgroundColor).toBe("transparent")
+    expect(input?.props.focusedBackgroundColor).toBe("transparent")
+
+    const inputWrap = collectNodes(
+      node,
+      (n) => n.type === "box" && n.props.backgroundColor === THEME.footerBg && n.props.height === 1,
+    )[0]
+    expect(inputWrap?.props.flexDirection).toBe("row")
+    expect(inputWrap?.props.paddingLeft).toBe(1)
+    expect(inputWrap?.props.paddingRight).toBe(1)
 
     vi.useFakeTimers()
     try {
       const focusSpy = vi.fn()
       const gotoLineEndSpy = vi.fn()
-      ;(input?.props.ref as (el: { isDestroyed?: boolean; focus(): void; gotoLineEnd?(): void }) => void)({
+      const setScrollMarginSpy = vi.fn()
+      ;(input?.props.ref as (el: {
+        isDestroyed?: boolean
+        editorView?: { setScrollMargin?(margin: number): void }
+        focus(): void
+        gotoLineEnd?(): void
+      }) => void)({
         isDestroyed: false,
+        editorView: { setScrollMargin: setScrollMarginSpy },
         focus: focusSpy,
         gotoLineEnd: gotoLineEndSpy,
       })
+      expect(setScrollMarginSpy).toHaveBeenCalledWith(0)
       vi.advanceTimersByTime(10)
+      expect(setScrollMarginSpy).toHaveBeenCalledTimes(2)
       expect(focusSpy).toHaveBeenCalledTimes(1)
       expect(gotoLineEndSpy).toHaveBeenCalledTimes(1)
     } finally {
@@ -420,17 +439,32 @@ describe("renderLoginCodeView", () => {
     const input = collectNodes(node, (n) => n.type === "input")[0]
     expect(input?.props.id).toBe("antigravity-login-code")
     expect(input?.props.focused).toBe(true)
+    expect(input?.props.flexGrow).toBe(1)
     expect(input?.props.textColor).toBe(THEME.textBase)
     expect(input?.props.focusedTextColor).toBe(THEME.textBase)
     expect(input?.props.cursorColor).toBe(THEME.textBase)
-    expect(input?.props.backgroundColor).toBe(THEME.footerBg)
+    expect(input?.props.backgroundColor).toBe("transparent")
+    expect(input?.props.focusedBackgroundColor).toBe("transparent")
     expect(input?.props.value).toBeUndefined()
 
+    const inputWrap = collectNodes(
+      node,
+      (n) => n.type === "box" && n.props.backgroundColor === THEME.footerBg && n.props.height === 1,
+    )[0]
+    expect(inputWrap?.props.flexDirection).toBe("row")
+
     const focusSpy = vi.fn()
-    ;(input?.props.ref as (el: { isDestroyed?: boolean; focus(): void }) => void)({
+    const setScrollMarginSpy = vi.fn()
+    ;(input?.props.ref as (el: {
+      isDestroyed?: boolean
+      editorView?: { setScrollMargin?(margin: number): void }
+      focus(): void
+    }) => void)({
       isDestroyed: false,
+      editorView: { setScrollMargin: setScrollMarginSpy },
       focus: focusSpy,
     })
+    expect(setScrollMarginSpy).toHaveBeenCalledWith(0)
 
     const inputKeyDown = input?.props.onKeyDown as KeyHandler
     const altC = makeKey({ name: "c", option: true })
