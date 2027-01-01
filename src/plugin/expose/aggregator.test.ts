@@ -48,6 +48,7 @@ afterEach(() => {
   delete process.env.ACP_TOOL_EXPOSE_ALLOWLIST
   delete process.env.ACP_TOOL_BRIDGE_URL
   delete process.env.ACP_TOOL_BRIDGE_TOKEN
+  delete process.env.ACP_MCP_SURFACES
   vi.restoreAllMocks()
 })
 
@@ -454,6 +455,268 @@ describe("proxy mode", () => {
       writeSpy.mockRestore()
       exitSpy.mockRestore()
       fetchSpy.mockRestore()
+    }
+  })
+
+  it("advertises only tools capability in local mode and defaults to tools in proxy mode", async () => {
+    const localRouter = createAggregator({
+      allowlist: ["gamepad-list"],
+      surfaces: ["tools", "resources", "prompts"],
+    })
+    const localInit = (await handle(
+      localRouter,
+      JSON.stringify({ jsonrpc: "2.0", id: 60, method: "initialize" }),
+    )) as { result: { capabilities: Record<string, unknown> } }
+    expect(localInit.result.capabilities).toEqual({ tools: {} })
+
+    const localResources = (await handle(
+      localRouter,
+      JSON.stringify({ jsonrpc: "2.0", id: 61, method: "resources/list" }),
+    )) as { error: { code: number } }
+    expect(localResources.error.code).toBe(-32601)
+
+    const localPrompts = (await handle(
+      localRouter,
+      JSON.stringify({ jsonrpc: "2.0", id: 62, method: "prompts/list" }),
+    )) as { error: { code: number } }
+    expect(localPrompts.error.code).toBe(-32601)
+
+    const proxyDefault = createAggregator({
+      allowlist: [],
+      bridgeUrl: BRIDGE_URL,
+      bridgeToken: BRIDGE_TOKEN,
+      fetchImpl: vi.fn<typeof fetch>(),
+    })
+    const proxyInit = (await handle(
+      proxyDefault,
+      JSON.stringify({ jsonrpc: "2.0", id: 63, method: "initialize" }),
+    )) as { result: { capabilities: Record<string, unknown> } }
+    expect(proxyInit.result.capabilities).toEqual({ tools: {} })
+
+    const disabledResources = (await handle(
+      proxyDefault,
+      JSON.stringify({ jsonrpc: "2.0", id: 64, method: "resources/list" }),
+    )) as { error: { code: number } }
+    expect(disabledResources.error.code).toBe(-32601)
+
+    const disabledPrompts = (await handle(
+      proxyDefault,
+      JSON.stringify({ jsonrpc: "2.0", id: 65, method: "prompts/get", params: { name: "p" } }),
+    )) as { error: { code: number } }
+    expect(disabledPrompts.error.code).toBe(-32601)
+  })
+
+  it("advertises enabled MCP surfaces and proxies resources/templates/prompts methods", async () => {
+    const meta = { "antigravity.google/conversation_id": "conv-mcp-1" }
+    const fetchMock = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({ resources: [{ uri: "file:///a", name: "a" }], nextCursor: "c1" }),
+          { status: 200 },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({ resourceTemplates: [{ uriTemplate: "file:///{p}", name: "t" }], nextCursor: "c2" }),
+          { status: 200 },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({ contents: [{ type: "text", uri: "file:///a", text: "secret-content" }] }),
+          { status: 200 },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({ prompts: [{ name: "summarize" }], nextCursor: "c3" }),
+          { status: 200 },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            description: "Summary prompt",
+            messages: [{ role: "user", content: { type: "text", text: "hi" } }],
+            _meta: { source: "host" },
+          }),
+          { status: 200 },
+        ),
+      )
+
+    const router = createAggregator({
+      allowlist: [],
+      bridgeUrl: `${BRIDGE_URL}/`,
+      bridgeToken: BRIDGE_TOKEN,
+      surfaces: ["resources", "prompts", "resources"],
+      fetchImpl: fetchMock,
+    })
+
+    const init = (await handle(
+      router,
+      JSON.stringify({ jsonrpc: "2.0", id: 70, method: "initialize" }),
+    )) as { result: { capabilities: Record<string, unknown> } }
+    expect(init.result.capabilities).toEqual({ tools: {}, resources: {}, prompts: {} })
+
+    const resList = (await handle(
+      router,
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 71,
+        method: "resources/list",
+        params: { _meta: meta, cursor: "cur0", ignored: true },
+      }),
+    )) as { result: Record<string, unknown> }
+    expect(resList.result).toEqual({ resources: [{ uri: "file:///a", name: "a" }], nextCursor: "c1" })
+    expect(fetchMock.mock.calls[0]?.[0]).toBe(`${BRIDGE_URL}/resources/list`)
+    expect(JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body))).toEqual({ meta, cursor: "cur0" })
+
+    const tmplList = (await handle(
+      router,
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 72,
+        method: "resources/templates/list",
+        params: { _meta: meta, cursor: "tcur" },
+      }),
+    )) as { result: Record<string, unknown> }
+    expect(tmplList.result).toEqual({ resourceTemplates: [{ uriTemplate: "file:///{p}", name: "t" }], nextCursor: "c2" })
+    expect(fetchMock.mock.calls[1]?.[0]).toBe(`${BRIDGE_URL}/resources/templates/list`)
+    expect(JSON.parse(String(fetchMock.mock.calls[1]?.[1]?.body))).toEqual({ meta, cursor: "tcur" })
+
+    const resRead = (await handle(
+      router,
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 73,
+        method: "resources/read",
+        params: { uri: "file:///a", server: "fs", _meta: meta, extra: "drop" },
+      }),
+    )) as { result: Record<string, unknown> }
+    expect(resRead.result).toEqual({ contents: [{ type: "text", uri: "file:///a", text: "secret-content" }] })
+    expect(fetchMock.mock.calls[2]?.[0]).toBe(`${BRIDGE_URL}/resources/read`)
+    expect(JSON.parse(String(fetchMock.mock.calls[2]?.[1]?.body))).toEqual({ uri: "file:///a", server: "fs", meta })
+
+    const promptsList = (await handle(
+      router,
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 74,
+        method: "prompts/list",
+        params: { _meta: meta, cursor: "pcur" },
+      }),
+    )) as { result: Record<string, unknown> }
+    expect(promptsList.result).toEqual({ prompts: [{ name: "summarize" }], nextCursor: "c3" })
+    expect(fetchMock.mock.calls[3]?.[0]).toBe(`${BRIDGE_URL}/prompts/list`)
+    expect(JSON.parse(String(fetchMock.mock.calls[3]?.[1]?.body))).toEqual({ meta, cursor: "pcur" })
+
+    const promptGet = (await handle(
+      router,
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 75,
+        method: "prompts/get",
+        params: { name: "summarize", arguments: { text: "body" }, server: "notes", _meta: meta, extra: 1 },
+      }),
+    )) as { result: Record<string, unknown> }
+    expect(promptGet.result).toEqual({
+      description: "Summary prompt",
+      messages: [{ role: "user", content: { type: "text", text: "hi" } }],
+      _meta: { source: "host" },
+    })
+    expect(fetchMock.mock.calls[4]?.[0]).toBe(`${BRIDGE_URL}/prompts/get`)
+    expect(JSON.parse(String(fetchMock.mock.calls[4]?.[1]?.body))).toEqual({
+      name: "summarize",
+      arguments: { text: "body" },
+      server: "notes",
+      meta,
+    })
+  })
+
+  it("returns -32602 for invalid params and -32603 for upstream errors without leaking secrets", async () => {
+    const diagnostics: string[] = []
+    const fetchMock = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(new Response(JSON.stringify({ error: BRIDGE_TOKEN }), { status: 403 }))
+      .mockRejectedValueOnce(new Error(`boom ${BRIDGE_TOKEN}`))
+      .mockResolvedValueOnce(new Response("not-json", { status: 200 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ contents: "bad" }), { status: 200 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ messages: "bad" }), { status: 200 }))
+
+    const router = createAggregator({
+      allowlist: [],
+      bridgeUrl: BRIDGE_URL,
+      bridgeToken: BRIDGE_TOKEN,
+      surfaces: ["tools", "resources", "prompts"],
+      fetchImpl: fetchMock,
+      onDiagnostic: (message) => diagnostics.push(message),
+    })
+
+    const badRead = (await handle(
+      router,
+      JSON.stringify({ jsonrpc: "2.0", id: 80, method: "resources/read", params: { uri: "   " } }),
+    )) as { error: { code: number } }
+    expect(badRead.error.code).toBe(-32602)
+
+    const badPromptName = (await handle(
+      router,
+      JSON.stringify({ jsonrpc: "2.0", id: 81, method: "prompts/get", params: { name: "" } }),
+    )) as { error: { code: number } }
+    expect(badPromptName.error.code).toBe(-32602)
+
+    const badPromptArgs = (await handle(
+      router,
+      JSON.stringify({ jsonrpc: "2.0", id: 82, method: "prompts/get", params: { name: "p", arguments: ["bad"] } }),
+    )) as { error: { code: number } }
+    expect(badPromptArgs.error.code).toBe(-32602)
+    expect(fetchMock).not.toHaveBeenCalled()
+
+    const requests = [
+      { jsonrpc: "2.0", id: 83, method: "resources/list", params: {} },
+      { jsonrpc: "2.0", id: 84, method: "resources/templates/list", params: {} },
+      { jsonrpc: "2.0", id: 85, method: "prompts/list", params: {} },
+      { jsonrpc: "2.0", id: 86, method: "resources/read", params: { uri: "file:///a" } },
+      { jsonrpc: "2.0", id: 87, method: "prompts/get", params: { name: "p" } },
+    ]
+    for (const req of requests) {
+      const response = (await handle(router, JSON.stringify(req))) as { error: { code: number; message: string } }
+      expect(response.error.code).toBe(-32603)
+      expect(JSON.stringify(response)).not.toContain(BRIDGE_TOKEN)
+    }
+    expect(diagnostics.join("\n")).not.toContain(BRIDGE_TOKEN)
+  })
+
+  it("runAggregator parses ACP_MCP_SURFACES, ignores unknown entries, and always keeps tools", async () => {
+    const exitSpy = vi.spyOn(process, "exit").mockImplementation(() => undefined as unknown as never)
+    const writes: string[] = []
+    const writeSpy = vi.spyOn(process.stdout, "write").mockImplementation((chunk) => {
+      writes.push(String(chunk))
+      return true
+    })
+    const stderrSpy = vi.spyOn(process.stderr, "write").mockImplementation(() => true)
+    const cleanupListeners = captureStdinListeners()
+
+    process.env.ACP_TOOL_EXPOSE_ALLOWLIST = ""
+    process.env.ACP_TOOL_BRIDGE_URL = BRIDGE_URL
+    process.env.ACP_TOOL_BRIDGE_TOKEN = BRIDGE_TOKEN
+    process.env.ACP_MCP_SURFACES = "resources, unknown, prompts, resources"
+
+    try {
+      void runAggregator()
+      process.stdin.emit("data", `${JSON.stringify({ jsonrpc: "2.0", id: 90, method: "initialize" })}\n`)
+      await new Promise((resolve) => setTimeout(resolve, 20))
+
+      expect(writes).toHaveLength(1)
+      const parsed = JSON.parse(writes[0]!) as { result: { capabilities: Record<string, unknown> } }
+      expect(parsed.result.capabilities).toEqual({ tools: {}, resources: {}, prompts: {} })
+
+      process.stdin.emit("end")
+      await new Promise((resolve) => setTimeout(resolve, 0))
+      expect(exitSpy).toHaveBeenCalledWith(0)
+    } finally {
+      cleanupListeners()
+      stderrSpy.mockRestore()
+      writeSpy.mockRestore()
+      exitSpy.mockRestore()
     }
   })
 })
