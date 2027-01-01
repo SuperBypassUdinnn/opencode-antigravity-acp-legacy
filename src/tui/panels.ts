@@ -256,16 +256,69 @@ export function formatSettingPromptDescription(view: SettingView): string {
   return lines.join("\n")
 }
 
+function formatAccountVerificationStatus(account: AccountEntry): string {
+  if (account.bench === undefined) return "verified"
+  switch (account.bench.kind) {
+    case "verification_required":
+      return "needs verification"
+    case "tos_disabled":
+      return "tos disabled"
+    case "license_required":
+      return "needs license"
+    default:
+      return account.bench.kind
+  }
+}
+
 function formatAccountDescription(account: AccountEntry): string {
-  const parts: string[] = [`[${account.ownership}]`]
-  const shortID = formatAccountShortID(account.id)
-  if (account.accountEmail !== undefined && account.accountEmail !== "") {
-    parts.push(shortID)
+  return `[${account.ownership}] · ${formatAccountVerificationStatus(account)}`
+}
+
+/** Compact one-line quota summary for switch-account picker descriptions, e.g.
+ * `gemini • 5h: 50%, 1w: 40%; claude • 5h: 80%, 1w: 60%`. */
+export function formatQuotaSummary(
+  buckets:
+    | ReadonlyArray<{ label: string; group?: string; window?: string; remainingPercent?: number }>
+    | undefined,
+): string | undefined {
+  if (buckets === undefined || buckets.length === 0) return undefined
+
+  const formatTiers = (
+    groupBuckets: ReadonlyArray<{ window?: string; remainingPercent?: number }>,
+  ): string | undefined => {
+    const fiveHour = groupBuckets.find(
+      (b) => b.window === "5h" && typeof b.remainingPercent === "number" && Number.isFinite(b.remainingPercent),
+    )
+    const weekly = groupBuckets.find(
+      (b) =>
+        (b.window === "weekly" || b.window === "7d") &&
+        typeof b.remainingPercent === "number" &&
+        Number.isFinite(b.remainingPercent),
+    )
+    const parts: string[] = []
+    if (fiveHour?.remainingPercent !== undefined) {
+      parts.push(`5h: ${Math.round(fiveHour.remainingPercent)}%`)
+    }
+    if (weekly?.remainingPercent !== undefined) {
+      parts.push(`1w: ${Math.round(weekly.remainingPercent)}%`)
+    }
+    return parts.length > 0 ? parts.join(", ") : undefined
   }
-  if (account.bench !== undefined) {
-    parts.push(`benched: ${account.bench.kind}`)
-  }
-  return parts.join(" · ")
+
+  const geminiBuckets = buckets.filter((b) => (b.group ?? "").toLowerCase().includes("gemini"))
+  const claudeBuckets = buckets.filter((b) => {
+    const group = (b.group ?? "").toLowerCase()
+    return group.includes("claude") || group.includes("gpt")
+  })
+  const segments: string[] = []
+  const geminiText = formatTiers(geminiBuckets)
+  if (geminiText !== undefined) segments.push(`gemini • ${geminiText}`)
+  const claudeText = formatTiers(claudeBuckets)
+  if (claudeText !== undefined) segments.push(`claude • ${claudeText}`)
+  if (segments.length > 0) return segments.join("; ")
+
+  const ungrouped = buckets.filter((b) => b.group === undefined || b.group === "")
+  return formatTiers(ungrouped)
 }
 
 function formatBenchRefusal(label: string, bench: NonNullable<AccountEntry["bench"]>): string {
@@ -1199,6 +1252,9 @@ export async function showAccounts(ctx: DashboardContext): Promise<void> {
         { title: "Set default", value: "set-default" },
         { title: "Re-auth", value: "reauth" },
       ]
+      if (account.bench?.kind === "verification_required") {
+        actionOptions.push({ title: "Verify", value: "verify" })
+      }
       if (account.bench !== undefined) {
         actionOptions.push({ title: "Retry after review", value: "retry" })
       }
@@ -1234,6 +1290,47 @@ export async function showAccounts(ctx: DashboardContext): Promise<void> {
         case "reauth":
           await showReauth(ctx, account.id, label)
           break
+        case "verify": {
+          const bench = account.bench
+          if (bench?.kind !== "verification_required") break
+          if (bench.appealUrl !== undefined && bench.appealUrl !== "") {
+            await showVerificationDialog(ctx, {
+              title: verificationDialogTitle(bench.kind),
+              message: bench.message,
+              url: bench.appealUrl,
+            })
+            const done = await confirmAction(
+              ctx,
+              "Verification complete?",
+              `Clear the verification bench for ${label} and retry now?`,
+              { confirm: "Clear & retry", cancel: "Not yet" },
+            )
+            if (done) {
+              try {
+                await rpc.accountRetryAfterReview({ accountID: account.id })
+                ctx.onStateChanged?.()
+                await ui.toast.show({
+                  title: "Account verified",
+                  message: `Cleared verification bench for account ${label}.`,
+                  variant: "success",
+                })
+              } catch (error) {
+                await alertFailure(ctx, "Retry after review failed", error)
+              }
+            }
+          } else {
+            const runReauth = await confirmAction(
+              ctx,
+              "Verify account",
+              `No verification URL is stored for ${label}. Run Re-auth to trigger verification?`,
+              { confirm: "Re-auth", cancel: "Cancel" },
+            )
+            if (runReauth) {
+              await showReauth(ctx, account.id, label)
+            }
+          }
+          break
+        }
         case "retry": {
           try {
             await rpc.accountRetryAfterReview({ accountID: account.id })
@@ -1474,18 +1571,28 @@ export async function showQuota(ctx: DashboardContext): Promise<void> {
   }
 
   let force = false
+  type QuotaResult = Awaited<ReturnType<DashboardContext["rpc"]["quotaGet"]>>
+  const quotaCache = new Map<string, QuotaResult>()
   while (true) {
-    await ui.toast.show({
-      title: "Quota",
-      message: force ? "Fetching fresh quota..." : "Reading cached quota...",
-      variant: "info",
-    })
-    let result
-    try {
-      result = await rpc.quotaGet({ accountID, force })
-    } catch (error) {
-      await alertFailure(ctx, "Quota failed", error)
-      return
+    const cached = !force ? quotaCache.get(accountID) : undefined
+    let result: QuotaResult
+    if (cached !== undefined && (now ? now() : Date.now()) - cached.fetchedAt < QUOTA_CACHE_TTL_MS) {
+      result = cached
+    } else {
+      await ui.toast.show({
+        title: "Quota",
+        message: force ? "Fetching fresh quota..." : "Reading cached quota...",
+        variant: "info",
+      })
+      try {
+        result = await rpc.quotaGet({ accountID, force })
+      } catch (error) {
+        await alertFailure(ctx, "Quota failed", error)
+        return
+      }
+      if (result.ok) {
+        quotaCache.set(accountID, result)
+      }
     }
     force = false
 
@@ -1524,7 +1631,7 @@ export async function showQuota(ctx: DashboardContext): Promise<void> {
       continue
     }
     if (action === "switch") {
-      const outcome = await switchAccountForQuota(ctx, accountID)
+      const outcome = await switchAccountForQuota(ctx, accountID, quotaCache)
       if (outcome.kind === "switched") {
         accountID = outcome.accountID
         accountLabel = outcome.label
@@ -1563,6 +1670,7 @@ type QuotaSwitchOutcome =
 async function switchAccountForQuota(
   ctx: DashboardContext,
   currentAccountID: string,
+  quotaCache?: Map<string, Awaited<ReturnType<DashboardContext["rpc"]["quotaGet"]>>>,
 ): Promise<QuotaSwitchOutcome> {
   const { rpc, ui } = ctx
   let accounts: AccountEntry[]
@@ -1574,13 +1682,46 @@ async function switchAccountForQuota(
   }
   const otherAccounts = accounts.filter((account) => account.id !== currentAccountID)
   if (otherAccounts.length === 0) return { kind: "no-other-accounts" }
+
+  const summaries = new Map<string, string>()
+  const settled = await Promise.allSettled(
+    otherAccounts.map(async (account) => {
+      const res = await rpc.quotaGet({ accountID: account.id, force: false })
+      return { accountID: account.id, res }
+    }),
+  )
+  for (const item of settled) {
+    if (item.status !== "fulfilled") continue
+    const { accountID, res } = item.value
+    if (!res.ok) continue
+    quotaCache?.set(accountID, res)
+    ctx.onQuotaUpdated?.({
+      accountID,
+      buckets: res.buckets,
+      fetchedAt: res.fetchedAt,
+    })
+    const summary = formatQuotaSummary(res.buckets)
+    if (summary !== undefined) {
+      summaries.set(accountID, summary)
+    }
+  }
+
   const choice = await openSelectDialog(ui.dialog, {
     title: "Switch account",
-    options: otherAccounts.map((account) => ({
-      title: formatAccountDisplayLabel(account),
-      value: account.id,
-      description: formatAccountDescription(account),
-    })),
+    options: otherAccounts.map((account) => {
+      const summary = summaries.get(account.id)
+      const description =
+        summary !== undefined
+          ? account.bench !== undefined
+            ? `${formatAccountVerificationStatus(account)} · ${summary}`
+            : summary
+          : formatAccountDescription(account)
+      return {
+        title: formatAccountDisplayLabel(account),
+        value: account.id,
+        description,
+      }
+    }),
   })
   if (choice === undefined) return { kind: "cancelled" }
   const picked = otherAccounts.find((account) => account.id === choice)

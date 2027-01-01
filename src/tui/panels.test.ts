@@ -39,6 +39,7 @@ import {
   formatAccountShortID,
   formatDoctorReport,
   formatQuotaCacheState,
+  formatQuotaSummary,
   formatResetStamp,
   formatSettingPromptDescription,
   formatSettingProvenance,
@@ -1408,11 +1409,13 @@ describe("showAccounts (Accounts UI, no Create/Rename, zero-account empty state,
     expect(firstList.options.some((opt) => opt.title === "Add account...")).toBe(true)
     expect(firstList.options.some((opt) => opt.title.includes("Create profile"))).toBe(false)
     expect(firstList.actions?.some((a) => a.title.includes("Create profile"))).toBe(false)
+    const systemOption = firstList.options.find((opt) => opt.value === "system")
+    expect(systemOption?.description).toBe("[plugin] · verified")
+    expect(systemOption?.description).not.toContain("system")
     const workOption = firstList.options.find((opt) => opt.value === "work")
     expect(workOption?.title).toContain("benched")
     expect(workOption?.title).toContain("work@example.com")
-    expect(workOption?.description).toContain("[plugin]")
-    expect(workOption?.description).toContain("verification_required")
+    expect(workOption?.description).toBe("[plugin] · needs verification")
     expect(workOption?.description).not.toContain("/tmp/work-home")
 
     const actionMenu = ui.dialog.select.mock.calls[1]?.[0] as {
@@ -1424,11 +1427,66 @@ describe("showAccounts (Accounts UI, no Create/Rename, zero-account empty state,
       "Use for this session",
       "Set default",
       "Re-auth",
+      "Verify",
       "Retry after review",
       "Delete",
       "Back",
     ])
     expect(actionMenu.options.some((o) => o.value === "rename")).toBe(false)
+  })
+
+  it("omits UUID from account detail, hides Verify for non-verification benches, and runs Verify flow for verification_required", async () => {
+    const { ctx, rpc, ui, dialogSteps, dialogSnapshots, openUrl } = makePanelHarness({
+      currentSessionID: "sess-1",
+      rpc: {
+        accounts: vi.fn().mockResolvedValue({
+          accounts: [
+            makeAccount(UUID_A, { currentDefault: true, accountEmail: "ok@example.com" }),
+            makeAccount(UUID_B, {
+              accountEmail: "tos@example.com",
+              bench: { kind: "tos_disabled", message: "disabled" },
+            }),
+            makeAccount("verify-me", {
+              accountEmail: "check@example.com",
+              bench: {
+                kind: "verification_required",
+                message: "Please verify your account.",
+                appealUrl: "https://example.com/verify",
+              },
+            }),
+          ],
+        }),
+        accountRetryAfterReview: vi.fn().mockResolvedValue({ ok: true }),
+      },
+    })
+    ui.dialog.select
+      .mockResolvedValueOnce(UUID_B)
+      .mockResolvedValueOnce(undefined)
+      .mockResolvedValueOnce("verify-me")
+      .mockResolvedValueOnce("verify")
+      .mockResolvedValueOnce(undefined)
+    // Dismiss verification dialog, then confirm "Clear & retry".
+    dialogSteps.push({ kind: "close" }, { kind: "confirm" })
+
+    await showAccounts(ctx)
+
+    const listCall = ui.dialog.select.mock.calls[0]?.[0] as {
+      options: Array<{ value: string; description?: string }>
+    }
+    const okOpt = listCall.options.find((opt) => opt.value === UUID_A)
+    expect(okOpt?.description).toBe("[plugin] · verified")
+    expect(okOpt?.description).not.toContain(UUID_A.slice(0, 8))
+
+    const tosOpt = listCall.options.find((opt) => opt.value === UUID_B)
+    expect(tosOpt?.description).toBe("[plugin] · tos disabled")
+    const tosMenu = ui.dialog.select.mock.calls[1]?.[0] as {
+      options: Array<{ value: string }>
+    }
+    expect(tosMenu.options.some((opt) => opt.value === "verify")).toBe(false)
+
+    expect(openUrl).toHaveBeenCalledWith("https://example.com/verify")
+    expect(dialogSnapshots.some((snap) => snap.includes("Account verification required"))).toBe(true)
+    expect(rpc.accountRetryAfterReview).toHaveBeenCalledWith({ accountID: "verify-me" })
   })
 
   it("hides Retry after review when account is not benched", async () => {
@@ -1826,6 +1884,80 @@ describe("showQuota (view-only dialog with r/s/esc)", () => {
     expect(dialogSnapshots[1]).toContain("99.00%")
     expect(rpc.quotaGet).toHaveBeenNthCalledWith(1, { accountID: "system", force: false })
     expect(rpc.quotaGet).toHaveBeenNthCalledWith(2, { accountID: "work", force: false })
+  })
+
+  it("shows compact quota summaries in the switch account picker description and falls back on errors", async () => {
+    const { ctx, rpc, ui, dialogSteps } = makePanelHarness({
+      currentSessionID: "sess-1",
+      now: () => now,
+      rpc: {
+        status: vi.fn().mockResolvedValueOnce({
+          accountCount: 3,
+          defaultAccount: makeAccount("system", { currentDefault: true }),
+          login: { signedIn: true, message: "ok" },
+        }),
+        accounts: vi.fn().mockResolvedValueOnce({
+          accounts: [
+            makeAccount("system", { currentDefault: true }),
+            makeAccount("work", { accountEmail: "work@example.com" }),
+            makeAccount("broken", { accountEmail: "broken@example.com" }),
+          ],
+        }),
+        quotaGet: vi.fn().mockImplementation(async ({ accountID }: { accountID: string }) => {
+          if (accountID === "work") {
+            return {
+              ok: true,
+              accountID,
+              fetchedAt: now,
+              buckets: [
+                { label: "5h", group: "Gemini Models", window: "5h", remainingPercent: 50.2 },
+                { label: "1w", group: "Gemini Models", window: "weekly", remainingPercent: 40.4 },
+                { label: "5h", group: "Claude and GPT models", window: "5h", remainingPercent: 80 },
+                { label: "1w", group: "Claude and GPT models", window: "weekly", remainingPercent: 60 },
+              ],
+            }
+          }
+          if (accountID === "broken") {
+            return { ok: false, accountID, fetchedAt: now, buckets: [], error: "timeout" }
+          }
+          return { ok: true, accountID, fetchedAt: now, buckets: [] }
+        }),
+      },
+    })
+    dialogSteps.push({ kind: "key", key: "s" })
+    ui.dialog.select.mockResolvedValueOnce(undefined)
+
+    await showQuota(ctx)
+
+    const picker = ui.dialog.select.mock.calls[0]?.[0] as {
+      title: string
+      options: Array<{ value: string; description?: string }>
+    }
+    expect(picker.title).toBe("Switch account")
+    expect(picker.options.find((opt) => opt.value === "work")?.description).toBe(
+      "gemini • 5h: 50%, 1w: 40%; claude • 5h: 80%, 1w: 60%",
+    )
+    expect(picker.options.find((opt) => opt.value === "broken")?.description).toBe("[plugin] · verified")
+    expect(rpc.quotaGet).toHaveBeenCalledWith({ accountID: "work", force: false })
+    expect(rpc.quotaGet).toHaveBeenCalledWith({ accountID: "broken", force: false })
+  })
+
+  it("formatQuotaSummary handles grouped, ungrouped, partial, and empty buckets", () => {
+    expect(formatQuotaSummary(undefined)).toBeUndefined()
+    expect(formatQuotaSummary([])).toBeUndefined()
+    expect(
+      formatQuotaSummary([
+        { label: "5h", group: "Gemini Models", window: "5h", remainingPercent: 50 },
+        { label: "1w", group: "Gemini Models", window: "weekly", remainingPercent: 40 },
+        { label: "5h", group: "Claude and GPT models", window: "5h", remainingPercent: 75 },
+      ]),
+    ).toBe("gemini • 5h: 50%, 1w: 40%; claude • 5h: 75%")
+    expect(
+      formatQuotaSummary([
+        { label: "5h", window: "5h", remainingPercent: 90 },
+        { label: "1w", window: "7d", remainingPercent: 85 },
+      ]),
+    ).toBe("5h: 90%, 1w: 85%")
   })
 
   it("emits onQuotaUpdated with accountID snapshots on ok responses and skips failures", async () => {
