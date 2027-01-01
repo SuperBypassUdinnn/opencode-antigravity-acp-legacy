@@ -334,8 +334,9 @@ describe("dashboardMenuOptions", () => {
       "Doctor",
       "Migrate",
     ])
-    expect(options[0]?.description).toContain("session: work@example.com (plugin)")
-    expect(options[0]?.description).toContain("default: system (plugin)")
+    expect(options[0]?.description).toContain("session: work@example.com")
+    expect(options[0]?.description).toContain("default: system")
+    expect(options[0]?.description).not.toContain("(plugin)")
     expect(options[0]?.description).not.toContain("/tmp/work-home")
     expect(options[0]?.description).not.toContain("/real/home")
     expect(options[0]?.description).not.toContain("login")
@@ -376,8 +377,9 @@ describe("statusDescription", () => {
       login: { signedIn: true, message: "signed in" },
       bench: { kind: "verification_required", message: "waiting for identity verification", appealUrl: "https://example.com/appeal" },
     })
-    expect(result).toContain("session: work (plugin)")
-    expect(result).toContain("default: system (plugin)")
+    expect(result).toContain("session: work")
+    expect(result).toContain("default: system")
+    expect(result).not.toContain("(plugin)")
     expect(result).not.toContain("/tmp/work-home")
     expect(result).not.toContain("/real/home")
     expect(result).not.toContain("login")
@@ -391,8 +393,9 @@ describe("statusDescription", () => {
       defaultAccount: { id: UUID_A, home: "/tmp/a-home", builtin: false, ownership: "plugin", currentDefault: true },
       login: { signedIn: false, message: "not signed in" },
     })
-    expect(result).toContain("session: 550e8400 (plugin)")
-    expect(result).toContain("default: 550e8400 (plugin)")
+    expect(result).toContain("session: 550e8400")
+    expect(result).toContain("default: 550e8400")
+    expect(result).not.toContain("(plugin)")
     expect(result).not.toContain("/tmp/a-home")
     expect(result).not.toContain("login")
     expect(result).not.toContain("bench")
@@ -1410,12 +1413,12 @@ describe("showAccounts (Accounts UI, no Create/Rename, zero-account empty state,
     expect(firstList.options.some((opt) => opt.title.includes("Create profile"))).toBe(false)
     expect(firstList.actions?.some((a) => a.title.includes("Create profile"))).toBe(false)
     const systemOption = firstList.options.find((opt) => opt.value === "system")
-    expect(systemOption?.description).toBe("[plugin] · verified")
+    expect(systemOption?.description).toBe("verified")
     expect(systemOption?.description).not.toContain("system")
     const workOption = firstList.options.find((opt) => opt.value === "work")
     expect(workOption?.title).toContain("benched")
     expect(workOption?.title).toContain("work@example.com")
-    expect(workOption?.description).toBe("[plugin] · needs verification")
+    expect(workOption?.description).toBe("needs verification")
     expect(workOption?.description).not.toContain("/tmp/work-home")
 
     const actionMenu = ui.dialog.select.mock.calls[1]?.[0] as {
@@ -1474,11 +1477,11 @@ describe("showAccounts (Accounts UI, no Create/Rename, zero-account empty state,
       options: Array<{ value: string; description?: string }>
     }
     const okOpt = listCall.options.find((opt) => opt.value === UUID_A)
-    expect(okOpt?.description).toBe("[plugin] · verified")
+    expect(okOpt?.description).toBe("verified")
     expect(okOpt?.description).not.toContain(UUID_A.slice(0, 8))
 
     const tosOpt = listCall.options.find((opt) => opt.value === UUID_B)
-    expect(tosOpt?.description).toBe("[plugin] · tos disabled")
+    expect(tosOpt?.description).toBe("tos disabled")
     const tosMenu = ui.dialog.select.mock.calls[1]?.[0] as {
       options: Array<{ value: string }>
     }
@@ -1737,12 +1740,14 @@ describe("showStatus (view-only dialog, zero-account empty state, r/x/esc)", () 
 
     expect(ui.dialog.select).not.toHaveBeenCalled()
     expect(ui.dialog.set).toHaveBeenCalledWith({ size: "medium", centered: true })
-    expect(dialogSnapshots[0]).toContain("Global default: me@example.com (plugin)")
+    expect(dialogSnapshots[0]).toContain("Global default: me@example.com")
+    expect(dialogSnapshots[0]).not.toContain("(plugin)")
     expect(dialogSnapshots[0]).not.toContain("Login:")
     expect(dialogSnapshots[0]).not.toContain("login:")
     expect(dialogSnapshots[0]).toContain("refresh")
     expect(dialogSnapshots[0]).not.toContain("esc close")
-    expect(dialogSnapshots[1]).toContain("Global default: fresh@example.com (plugin)")
+    expect(dialogSnapshots[1]).toContain("Global default: fresh@example.com")
+    expect(dialogSnapshots[1]).not.toContain("(plugin)")
     expect(rpc.status).toHaveBeenNthCalledWith(1, { sessionID: "sess-1" })
     expect(rpc.status).toHaveBeenNthCalledWith(2, { sessionID: "sess-1", force: true })
   })
@@ -1935,9 +1940,9 @@ describe("showQuota (view-only dialog with r/s/esc)", () => {
     }
     expect(picker.title).toBe("Switch account")
     expect(picker.options.find((opt) => opt.value === "work")?.description).toBe(
-      "gemini • 5h: 50%, 1w: 40%; claude • 5h: 80%, 1w: 60%",
+      "G • 5h: 50%, 1w: 40%; C • 5h: 80%, 1w: 60%",
     )
-    expect(picker.options.find((opt) => opt.value === "broken")?.description).toBe("[plugin] · verified")
+    expect(picker.options.find((opt) => opt.value === "broken")?.description).toBe("verified")
     expect(rpc.quotaGet).toHaveBeenCalledWith({ accountID: "work", force: false })
     expect(rpc.quotaGet).toHaveBeenCalledWith({ accountID: "broken", force: false })
   })
@@ -1951,7 +1956,7 @@ describe("showQuota (view-only dialog with r/s/esc)", () => {
         { label: "1w", group: "Gemini Models", window: "weekly", remainingPercent: 40 },
         { label: "5h", group: "Claude and GPT models", window: "5h", remainingPercent: 75 },
       ]),
-    ).toBe("gemini • 5h: 50%, 1w: 40%; claude • 5h: 75%")
+    ).toBe("G • 5h: 50%, 1w: 40%; C • 5h: 75%")
     expect(
       formatQuotaSummary([
         { label: "5h", window: "5h", remainingPercent: 90 },

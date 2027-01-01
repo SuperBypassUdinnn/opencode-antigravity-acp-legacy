@@ -271,11 +271,11 @@ function formatAccountVerificationStatus(account: AccountEntry): string {
 }
 
 function formatAccountDescription(account: AccountEntry): string {
-  return `[${account.ownership}] · ${formatAccountVerificationStatus(account)}`
+  return formatAccountVerificationStatus(account)
 }
 
 /** Compact one-line quota summary for switch-account picker descriptions, e.g.
- * `gemini • 5h: 50%, 1w: 40%; claude • 5h: 80%, 1w: 60%`. */
+ * `G • 5h: 50%, 1w: 40%; C • 5h: 80%, 1w: 60%`. */
 export function formatQuotaSummary(
   buckets:
     | ReadonlyArray<{ label: string; group?: string; window?: string; remainingPercent?: number }>
@@ -312,9 +312,9 @@ export function formatQuotaSummary(
   })
   const segments: string[] = []
   const geminiText = formatTiers(geminiBuckets)
-  if (geminiText !== undefined) segments.push(`gemini • ${geminiText}`)
+  if (geminiText !== undefined) segments.push(`G • ${geminiText}`)
   const claudeText = formatTiers(claudeBuckets)
-  if (claudeText !== undefined) segments.push(`claude • ${claudeText}`)
+  if (claudeText !== undefined) segments.push(`C • ${claudeText}`)
   if (segments.length > 0) return segments.join("; ")
 
   const ungrouped = buckets.filter((b) => b.group === undefined || b.group === "")
@@ -710,8 +710,8 @@ export function statusDescription(status: DashboardStatus): string {
   const sessionLabel = formatAccountDisplayLabel(session)
   const defaultLabel = formatAccountDisplayLabel(status.defaultAccount)
   const parts: string[] = [
-    `session: ${sessionLabel} (${session.ownership})`,
-    `default: ${defaultLabel} (${status.defaultAccount.ownership})`,
+    `session: ${sessionLabel}`,
+    `default: ${defaultLabel}`,
   ]
   if (status.bench !== undefined && status.activeAccount !== undefined) {
     parts.push(`bench: ${status.bench.kind}: ${status.bench.message}`)
@@ -793,9 +793,9 @@ export async function showStatus(ctx: DashboardContext): Promise<void> {
       lines.push(NO_ACCOUNT_EMPTY_MESSAGE)
       lines.push("Runtime: ACP via agy (opencode-antigravity-acp)")
     } else {
-      lines.push(`Global default: ${formatAccountDisplayLabel(result.defaultAccount)} (${result.defaultAccount.ownership})`)
+      lines.push(`Global default: ${formatAccountDisplayLabel(result.defaultAccount)}`)
       if (result.activeAccount !== undefined) {
-        lines.push(`Session account: ${formatAccountDisplayLabel(result.activeAccount)} (${result.activeAccount.ownership})${result.activeAccount.currentDefault ? " (default)" : ""}`)
+        lines.push(`Session account: ${formatAccountDisplayLabel(result.activeAccount)}${result.activeAccount.currentDefault ? " (default)" : ""}`)
       } else if (currentSessionID === undefined) {
         const pendingID = ctx.pendingProfile?.get()
         if (pendingID !== undefined) {
