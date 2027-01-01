@@ -36,6 +36,7 @@ import {
   renderInfoView,
   renderLoginCodeView,
   renderPromptView,
+  renderSettingChoiceView,
   renderWideContent,
   resolveAlertKeyAction,
   resolveConfirmKeyAction,
@@ -555,5 +556,39 @@ describe("renderLoginCodeView", () => {
     } finally {
       vi.useRealTimers()
     }
+  })
+})
+
+describe("renderSettingChoiceView", () => {
+  it("indents wrapped option descriptions inside a padded box aligned with the option label", () => {
+    const node = renderSettingChoiceView({
+      title: "Set Compaction Strategy",
+      description: "Choose where compaction runs.",
+      options: [
+        {
+          value: "in-place",
+          label: "in-place",
+          description: "Reuse the loaded primary session with tool-free gating and automatic aux fallback.",
+          current: true,
+          recommended: true,
+        },
+      ],
+      initialValue: "in-place",
+      theme: THEME,
+      onSelect: vi.fn(),
+      onCancel: vi.fn(),
+    }) as unknown as MockNode
+
+    assertNoNegativeMargins(node)
+    const padded = collectNodes(node, (n) => n.type === "box" && n.props.paddingLeft === 2)
+    const descBox = padded.find((box) =>
+      collectNodes(box, (n) => n.type === "text" && textOf(n).startsWith("Reuse the loaded primary session")).length > 0,
+    )
+    expect(descBox).toBeDefined()
+    const descText = collectNodes(descBox, (n) => n.type === "text")[0]
+    expect(descText ? textOf(descText) : "").toBe(
+      "Reuse the loaded primary session with tool-free gating and automatic aux fallback.",
+    )
+    expect(descText?.props.wrapMode).toBe("word")
   })
 })

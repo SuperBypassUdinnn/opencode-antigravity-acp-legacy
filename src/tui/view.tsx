@@ -457,7 +457,9 @@ export function renderSettingChoiceView(props: {
                 </text>
               </box>
               {option.description !== undefined && option.description !== "" ? (
-                <text fg={props.theme?.textMuted} wrapMode="word">{`  ${option.description}`}</text>
+                <box paddingLeft={2}>
+                  <text fg={props.theme?.textMuted} wrapMode="word">{option.description}</text>
+                </box>
               ) : null}
             </box>
           )

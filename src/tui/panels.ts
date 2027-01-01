@@ -749,6 +749,7 @@ export function dashboardMenuOptions(status: DashboardStatus): { title: string; 
 /** Opens the looping dashboard menu (six areas). */
 export async function showDashboard(ctx: DashboardContext): Promise<void> {
   const { ui, rpc, currentSessionID } = ctx
+  let selectedArea: string | undefined
   while (true) {
     let status: DashboardStatus
     try {
@@ -759,9 +760,11 @@ export async function showDashboard(ctx: DashboardContext): Promise<void> {
     }
     const choice = await openSelectDialog(ui.dialog, {
       title: "Antigravity account dashboard",
+      current: selectedArea,
       options: dashboardMenuOptions(status),
     })
     if (choice === undefined) return
+    selectedArea = choice
     switch (choice) {
       case "status":
         await showStatus(ctx)
@@ -1185,6 +1188,7 @@ async function deleteAccountAction(
  * primary action, no Create profile or Rename actions, and explicit empty state. */
 export async function showAccounts(ctx: DashboardContext): Promise<void> {
   const { rpc, ui, currentSessionID } = ctx
+  let selectedAccountID: string | undefined
 
   while (true) {
     let accounts: AccountEntry[]
@@ -1213,18 +1217,23 @@ export async function showAccounts(ctx: DashboardContext): Promise<void> {
       value: ADD_ACCOUNT_VALUE,
       description: accounts.length === 0 ? NO_ACCOUNT_EMPTY_MESSAGE : "Sign in to add or refresh an Antigravity account",
     })
+    if (selectedAccountID !== undefined && !options.some((option) => option.value === selectedAccountID)) {
+      selectedAccountID = undefined
+    }
 
     let triggered: "add" | "clear-pending" | undefined
     const actions: Array<{
       bind: string
       title: string
       selection: "none"
+      side: "right"
       onTrigger: () => void
     }> = [
       {
         bind: ACCOUNT_ADD_BIND,
         title: "Add account",
         selection: "none",
+        side: "right",
         onTrigger: () => {
           triggered = "add"
           ui.dialog.clear()
@@ -1236,6 +1245,7 @@ export async function showAccounts(ctx: DashboardContext): Promise<void> {
         bind: ACCOUNT_CLEAR_PENDING_BIND,
         title: "Clear pending account",
         selection: "none",
+        side: "right",
         onTrigger: () => {
           triggered = "clear-pending"
           ui.dialog.clear()
@@ -1243,20 +1253,28 @@ export async function showAccounts(ctx: DashboardContext): Promise<void> {
       })
     }
 
-    const choice = await openSelectDialog(ui.dialog, { title: "Accounts", options, actions })
+    const choice = await openSelectDialog(ui.dialog, {
+      title: "Accounts",
+      current: selectedAccountID,
+      options,
+      actions,
+    })
     if (triggered === "clear-pending") {
       await clearPendingAccount(ctx)
       continue
     }
     if (triggered === "add" || choice === ADD_ACCOUNT_VALUE) {
+      selectedAccountID = ADD_ACCOUNT_VALUE
       await showAddAccount(ctx)
       continue
     }
     if (choice === undefined) return
+    selectedAccountID = choice
 
     const account = accounts.find((entry) => entry.id === choice)
     if (account === undefined) continue
     const label = formatAccountDisplayLabel(account)
+    let selectedAction: string | undefined
 
     while (true) {
       const actionOptions: Array<{ title: string; value: string; description?: string }> = [
@@ -1280,12 +1298,17 @@ export async function showAccounts(ctx: DashboardContext): Promise<void> {
         { title: "Delete", value: "delete" },
         { title: "Back", value: "back" },
       )
+      if (selectedAction !== undefined && !actionOptions.some((option) => option.value === selectedAction)) {
+        selectedAction = undefined
+      }
 
       const action = await openSelectDialog(ui.dialog, {
         title: `Account ${label}`,
+        current: selectedAction,
         options: actionOptions,
       })
       if (action === undefined || action === "back" || action === "cancel") break
+      selectedAction = action
 
       switch (action) {
         case "select":
@@ -2010,6 +2033,7 @@ async function editAndSaveSetting(ctx: DashboardContext, view: SettingView): Pro
 }
 
 async function showAdvancedSettings(ctx: DashboardContext): Promise<void> {
+  let selectedKey: string | undefined
   while (true) {
     const loaded = await loadSettingsList(ctx)
     if (loaded === undefined) return
@@ -2017,9 +2041,13 @@ async function showAdvancedSettings(ctx: DashboardContext): Promise<void> {
       (view) => (view.editable || view.locked === true) && ADVANCED_SETTING_KEYS.has(view.key),
     )
     if (advancedEditable.length === 0) return
+    if (selectedKey !== undefined && !advancedEditable.some((view) => view.key === selectedKey)) {
+      selectedKey = undefined
+    }
 
     const choice = await openSelectDialog(ctx.ui.dialog, {
       title: "Advanced settings",
+      current: selectedKey,
       options: advancedEditable.map((view) => ({
         title: formatSettingLabel(view.key),
         value: view.key,
@@ -2027,6 +2055,7 @@ async function showAdvancedSettings(ctx: DashboardContext): Promise<void> {
       })),
     })
     if (choice === undefined) return
+    selectedKey = choice
 
     const view = loaded.settings.find((v) => v.key === choice)
     if (view === undefined) continue
@@ -2037,6 +2066,7 @@ async function showAdvancedSettings(ctx: DashboardContext): Promise<void> {
 /** Settings editor: looping list <-> typed key editor with an Advanced settings submenu. */
 export async function showSettings(ctx: DashboardContext): Promise<void> {
   const { ui } = ctx
+  let selectedSettingKey: string | undefined
 
   while (true) {
     const loaded = await loadSettingsList(ctx)
@@ -2070,12 +2100,17 @@ export async function showSettings(ctx: DashboardContext): Promise<void> {
         description: `${advancedEditable.length} rarely edited setting(s) (version floor, narration, MCP scope, allowlists, revert forks)`,
       })
     }
+    if (selectedSettingKey !== undefined && !options.some((option) => option.value === selectedSettingKey)) {
+      selectedSettingKey = undefined
+    }
 
     const choice = await openSelectDialog(ui.dialog, {
       title: "Settings",
+      current: selectedSettingKey,
       options,
     })
     if (choice === undefined) return
+    selectedSettingKey = choice
 
     if (choice === ADVANCED_SETTINGS_VALUE) {
       await showAdvancedSettings(ctx)
