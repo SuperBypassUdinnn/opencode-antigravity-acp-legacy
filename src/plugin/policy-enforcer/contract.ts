@@ -50,7 +50,7 @@ export interface ExternalPolicyRules {
   readonly sessionRoots?: Readonly<Record<string, string>>
 }
 
-export interface ClaimEntry {
+interface ClaimEntry {
   readonly s: string
   readonly t: number
   readonly r?: string
