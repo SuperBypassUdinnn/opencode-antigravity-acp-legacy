@@ -259,22 +259,29 @@ describe("QuotaService", () => {
     expect(result.fetchedAt).toBe(0)
   })
 
-  it("isolates agy usage in a temporary HOME with only credential state symlinked and cleans it up", async () => {
+  it("isolates agy usage in a temporary HOME with only credential state symlinked and excludes plugin_data", async () => {
     const profileHome = makeRoot()
-    mkdirSync(join(profileHome, ".gemini", "antigravity-cli"), { recursive: true })
+    mkdirSync(join(profileHome, ".gemini", "antigravity-cli", "plugin_data", "policy-enforcer"), { recursive: true })
     writeFileSync(join(profileHome, ".gemini", "antigravity-cli", "antigravity-oauth-token-unified"), "{}", "utf8")
+    writeFileSync(
+      join(profileHome, ".gemini", "antigravity-cli", "plugin_data", "policy-enforcer", "state.json"),
+      "{}",
+      "utf8",
+    )
     mkdirSync(join(profileHome, ".gemini", "config"), { recursive: true })
     writeFileSync(join(profileHome, ".gemini", "config", "mcp_config.json"), "{}", "utf8")
     let observedHome: string | undefined
     let observedCwd: string | undefined
-    let stateLink: string | undefined
+    let tokenLink: string | undefined
+    let pluginDataPresent = true
     let mcpConfigPresent = true
     const run = vi.fn(async (input: CommandRunInput): Promise<CommandResult> => {
       observedHome = input.env.HOME
       observedCwd = input.cwd
       if (observedHome !== undefined) {
-        const link = join(observedHome, ".gemini", "antigravity-cli")
-        if (existsSync(link)) stateLink = readlinkSync(link)
+        const tokenPath = join(observedHome, ".gemini", "antigravity-cli", "antigravity-oauth-token-unified")
+        if (existsSync(tokenPath)) tokenLink = readlinkSync(tokenPath)
+        pluginDataPresent = existsSync(join(observedHome, ".gemini", "antigravity-cli", "plugin_data"))
         mcpConfigPresent = existsSync(join(observedHome, ".gemini", "config", "mcp_config.json"))
       }
       return { code: 0, stdout: structuredOutput, stderr: "" }
@@ -287,8 +294,10 @@ describe("QuotaService", () => {
     expect(observedHome).toBeDefined()
     expect(observedHome).not.toBe(profileHome)
     expect(observedCwd).toBe(observedHome)
-    expect(stateLink).toBe(join(profileHome, ".gemini", "antigravity-cli"))
+    expect(tokenLink).toBe(join(profileHome, ".gemini", "antigravity-cli", "antigravity-oauth-token-unified"))
+    expect(pluginDataPresent).toBe(false)
     expect(mcpConfigPresent).toBe(false)
+    expect(existsSync(join(profileHome, ".gemini", "antigravity-cli", "plugin_data", "policy-enforcer", "state.json"))).toBe(true)
     expect(observedHome !== undefined && existsSync(observedHome)).toBe(false)
   })
 

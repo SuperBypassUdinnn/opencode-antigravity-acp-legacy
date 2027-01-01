@@ -14,7 +14,7 @@
  * identity is returned or persisted -- only bucket summaries.
  */
 
-import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync } from "node:fs"
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 
@@ -33,10 +33,13 @@ type IsolatedQuotaHome = {
 
 /**
  * Build a minimal temporary HOME for `agy usage --json`. Only the profile's
- * credential/state directories are symlinked in; in particular `.gemini/config`
- * (including the globally mirrored `mcp_config.json`) is intentionally absent
- * so the usage command does not spawn every configured MCP server (gopls, docker,
- * genoffice, and so on) on each quota refresh.
+ * credential/state entries are symlinked in; `.gemini/config` (including the
+ * globally mirrored `mcp_config.json`) is intentionally absent so the usage
+ * command does not spawn every configured MCP server (gopls, docker, genoffice,
+ * and so on) on each quota refresh, and `antigravity-cli/plugin_data` is
+ * intentionally excluded so `agy`'s startup orphan-data cleanup
+ * (`plugin_data.go`) never deletes `policy-enforcer`, `deid-adapter`, or
+ * `subagent-reporter` state files when `config/plugins` is absent.
  */
 function prepareIsolatedQuotaHome(profile: ProfileInfo): IsolatedQuotaHome {
   const home = mkdtempSync(join(tmpdir(), "opencode-antigravity-acp-quota-"))
@@ -53,7 +56,12 @@ function prepareIsolatedQuotaHome(profile: ProfileInfo): IsolatedQuotaHome {
     mkdirSync(geminiDir, { recursive: true, mode: 0o700 })
     const sourceStateDir = join(profile.home, ".gemini", "antigravity-cli")
     if (existsSync(sourceStateDir)) {
-      symlinkSync(sourceStateDir, join(geminiDir, "antigravity-cli"), "dir")
+      const targetStateDir = join(geminiDir, "antigravity-cli")
+      mkdirSync(targetStateDir, { recursive: true, mode: 0o700 })
+      for (const entry of readdirSync(sourceStateDir)) {
+        if (entry === "plugin_data") continue
+        symlinkSync(join(sourceStateDir, entry), join(targetStateDir, entry))
+      }
     }
     const sourceConfigDir = join(profile.home, ".config", "antigravity")
     if (existsSync(sourceConfigDir)) {
