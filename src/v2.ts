@@ -13,7 +13,7 @@ import {
   detectShadowSessionAPI,
 } from "./plugin/acp/host/opencode-shadow-subagent"
 import { selectToolDisplay } from "./plugin/acp/tool-display"
-import { createOpencodeMcpCatalog } from "./plugin/acp/host/opencode-mcp-catalog"
+import { createOpencodeMcpCatalog, createMcpServerSelection } from "./plugin/acp/host/opencode-mcp-catalog"
 import { createOpencodePermissionGateway } from "./plugin/acp/host/opencode-permission-gateway"
 import { applyPromptPolicy } from "./plugin/acp/host/opencode-prompt-policy"
 import type { AcpToolNarrationMode } from "./plugin/acp/dialect"
@@ -25,18 +25,27 @@ import { ACP_STATIC_CATALOG, mergeCatalog } from "./plugin/acp/catalog"
 import { acpModelLimits } from "./plugin/acp/model-limits"
 import { acpRepresentativeWireId, acpVariantSettings, groupAcpModelFamilies } from "./plugin/acp/model-families"
 import { probeAgentPresence } from "./plugin/acp/agent-presence"
-import type { CredentialSource, ToolPartGateway } from "./plugin/acp/ports"
+import type { CredentialSource, McpCatalog, ToolPartGateway } from "./plugin/acp/ports"
 import { AGY_OVERLAY_TEXT, buildAgyOverlay } from "./plugin/acp/agy-overlay"
 import { createPromptPolicy } from "./plugin/acp/prompt-policy"
 import { filterExposedTools, isHardDenylisted, isToolAllowlisted } from "./plugin/expose/allowlist"
 import { isRecord } from "./plugin/expose/guards"
+import { computeBridgeCatalogSignature } from "./plugin/expose/catalog-signature"
+import {
+  createMcpCatalogRefreshController,
+  type McpCatalogRefreshController,
+} from "./plugin/expose/catalog-refresh"
 import { CAPABILITIES } from "./plugin/expose/capabilities/gamepad-list"
 import {
   createBridgedCallTracker,
   detectSessionToolAPI,
+  selectMcpToolDefinitions,
   startLocalToolBridgeServer,
   type LocalToolBridgeServerHandle,
 } from "./plugin/expose/host-server"
+import { detectMcpHostAPI } from "./plugin/expose/mcp-host"
+import type { McpHostPrompt, McpHostResource, McpHostResourceTemplate } from "./plugin/expose/mcp-host"
+import { planBridge, type McpBridgeRuntimeStatus } from "./plugin/expose/bridge-plan"
 import { configureFileSink, createLogger } from "./plugin/logger"
 import { loadConfigState } from "./plugin/config/index"
 import { managedGeminiDir } from "./plugin/config/schema"
@@ -228,6 +237,14 @@ export const AntigravityV2Plugin = Plugin.define({
       }) => Promise<void>
     }
     const lifetime = new AbortController()
+    // Task 8: sessions observed through model.request hooks in bridge mode,
+    // used to anchor the catalog signature to a live OpenCode session.
+    let lastObservedSessionID: string | undefined
+    const observedSessionIDs = new Set<string>()
+    const observeSession = (sessionID: string): void => {
+      observedSessionIDs.add(sessionID)
+      if (lastObservedSessionID === undefined) lastObservedSessionID = sessionID
+    }
     const sessionForm = (ctx.session as unknown as { form?: unknown } | undefined)?.form
     const formAPI: AcpFormAPI | undefined =
       sessionForm !== null && typeof sessionForm === "object"
@@ -272,22 +289,102 @@ export const AntigravityV2Plugin = Plugin.define({
     const bridgedCalls = createBridgedCallTracker()
     const exposeEnabled = acpConfig.acp_tool_expose === true
     const exposeAllowlist = acpConfig.acp_tool_expose_allowlist ?? []
+    const mcpTransport = acpConfig.acp_mcp_transport
+    const isBridgeMode = mcpTransport === "bridge"
+    const mcpHostDetection = detectMcpHostAPI(ctx.mcp)
+    const plan = planBridge({
+      transport: mcpTransport,
+      toolExposeEnabled: exposeEnabled,
+      allowlist: exposeAllowlist,
+      sessionToolAvailable: sessionToolAPI !== undefined,
+      mcpHost: { available: mcpHostDetection.available, missing: mcpHostDetection.missing },
+    })
+    for (const diagnostic of plan.diagnostics) {
+      onDiagnostic(diagnostic.level, diagnostic.message, diagnostic.fields)
+    }
     let manager: ProfileRuntimeManager | undefined
     let bridgeServer: LocalToolBridgeServerHandle | undefined
-    if (exposeEnabled && exposeAllowlist.length > 0 && sessionToolAPI !== undefined) {
-      try {
-        bridgeServer = await startLocalToolBridgeServer({
-          sessionTool: sessionToolAPI,
-          allowlist: exposeAllowlist,
-          resolveSessionContext: (conversationId) => manager?.resolveSessionContext(conversationId),
-          listAgents: () => listBridgeAgents(ctx.agent),
-          bridgedCalls,
-          onDiagnostic,
-        })
-      } catch (error) {
-        onDiagnostic("warn", "ACP: failed to start LocalToolBridgeServer; continuing without OpenCode tool bridge", {
-          error: error instanceof Error ? error.name : String(error),
-        })
+    // Bridge runtime status captured for Task 7 Doctor wiring. Populated in
+    // bridge mode only; native mode leaves it undefined. Task 8 populates
+    // reloadFailures.
+    let bridgeRuntimeStatus: McpBridgeRuntimeStatus | undefined
+    if (mcpTransport === "native") {
+      // Native mode: keep the existing loopback server start condition and do
+      // not pass MCP surfaces or the host API into the server.
+      if (exposeEnabled && exposeAllowlist.length > 0 && sessionToolAPI !== undefined) {
+        try {
+          bridgeServer = await startLocalToolBridgeServer({
+            sessionTool: sessionToolAPI,
+            allowlist: exposeAllowlist,
+            resolveSessionContext: (conversationId) => manager?.resolveSessionContext(conversationId),
+            isSessionCompacting: (sessionID) => manager?.isCompactionActive(sessionID) ?? false,
+            listAgents: () => listBridgeAgents(ctx.agent),
+            bridgedCalls,
+            onDiagnostic,
+          })
+        } catch (error) {
+          onDiagnostic("warn", "ACP: failed to start LocalToolBridgeServer; continuing without OpenCode tool bridge", {
+            error: error instanceof Error ? error.name : String(error),
+          })
+        }
+      }
+    } else {
+      // Bridge mode: start the loopback server when the plan says so (even
+      // without acp_tool_expose), wiring the MCP host API and selected
+      // surfaces into the server. Never fall back to native MCP.
+      if (plan.startServer && sessionToolAPI !== undefined) {
+        try {
+          bridgeServer = await startLocalToolBridgeServer({
+            sessionTool: sessionToolAPI,
+            allowlist: plan.toolAllowlist,
+            resolveSessionContext: (conversationId) => manager?.resolveSessionContext(conversationId),
+            isSessionCompacting: (sessionID) => manager?.isCompactionActive(sessionID) ?? false,
+            listAgents: () => listBridgeAgents(ctx.agent),
+            bridgedCalls,
+            onDiagnostic,
+            mcp: {
+              listServers: () => mcpSelection.names(),
+              ...(mcpHostDetection.api !== undefined ? { host: mcpHostDetection.api } : {}),
+              surfaces: plan.mcpSurfaces ?? ["tools"],
+            },
+          })
+          bridgeRuntimeStatus = {
+            transport: "bridge",
+            active: true,
+            surfaces: plan.mcpSurfaces ?? ["tools"],
+            degraded: plan.degraded,
+            missingHostApis: [...plan.missingHostApis],
+            failClosedReason: plan.failClosedReason,
+            mirrorDiagnostics: [],
+            reloadFailures: [],
+          }
+        } catch (error) {
+          onDiagnostic("warn", "ACP: failed to start LocalToolBridgeServer in bridge mode; failing closed", {
+            error: error instanceof Error ? error.name : String(error),
+          })
+          bridgeServer = undefined
+          bridgeRuntimeStatus = {
+            transport: "bridge",
+            active: false,
+            surfaces: [],
+            degraded: plan.degraded,
+            missingHostApis: [...plan.missingHostApis],
+            failClosedReason: "bridge_start_failed",
+            mirrorDiagnostics: [],
+            reloadFailures: [],
+          }
+        }
+      } else if (!plan.startServer) {
+        bridgeRuntimeStatus = {
+          transport: "bridge",
+          active: false,
+          surfaces: [],
+          degraded: plan.degraded,
+          missingHostApis: [...plan.missingHostApis],
+          failClosedReason: plan.failClosedReason,
+          mirrorDiagnostics: [],
+          reloadFailures: [],
+        }
       }
     }
     let exposedToolIds = new Set<string>()
@@ -297,13 +394,22 @@ export const AntigravityV2Plugin = Plugin.define({
       if (bridgeServer === undefined || sessionToolAPI === undefined) return undefined
       try {
         const defs = await sessionToolAPI.definitions()
-        const exposed = filterExposedTools(defs, exposeAllowlist)
+        const exposed = filterExposedTools(defs, plan.toolAllowlist)
         const ids = exposed.map((tool) => tool.id)
         const seen = new Set(ids)
+        if (mcpTransport === "bridge") {
+          const selectedServers = await mcpSelection.names()
+          const mcpTools = selectMcpToolDefinitions(defs, selectedServers)
+          for (const tool of mcpTools) {
+            if (seen.has(tool.id)) continue
+            ids.push(tool.id)
+            seen.add(tool.id)
+          }
+        }
         for (const factory of Object.values(CAPABILITIES)) {
           const adapter = factory()
           if (seen.has(adapter.toolName)) continue
-          if (!isToolAllowlisted({ id: adapter.id, name: adapter.toolName }, exposeAllowlist)) continue
+          if (!isToolAllowlisted({ id: adapter.id, name: adapter.toolName }, plan.toolAllowlist)) continue
           ids.push(adapter.toolName)
           seen.add(adapter.toolName)
         }
@@ -323,9 +429,6 @@ export const AntigravityV2Plugin = Plugin.define({
         })
         return undefined
       }
-    }
-    if (bridgeServer !== undefined) {
-      await refreshExposedTools()
     }
     const isToolPermitted = (toolName: string): boolean => {
       if (isHardDenylisted({ id: toolName, name: toolName })) return false
@@ -433,13 +536,26 @@ export const AntigravityV2Plugin = Plugin.define({
         return []
       },
     }
-    const acpMcp = createOpencodeMcpCatalog({
+    const acpMcp: McpCatalog =
+      mcpTransport === "bridge"
+        ? { list: async () => [], signature: () => "" }
+        : createOpencodeMcpCatalog({
+            transform: acpMcpTransform,
+            list: () => ctx.mcp.list(),
+            include: acpConfig.acp_mcp_include,
+            exclude: acpConfig.acp_mcp_exclude,
+            onDiagnostic,
+          })
+    const mcpSelection = createMcpServerSelection({
       transform: acpMcpTransform,
       list: () => ctx.mcp.list(),
       include: acpConfig.acp_mcp_include,
       exclude: acpConfig.acp_mcp_exclude,
       onDiagnostic,
     })
+    if (bridgeServer !== undefined) {
+      await refreshExposedTools()
+    }
 
     const acpTransportConfig = {
       agyPath: acpConfig.agy_path,
@@ -450,6 +566,7 @@ export const AntigravityV2Plugin = Plugin.define({
       permissionFallback: acpConfig.acp_permission_fallback,
       mcpScope: acpConfig.acp_mcp_scope,
       geminiDir: acpConfig.acp_gemini_dir,
+      mcpTransport: acpConfig.acp_mcp_transport,
       homeMirror: acpConfig.acp_home_mirror,
       disableTelemetry: true,
       maxConcurrentChildren: acpConfig.acp_max_concurrent_children,
@@ -466,11 +583,17 @@ export const AntigravityV2Plugin = Plugin.define({
       revertPruneOnRecycle: acpConfig.acp_revert_prune_on_recycle,
       toolExposure: {
         enabled: exposeEnabled,
-        allowlist: exposeAllowlist,
+        allowlist: plan.toolAllowlist,
         ...(bridgeServer !== undefined
           ? {
               bridgeUrl: bridgeServer.url,
               bridgeToken: bridgeServer.token,
+              ...(mcpTransport === "bridge"
+                ? {
+                    resolveBridgeToken: (sessionID: string) => bridgeServer?.mintSessionToken(sessionID),
+                    mcpSurfaces: plan.mcpSurfaces,
+                  }
+                : {}),
               isToolPermitted,
             }
           : {}),
@@ -535,11 +658,129 @@ export const AntigravityV2Plugin = Plugin.define({
         shellBridged: nativeShellBridged,
       },
       healthStore,
+      // Bridge-mode mirror events flow into the runtime bridge status so
+      // Doctor reports ignored entries, cleanup outcomes, and custom-root
+      // warnings. Message strings only; no secrets or raw home paths.
+      onMcpMirrorEvent: (event) => {
+        if (bridgeRuntimeStatus === undefined) return
+        // Avoid unbounded duplicate strings across repeated stack creation.
+        if (bridgeRuntimeStatus.mirrorDiagnostics.includes(event.message)) return
+        try {
+          bridgeRuntimeStatus.mirrorDiagnostics.push(event.message)
+        } catch (error) {
+          onDiagnostic("debug", "ACP: failed to record MCP mirror event", {
+            error: error instanceof Error ? error.message : String(error),
+          })
+        }
+      },
+      onSessionCleared: (sessionID) => {
+        bridgeServer?.revokeSessionToken(sessionID)
+      },
     })
     manager.setNativeSubagentBridged(nativeSubagentBridged)
     // The manager resolves session -> profile -> persistent gemini root, so it
     // backs the shadow bridge's events lookups from here on.
     const activeManager = manager
+    // Task 8: debounced bridge MCP catalog refresh (bridge mode only). Created
+    // after the manager and bridge status are available; disposed in cleanup.
+    let refresher: McpCatalogRefreshController | undefined
+    if (isBridgeMode && bridgeRuntimeStatus !== undefined) {
+      const computeSignature = async (): Promise<string | undefined> => {
+        if (lastObservedSessionID === undefined) return undefined
+        const ids = await refreshExposedTools()
+        if (ids === undefined) {
+          throw new Error("ACP: bridge exposed tool refresh unavailable; deferring catalog signature")
+        }
+        const selectedServers = await mcpSelection.names()
+        const selectedSet = new Set(selectedServers)
+        let resources: McpHostResource[] = []
+        let templates: McpHostResourceTemplate[] = []
+        let prompts: McpHostPrompt[] = []
+        if (mcpHostDetection.api !== undefined) {
+          try {
+            const resourceData = await mcpHostDetection.api.resources({ sessionID: lastObservedSessionID })
+            resources = resourceData.resources ?? []
+            templates = resourceData.templates ?? []
+          } catch (error) {
+            onDiagnostic("debug", "ACP: bridge catalog signature: host resources metadata unavailable", {
+              error: error instanceof Error ? error.name : String(error),
+            })
+          }
+          try {
+            const promptData = await mcpHostDetection.api.prompts({ sessionID: lastObservedSessionID })
+            prompts = promptData ?? []
+          } catch (error) {
+            onDiagnostic("debug", "ACP: bridge catalog signature: host prompts metadata unavailable", {
+              error: error instanceof Error ? error.name : String(error),
+            })
+          }
+        }
+        return computeBridgeCatalogSignature({
+          servers: selectedServers,
+          toolIds: ids,
+          resources: resources.filter((r) => selectedSet.has(r.server)),
+          templates: templates.filter((t) => selectedSet.has(t.server)),
+          prompts: prompts.filter((p) => selectedSet.has(p.server)),
+        })
+      }
+
+      const recordReloadFailure = (message: string): void => {
+        if (bridgeRuntimeStatus.reloadFailures?.includes(message)) return
+        bridgeRuntimeStatus.reloadFailures?.push(message)
+      }
+
+      const onChanged = async (signature: string): Promise<void> => {
+        const selectedServers = await mcpSelection.names()
+        onDiagnostic("debug", "ACP: bridge catalog signature changed; refreshing agy MCP descriptors", {
+          serverCount: selectedServers.length,
+        })
+        const result = activeManager.refreshMcpCatalog()
+        if (result.failed > 0) {
+          recordReloadFailure(`bridge MCP catalog refresh failed on ${result.failed} stack(s)`)
+          onDiagnostic("warn", "ACP: bridge MCP catalog refresh partially failed", {
+            refreshed: result.refreshed,
+            failed: result.failed,
+          })
+        }
+      }
+
+      refresher = createMcpCatalogRefreshController({
+        computeSignature,
+        onChanged,
+        onDiagnostic,
+        onReloadFailure: (message: string): void => {
+          recordReloadFailure(message)
+        },
+      })
+    }
+    // Task 8: observe tool transforms in bridge mode and trigger a catalog
+    // refresh check. The callback never mutates tools; it only asks the
+    // refresher to recompute the catalog signature on the next debounce tick.
+    if (
+      isBridgeMode &&
+      refresher !== undefined &&
+      ctx.tool !== undefined &&
+      typeof ctx.tool.transform === "function"
+    ) {
+      try {
+        const reg = await ctx.tool.transform(() => {
+          try {
+            refresher.trigger("tool-transform")
+          } catch (error) {
+            onDiagnostic("warn", "ACP: bridge catalog refresh trigger failed", {
+              error: error instanceof Error ? error.name : String(error),
+            })
+          }
+        })
+        if (typeof reg.dispose === "function") {
+          registrations.push(reg)
+        }
+      } catch (error) {
+        onDiagnostic("warn", "ACP: failed to register bridge tool transform observer", {
+          error: error instanceof Error ? error.name : String(error),
+        })
+      }
+    }
     resolveSubagentEvents = (sessionID) => activeManager.subagentEventsPath(sessionID)
     const profileService = new ProfileService({
       paths,
@@ -632,6 +873,11 @@ export const AntigravityV2Plugin = Plugin.define({
       configDirectory: paths.configDir,
       env: process.env,
       resolveBuiltinHome,
+      hostCapabilities: {
+        sessionTool: sessionToolAPI !== undefined,
+        mcpHost: mcpHostDetection.available,
+        toolPart: toolPartAPI !== undefined,
+      },
     })
     const emptyDoctorReport = (): DoctorReport => {
       return {
@@ -662,6 +908,14 @@ export const AntigravityV2Plugin = Plugin.define({
           bridgeInjected: false,
           capabilities: [],
           hostToolExecuteSupported: sessionToolAPI !== undefined,
+        },
+        mcp: {
+          transport: acpConfig.acp_mcp_transport,
+          bridge: { active: false, surfaces: [], degraded: false, missingHostApis: [] },
+          ignoredHomeMirrorEntries: [],
+          customRootWarnings: [],
+          mirrorDiagnostics: [],
+          reloadFailures: [],
         },
         staleSessionMappings: [],
         renameWarnings: [],
@@ -703,8 +957,28 @@ export const AntigravityV2Plugin = Plugin.define({
         sessionBindings,
         healthStore,
         host: ctx.session,
+        mcpHost: ctx.mcp,
         probeAgy,
         legacyAccountsStatus: legacyAccounts,
+        // Snapshot of the runtime bridge status: copy arrays so Doctor
+        // collection stays read-only even if the status is later mutated.
+        mcpBridgeStatus:
+          bridgeRuntimeStatus !== undefined
+            ? {
+                transport: bridgeRuntimeStatus.transport,
+                active: bridgeRuntimeStatus.active,
+                surfaces: [...bridgeRuntimeStatus.surfaces],
+                degraded: bridgeRuntimeStatus.degraded,
+                missingHostApis: [...bridgeRuntimeStatus.missingHostApis],
+                ...(bridgeRuntimeStatus.failClosedReason !== undefined
+                  ? { failClosedReason: bridgeRuntimeStatus.failClosedReason }
+                  : {}),
+                mirrorDiagnostics: [...bridgeRuntimeStatus.mirrorDiagnostics],
+                ...(bridgeRuntimeStatus.reloadFailures !== undefined
+                  ? { reloadFailures: [...bridgeRuntimeStatus.reloadFailures] }
+                  : {}),
+              }
+            : undefined,
       })
     }
     const dashboardRpc = await registerDashboardRpc(ctx, {
@@ -732,6 +1006,12 @@ export const AntigravityV2Plugin = Plugin.define({
     const startupAccounts = await profileService.list()
     const legacyMode = acpConfig.acp_gemini_dir !== "" || acpConfig.acp_mcp_scope !== "managed"
     const noAccountsConfigured = startupAccounts.length === 0 && !legacyMode
+    // Bridge mode with a user-owned or legacy Gemini root: warn once at
+    // startup without modifying any user files. Runtime-manager re-emits this
+    // per stack and Doctor reflects it in the mcp section.
+    if (mcpTransport === "bridge" && legacyMode) {
+      onDiagnostic("warn", "acp_mcp_transport is bridge with a user-owned or legacy Gemini root; native MCP configuration there may still load while bridge remains active, and no user files are modified")
+    }
 
     // Register the antigravity-acp provider with static ACP catalog models.
     registrations.push(await ctx.provider.transform((editor) => {
@@ -809,6 +1089,15 @@ export const AntigravityV2Plugin = Plugin.define({
         async (event) => {
           event.headers["x-opencode-session-id"] = event.sessionID
           event.headers["x-opencode-acp-kind"] = event.kind
+          if (isBridgeMode) {
+            const sessionID = event.sessionID
+            if (typeof sessionID === "string") {
+              observeSession(sessionID)
+              if (refresher !== undefined && refresher.baselineSignature() === undefined) {
+                refresher.trigger("session-observed")
+              }
+            }
+          }
           const modelRef = (event as { model?: { variant?: string } }).model
           const variant = modelRef?.variant
           if (variant) {
@@ -888,6 +1177,7 @@ export const AntigravityV2Plugin = Plugin.define({
       clearActiveRouter(routerGeneration, locationKey)
       lifetime.abort(new Error("Antigravity plugin disposed"))
       subagentSessions.dispose?.()
+      refresher?.dispose()
       await bridgeServer?.close()
       for (const reg of registrations) {
         await reg.dispose?.().catch((error: unknown) => {
@@ -904,10 +1194,28 @@ export const AntigravityV2Plugin = Plugin.define({
     // cancel pending forms when an OpenCode session is deleted or archived.
     void (async () => {
       for await (const event of ctx.event.subscribe({ signal: lifetime.signal })) {
+        // Task 8: host-emitted MCP surface changes trigger a debounced catalog
+        // refresh check (bridge mode only). Older hosts may never emit these;
+        // read the shape structurally.
+        const eventType = (event as { type?: unknown }).type
+        if (eventType === "mcp.resources.changed" || eventType === "mcp.prompts.changed") {
+          if (isBridgeMode) {
+            refresher?.trigger(eventType)
+          }
+          continue
+        }
         if (event.type !== "session.deleted" && event.type !== "session.archived") continue
         const sessionID = event.data?.sessionID
         if (typeof sessionID !== "string") continue
+        if (observedSessionIDs.has(sessionID)) {
+          observedSessionIDs.delete(sessionID)
+          if (lastObservedSessionID === sessionID) {
+            lastObservedSessionID =
+              observedSessionIDs.size > 0 ? [...observedSessionIDs][0]! : undefined
+          }
+        }
         subagentSessions.onParentTurnEnd?.({ openCodeSessionID: sessionID, outcome: "cancelled" })
+        bridgeServer?.revokeSessionToken(sessionID)
         await activeManager.clearSession(sessionID)
         await acpFormGateway.cancelAll(sessionID).catch((error) => {
           onDiagnostic("warn", "ACP: failed to cancel pending forms", {

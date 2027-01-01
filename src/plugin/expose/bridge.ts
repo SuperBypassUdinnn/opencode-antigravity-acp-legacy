@@ -20,8 +20,9 @@ import { fileURLToPath } from "node:url"
 import { dirname, join } from "node:path"
 
 import type { AcpMcpServer } from "../acp/ports"
+import type { BridgeSurface } from "./mcp-host"
 
-import { normalizeAllowlist } from "./aggregator"
+import { normalizeAllowlist, normalizeSurfaces } from "./aggregator"
 import { HARD_DENYLIST, expandAllowlistTokens } from "./allowlist"
 import { nonEmptyString } from "./guards"
 
@@ -48,12 +49,17 @@ export function buildBridgeEntry(opts: {
   allowlist: string[]
   bridgeUrl?: string
   bridgeToken?: string
+  mcpSurfaces?: ReadonlyArray<BridgeSurface>
 }): AcpMcpServer | null {
   const bridgeUrl = nonEmptyString(opts.bridgeUrl)
   const bridgeToken = nonEmptyString(opts.bridgeToken)
   if (bridgeUrl !== undefined && bridgeToken !== undefined) {
     const effective = expandAllowlistTokens(opts.allowlist).filter((token) => !HARD_DENYLIST.has(token))
-    if (effective.length === 0) return null
+    let surfaces: BridgeSurface[] | undefined
+    if (opts.mcpSurfaces !== undefined) {
+      surfaces = normalizeSurfaces(opts.mcpSurfaces)
+    }
+    if (effective.length === 0 && surfaces === undefined) return null
     return {
       name: BRIDGE_NAME,
       command: "node",
@@ -62,6 +68,7 @@ export function buildBridgeEntry(opts: {
         { name: "ACP_TOOL_EXPOSE_ALLOWLIST", value: effective.join(",") },
         { name: "ACP_TOOL_BRIDGE_URL", value: bridgeUrl },
         { name: "ACP_TOOL_BRIDGE_TOKEN", value: bridgeToken },
+        ...(surfaces !== undefined ? [{ name: "ACP_MCP_SURFACES", value: surfaces.join(",") }] : []),
       ],
     }
   }

@@ -3,7 +3,7 @@
 // Key Components: DIALOG_CARD_INSET, DialogCardTheme, DialogFooterActionItem, InfoViewKeyEvent, resolveInfoKeyAction, resolveConfirmKeyAction, resolveLoginCodeKeyAction, resolveAlertKeyAction, renderWideContent, renderInfoView, renderAlertView, renderConfirmView, renderPromptView, renderLoginCodeView, renderProfileBadge
 /** @jsxImportSource @opentui/solid */
 
-import { createSignal } from "solid-js"
+import { createRenderEffect, createSignal, getOwner, onCleanup } from "solid-js"
 import { useKeyboard, type JSX } from "@opentui/solid"
 import type { Plugin } from "@opencode/plugin/tui"
 
@@ -20,9 +20,31 @@ export interface DialogCardTheme {
 }
 
 export interface DialogFooterActionItem {
-  readonly title: string
+  readonly title: string | (() => string)
   readonly key: string
   readonly onTrigger?: () => void
+}
+
+export interface SettingChoiceOption {
+  readonly value: string
+  readonly label: string
+  readonly description?: string
+  readonly current?: boolean
+  readonly recommended?: boolean
+  readonly locked?: boolean
+  readonly lockedReason?: string
+}
+
+interface FocusInputRef {
+  readonly isDestroyed?: boolean
+  readonly value?: string
+  readonly editorView?: { setScrollMargin?(margin: number): void }
+  focus(): void
+  gotoLineEnd?(): void
+}
+
+interface HighlightBoxRef {
+  backgroundColor?: unknown
 }
 
 export interface InfoViewKeyEvent {
@@ -90,6 +112,19 @@ export function resolveLoginCodeKeyAction(
   return undefined
 }
 
+/** Pure key dispatcher for setting choice cards with keyboard navigation. */
+export function resolveSettingChoiceKeyAction(
+  key: InfoViewKeyEvent,
+): "prev" | "next" | "select" | "cancel" | undefined {
+  if (hasModifier(key)) return undefined
+  const name = key.name.toLowerCase()
+  if (name === "up" || name === "k") return "prev"
+  if (name === "down" || name === "j") return "next"
+  if (name === "return") return "select"
+  if (name === "escape") return "cancel"
+  return undefined
+}
+
 /** Pure key dispatcher for alert cards with optional copy and single-key bindings. */
 export function resolveAlertKeyAction(
   key: InfoViewKeyEvent,
@@ -109,6 +144,13 @@ export function resolveAlertKeyAction(
   return resolveInfoKeyAction(key, extraBindings)
 }
 
+// tsconfig.json uses jsx: "react-jsx" (no babel-preset-solid), so passing a
+// signal accessor directly lets @opentui/solid's insert() bind it inside
+// createRenderEffect for live terminal updates.
+function reactiveText(value: string | (() => string)): string {
+  return value as unknown as string
+}
+
 function renderFooterActionItem(item: DialogFooterActionItem, theme?: DialogCardTheme) {
   return (
     <box
@@ -118,7 +160,7 @@ function renderFooterActionItem(item: DialogFooterActionItem, theme?: DialogCard
       flexShrink={0}
       onMouseUp={item.onTrigger}
     >
-      <text fg={theme?.textBase}>{item.title}</text>
+      <text fg={theme?.textBase}>{reactiveText(item.title)}</text>
       <text fg={theme?.textMuted}>{" " + item.key}</text>
     </box>
   )
@@ -316,6 +358,127 @@ export function renderConfirmView(props: {
   })
 }
 
+/** Renders a choice dialog card for boolean/enum settings with full detail,
+ * per-option explanations, recommendation hints, and locked-option guards. */
+export function renderSettingChoiceView(props: {
+  readonly title: string
+  readonly description?: string
+  readonly options: readonly SettingChoiceOption[]
+  readonly initialValue?: string
+  readonly theme?: DialogCardTheme
+  readonly onSelect: (value: string) => void
+  readonly onCancel: () => void
+}) {
+  const initialIndex = Math.max(
+    0,
+    props.options.findIndex((option) => option.value === props.initialValue),
+  )
+  const [focusedIndex, setFocusedIndex] = createSignal(initialIndex)
+  const [lockedFeedback, setLockedFeedback] = createSignal<string | undefined>(undefined)
+
+  const trySelect = (index: number) => {
+    const option = props.options[index]
+    if (option === undefined) return
+    if (option.locked === true) {
+      setFocusedIndex(index)
+      setLockedFeedback(option.lockedReason ?? `${option.label} is locked on this OpenCode host.`)
+      return
+    }
+    props.onSelect(option.value)
+  }
+
+  useKeyboard((key) => {
+    const action = resolveSettingChoiceKeyAction(key)
+    if (action === undefined) return
+    key.preventDefault()
+    key.stopPropagation()
+    if (action === "cancel") {
+      props.onCancel()
+      return
+    }
+    if (action === "prev") {
+      if (props.options.length === 0) return
+      setLockedFeedback(undefined)
+      setFocusedIndex((idx) => (idx - 1 + props.options.length) % props.options.length)
+      return
+    }
+    if (action === "next") {
+      if (props.options.length === 0) return
+      setLockedFeedback(undefined)
+      setFocusedIndex((idx) => (idx + 1) % props.options.length)
+      return
+    }
+    trySelect(focusedIndex())
+  })
+
+  const rowNodes: Array<HighlightBoxRef | undefined> = []
+  if (getOwner() !== null) {
+    createRenderEffect(() => {
+      const active = focusedIndex()
+      for (let i = 0; i < rowNodes.length; i += 1) {
+        const node = rowNodes[i]
+        if (node === undefined) continue
+        node.backgroundColor = i === active ? props.theme?.footerBg : undefined
+      }
+    })
+  }
+
+  const children = (
+    <box flexDirection="column" gap={1}>
+      {props.description !== undefined ? (
+        <text fg={props.theme?.textMuted} wrapMode="word">{props.description}</text>
+      ) : null}
+      <box flexDirection="column">
+        {props.options.map((option, idx) => {
+          const tags: string[] = []
+          if (option.current === true) tags.push("current")
+          if (option.recommended === true) tags.push("recommended")
+          if (option.locked === true) tags.push("locked")
+          const suffix = tags.length > 0 ? ` (${tags.join(", ")})` : ""
+          const isLocked = option.locked === true
+          return (
+            <box
+              flexDirection="column"
+              paddingLeft={1}
+              paddingRight={1}
+              backgroundColor={idx === initialIndex ? props.theme?.footerBg : undefined}
+              ref={(node: HighlightBoxRef) => {
+                rowNodes[idx] = node
+                node.backgroundColor = focusedIndex() === idx ? props.theme?.footerBg : undefined
+              }}
+              onMouseUp={() => trySelect(idx)}
+            >
+              <box flexDirection="row">
+                <text fg={isLocked ? props.theme?.textMuted : props.theme?.textBase}>
+                  {reactiveText(() => (focusedIndex() === idx ? "> " : "  "))}
+                </text>
+                <text fg={isLocked ? props.theme?.textMuted : props.theme?.textBase}>
+                  {`${option.label}${suffix}`}
+                </text>
+              </box>
+              {option.description !== undefined && option.description !== "" ? (
+                <text fg={props.theme?.textMuted} wrapMode="word">{`  ${option.description}`}</text>
+              ) : null}
+            </box>
+          )
+        })}
+      </box>
+      <text fg={props.theme?.textMuted} wrapMode="word">{reactiveText(() => lockedFeedback() ?? "")}</text>
+    </box>
+  )
+
+  return renderDialogCardShell({
+    title: props.title,
+    theme: props.theme,
+    onClose: props.onCancel,
+    footerActions: [
+      { title: "move", key: "up/down" },
+      { title: "select", key: "enter", onTrigger: () => trySelect(focusedIndex()) },
+    ],
+    children,
+  })
+}
+
 /** Renders a single-line prompt dialog card with a focused input and submit footer action. */
 export function renderPromptView(props: {
   readonly title: string
@@ -327,8 +490,14 @@ export function renderPromptView(props: {
   readonly onCancel: () => void
 }) {
   const [value, setValue] = createSignal(props.initialValue ?? "")
+  let hasInput = false
+  let inputRef: FocusInputRef | undefined
   const submit = (raw?: string) => {
-    props.onSubmit(raw ?? value())
+    if (raw !== undefined) {
+      props.onSubmit(raw)
+      return
+    }
+    props.onSubmit(hasInput ? value() : (inputRef?.value ?? value()))
   }
   const handleKey = (key: HandledKeyEvent) => {
     if (hasModifier(key)) return
@@ -349,22 +518,53 @@ export function renderPromptView(props: {
     if (key.defaultPrevented) return
     handleKey(key)
   })
-  const children = [
-    ...(props.description !== undefined
-      ? [<text fg={props.theme?.textMuted} wrapMode="word">{props.description}</text>]
-      : []),
-    <input
-      focused={true}
-      placeholder={props.placeholder}
-      value={value()}
-      onInput={(next) => setValue(next)}
-      onSubmit={(next) => {
-        setValue(next)
-        submit(next)
-      }}
-      onKeyDown={handleKey}
-    />,
-  ]
+  const children = (
+    <box flexDirection="column" gap={1}>
+      {props.description !== undefined ? (
+        <text fg={props.theme?.textMuted} wrapMode="word">{props.description}</text>
+      ) : null}
+      <box
+        flexDirection="row"
+        paddingLeft={1}
+        paddingRight={1}
+        height={1}
+        backgroundColor={props.theme?.footerBg}
+      >
+        <input
+          ref={(r: FocusInputRef) => {
+            inputRef = r
+            r.editorView?.setScrollMargin?.(0)
+            setTimeout(() => {
+              if (!inputRef || r.isDestroyed) return
+              r.editorView?.setScrollMargin?.(0)
+              r.focus()
+              r.gotoLineEnd?.()
+            }, 1)
+          }}
+          flexGrow={1}
+          focused={true}
+          placeholder={props.placeholder}
+          placeholderColor={props.theme?.textMuted}
+          backgroundColor="transparent"
+          focusedBackgroundColor="transparent"
+          textColor={props.theme?.textBase}
+          focusedTextColor={props.theme?.textBase}
+          cursorColor={props.theme?.textBase}
+          value={props.initialValue}
+          onInput={(next) => {
+            hasInput = true
+            setValue(next)
+          }}
+          onSubmit={(next) => {
+            hasInput = true
+            setValue(next)
+            submit(next)
+          }}
+          onKeyDown={handleKey}
+        />
+      </box>
+    </box>
+  )
   return renderDialogCardShell({
     title: props.title,
     theme: props.theme,
@@ -390,16 +590,42 @@ export function renderLoginCodeView(props: {
 }) {
   const [code, setCode] = createSignal("")
   const [copyFeedback, setCopyFeedback] = createSignal<string | undefined>(undefined)
+  const [copyLabel, setCopyLabel] = createSignal<string>("copy url")
+  let copyResetTimer: ReturnType<typeof setTimeout> | undefined
+  let inputRef: FocusInputRef | undefined
+  if (getOwner() !== null) {
+    onCleanup(() => {
+      if (copyResetTimer !== undefined) {
+        clearTimeout(copyResetTimer)
+        copyResetTimer = undefined
+      }
+    })
+  }
   const triggerCopy = () => {
     const copied = props.onCopyUrl()
+    if (copyResetTimer !== undefined) {
+      clearTimeout(copyResetTimer)
+      copyResetTimer = undefined
+    }
     if (copied === true) {
       setCopyFeedback("Copied URL to clipboard.")
+      setCopyLabel("copied!")
+      copyResetTimer = setTimeout(() => {
+        setCopyLabel("copy url")
+        copyResetTimer = undefined
+      }, 2_000)
     } else if (copied === false) {
       setCopyFeedback("Clipboard unavailable; copy the URL manually.")
+      setCopyLabel("copy failed")
+      copyResetTimer = setTimeout(() => {
+        setCopyLabel("copy url")
+        copyResetTimer = undefined
+      }, 2_000)
     }
   }
   const submit = (raw?: string) => {
-    const trimmed = (raw ?? code()).trim()
+    const candidate = raw ?? (code() !== "" ? code() : (inputRef?.value ?? ""))
+    const trimmed = candidate.trim()
     if (trimmed === "") return
     props.onSubmit(trimmed)
   }
@@ -422,35 +648,58 @@ export function renderLoginCodeView(props: {
     if (key.defaultPrevented) return
     handleKey(key)
   })
-  const displayedStatus = () => copyFeedback() ?? props.statusMessage
-  const children = [
-    <text fg={props.theme?.textMuted} wrapMode="word">{props.intro}</text>,
-    <text fg={props.theme?.textBase} wrapMode="char">{props.url}</text>,
-    ...(displayedStatus() !== undefined && displayedStatus() !== ""
-      ? [<text fg={props.theme?.textMuted} wrapMode="word">{displayedStatus()}</text>]
-      : []),
-    <text fg={props.theme?.textMuted} wrapMode="word">
-      {props.codePrompt ?? "Paste the authorization code below:"}
-    </text>,
-    <input
-      id="antigravity-login-code"
-      focused={true}
-      placeholder={props.placeholder ?? "Authorization code"}
-      value={code()}
-      onInput={(next) => setCode(next)}
-      onSubmit={(next) => {
-        setCode(next)
-        submit(next)
-      }}
-      onKeyDown={handleKey}
-    />,
-  ]
+  const displayedStatus = () => copyFeedback() ?? props.statusMessage ?? ""
+  const children = (
+    <box flexDirection="column" gap={1}>
+      <text fg={props.theme?.textMuted} wrapMode="word">{props.intro}</text>
+      <text fg={props.theme?.textBase} wrapMode="char">{props.url}</text>
+      <text fg={props.theme?.textMuted} wrapMode="word">{reactiveText(displayedStatus)}</text>
+      <text fg={props.theme?.textMuted} wrapMode="word">
+        {props.codePrompt ?? "Paste the authorization code below:"}
+      </text>
+      <box
+        flexDirection="row"
+        paddingLeft={1}
+        paddingRight={1}
+        height={1}
+        backgroundColor={props.theme?.footerBg}
+      >
+        <input
+          id="antigravity-login-code"
+          ref={(r: FocusInputRef) => {
+            inputRef = r
+            r.editorView?.setScrollMargin?.(0)
+            setTimeout(() => {
+              if (!inputRef || r.isDestroyed) return
+              r.editorView?.setScrollMargin?.(0)
+              r.focus()
+            }, 1)
+          }}
+          flexGrow={1}
+          focused={true}
+          placeholder={props.placeholder ?? "Authorization code"}
+          placeholderColor={props.theme?.textMuted}
+          backgroundColor="transparent"
+          focusedBackgroundColor="transparent"
+          textColor={props.theme?.textBase}
+          focusedTextColor={props.theme?.textBase}
+          cursorColor={props.theme?.textBase}
+          onInput={(next) => setCode(next)}
+          onSubmit={(next) => {
+            setCode(next)
+            submit(next)
+          }}
+          onKeyDown={handleKey}
+        />
+      </box>
+    </box>
+  )
   return renderDialogCardShell({
     title: props.title,
     theme: props.theme,
     onClose: props.onCancel,
     footerActions: [
-      { title: "copy url", key: props.copyHint ?? "alt+c", onTrigger: triggerCopy },
+      { title: () => copyLabel(), key: props.copyHint ?? "alt+c", onTrigger: triggerCopy },
       { title: "submit", key: "enter", onTrigger: () => submit() },
     ],
     children,

@@ -3,6 +3,7 @@
 // Key Components: DEFAULT_HOME_MIRROR_ENTRIES, validateMirrorEntry, ensureHomeMirror
 
 import {
+  existsSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
@@ -16,11 +17,14 @@ import {
 } from "node:fs"
 import { tmpdir } from "node:os"
 import { join, relative } from "node:path"
-import { afterEach, describe, expect, it } from "vitest"
+import { afterEach, beforeEach, describe, expect, it } from "vitest"
 
 import {
   DEFAULT_HOME_MIRROR_ENTRIES,
+  MCP_CONFIG_MIRROR_ENTRY,
+  cleanupBridgeMcpMirrorLink,
   ensureHomeMirror,
+  isMcpConfigMirrorEntry,
   validateMirrorEntry,
 } from "./home-mirror"
 
@@ -304,5 +308,172 @@ describe("ensureHomeMirror", () => {
     expect(readFileSync(externalFile, "utf8")).toBe("external-data")
     expect(() => lstatSync(`${fileLink}.pre-mirror-backup`)).toThrow()
     expect(() => lstatSync(`${dirLink}.pre-mirror-backup`)).toThrow()
+  })
+})
+
+describe("MCP_CONFIG_MIRROR_ENTRY and isMcpConfigMirrorEntry", () => {
+  it("exports the config/mcp_config.json mirror entry constant", () => {
+    expect(MCP_CONFIG_MIRROR_ENTRY).toBe("config/mcp_config.json")
+  })
+
+  it("accepts the default mcp_config entry and rejects everything else", () => {
+    expect(isMcpConfigMirrorEntry("config/mcp_config.json")).toBe(true)
+    expect(isMcpConfigMirrorEntry("config/skills.json")).toBe(false)
+    expect(isMcpConfigMirrorEntry("config/./mcp_config.json")).toBe(false)
+    expect(isMcpConfigMirrorEntry("../escape")).toBe(false)
+    expect(isMcpConfigMirrorEntry("")).toBe(false)
+  })
+})
+
+describe("cleanupBridgeMcpMirrorLink", () => {
+  const mirrorInput = (geminiRoot: string, userGeminiRoot: string) => ({
+    geminiRoot,
+    userGeminiRoot,
+    onDiagnostic: (level: string, message: string) => diagnostics.push({ level, message }),
+  })
+  let diagnostics: Array<{ level: string; message: string }> = []
+
+  beforeEach(() => {
+    diagnostics = []
+  })
+
+  it("reports missing when the mirror target does not exist", () => {
+    const root = makeRoot()
+    const result = cleanupBridgeMcpMirrorLink(mirrorInput(join(root, "profile"), join(root, "user")))
+    expect(result).toEqual({ entry: "config/mcp_config.json", status: "missing", target: join(root, "profile", "config", "mcp_config.json") })
+    expect(diagnostics).toEqual([{ level: "debug", message: expect.stringContaining("absent") }])
+  })
+
+  it("removes a plugin-owned symlink pointing at the expected user source", () => {
+    const root = makeRoot()
+    const userGemini = join(root, "user", ".gemini")
+    const profileGemini = join(root, "profile", ".gemini")
+    mkdirSync(join(userGemini, "config"), { recursive: true })
+    writeFileSync(join(userGemini, "config", "mcp_config.json"), "{}", "utf8")
+    mkdirSync(join(profileGemini, "config"), { recursive: true })
+    const target = join(profileGemini, "config", "mcp_config.json")
+    symlinkSync(join(userGemini, "config", "mcp_config.json"), target, "file")
+
+    const result = cleanupBridgeMcpMirrorLink(mirrorInput(profileGemini, userGemini))
+
+    expect(result).toEqual({ entry: "config/mcp_config.json", status: "removed", target })
+    expect(() => lstatSync(target)).toThrow()
+    expect(diagnostics.some((d) => d.level === "debug")).toBe(true)
+    // The user source is never modified.
+    expect(readFileSync(join(userGemini, "config", "mcp_config.json"), "utf8")).toBe("{}")
+  })
+
+  it("removes a relative plugin-owned symlink resolving to the expected source", () => {
+    const root = makeRoot()
+    const userGemini = join(root, "user", ".gemini")
+    const profileGemini = join(root, "profile", ".gemini")
+    const targetDir = join(profileGemini, "config")
+    mkdirSync(join(userGemini, "config"), { recursive: true })
+    writeFileSync(join(userGemini, "config", "mcp_config.json"), "{}", "utf8")
+    mkdirSync(targetDir, { recursive: true })
+    const target = join(targetDir, "mcp_config.json")
+    symlinkSync(join(userGemini, "config", "mcp_config.json"), target, "file")
+
+    const result = cleanupBridgeMcpMirrorLink(mirrorInput(profileGemini, userGemini))
+
+    expect(result.status).toBe("removed")
+    expect(() => lstatSync(target)).toThrow()
+  })
+
+  it("leaves a foreign symlink untouched with a warning", () => {
+    const root = makeRoot()
+    const userGemini = join(root, "user", ".gemini")
+    const profileGemini = join(root, "profile", ".gemini")
+    const foreign = join(root, "foreign-mcp.json")
+    writeFileSync(foreign, "{}", "utf8")
+    mkdirSync(join(userGemini, "config"), { recursive: true })
+    writeFileSync(join(userGemini, "config", "mcp_config.json"), "{}", "utf8")
+    mkdirSync(join(profileGemini, "config"), { recursive: true })
+    const target = join(profileGemini, "config", "mcp_config.json")
+    symlinkSync(foreign, target, "file")
+
+    const result = cleanupBridgeMcpMirrorLink(mirrorInput(profileGemini, userGemini))
+
+    expect(result).toEqual({ entry: "config/mcp_config.json", status: "foreign-symlink", target, reason: `points to ${foreign}` })
+    expect(readlinkSync(target)).toBe(foreign)
+    expect(readFileSync(foreign, "utf8")).toBe("{}")
+    expect(diagnostics.some((d) => d.level === "warn")).toBe(true)
+  })
+
+  it("leaves a regular file untouched with a warning and never deletes user data", () => {
+    const root = makeRoot()
+    const userGemini = join(root, "user", ".gemini")
+    const profileGemini = join(root, "profile", ".gemini")
+    mkdirSync(join(userGemini, "config"), { recursive: true })
+    mkdirSync(join(profileGemini, "config"), { recursive: true })
+    const target = join(profileGemini, "config", "mcp_config.json")
+    writeFileSync(target, '{"native": true}', "utf8")
+
+    const result = cleanupBridgeMcpMirrorLink(mirrorInput(profileGemini, userGemini))
+
+    expect(result).toEqual({ entry: "config/mcp_config.json", status: "regular-file", target, reason: "left untouched" })
+    expect(readFileSync(target, "utf8")).toBe('{"native": true}')
+    expect(diagnostics.some((d) => d.level === "warn")).toBe(true)
+  })
+
+  it("leaves an empty regular file untouched with a debug diagnostic", () => {
+    const root = makeRoot()
+    const userGemini = join(root, "user", ".gemini")
+    const profileGemini = join(root, "profile", ".gemini")
+    mkdirSync(join(userGemini, "config"), { recursive: true })
+    mkdirSync(join(profileGemini, "config"), { recursive: true })
+    const target = join(profileGemini, "config", "mcp_config.json")
+    writeFileSync(target, "", "utf8")
+
+    const result = cleanupBridgeMcpMirrorLink(mirrorInput(profileGemini, userGemini))
+
+    expect(result).toEqual({
+      entry: "config/mcp_config.json",
+      status: "regular-file",
+      target,
+      reason: "empty file left untouched",
+    })
+    expect(readFileSync(target, "utf8")).toBe("")
+    expect(diagnostics.every((d) => d.level === "debug")).toBe(true)
+  })
+
+  it("leaves a directory untouched with a warning", () => {
+    const root = makeRoot()
+    const userGemini = join(root, "user", ".gemini")
+    const profileGemini = join(root, "profile", ".gemini")
+    mkdirSync(join(profileGemini, "config", "mcp_config.json"), { recursive: true })
+
+    const result = cleanupBridgeMcpMirrorLink(mirrorInput(profileGemini, userGemini))
+
+    expect(result.status).toBe("regular-file")
+    expect(lstatSync(join(profileGemini, "config", "mcp_config.json")).isDirectory()).toBe(true)
+    expect(diagnostics.some((d) => d.level === "warn")).toBe(true)
+  })
+
+  it("reports error without deleting anything when the target path is not statable", () => {
+    const root = makeRoot()
+    const file = join(root, "not-a-directory")
+    writeFileSync(file, "x", "utf8")
+
+    const result = cleanupBridgeMcpMirrorLink(mirrorInput(file, join(root, "user", ".gemini")))
+
+    expect(result.status).toBe("error")
+    expect(result.reason).toBeDefined()
+    expect(lstatSync(file).isFile()).toBe(true)
+    expect(diagnostics.some((d) => d.level === "warn")).toBe(true)
+  })
+
+  it("never writes into the user gemini root", () => {
+    const root = makeRoot()
+    const userGemini = join(root, "user", ".gemini")
+    const profileGemini = join(root, "profile", ".gemini")
+    mkdirSync(join(profileGemini, "config"), { recursive: true })
+    const target = join(profileGemini, "config", "mcp_config.json")
+    symlinkSync(join(userGemini, "config", "mcp_config.json"), target, "file")
+
+    cleanupBridgeMcpMirrorLink(mirrorInput(profileGemini, userGemini))
+
+    expect(existsSync(join(userGemini, "config", "mcp_config.json"))).toBe(false)
+    expect(() => lstatSync(join(userGemini, "config", "mcp_config.json.pre-mirror-backup"))).toThrow()
   })
 })

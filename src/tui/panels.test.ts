@@ -39,6 +39,7 @@ import {
   formatAccountShortID,
   formatDoctorReport,
   formatQuotaCacheState,
+  formatQuotaSummary,
   formatResetStamp,
   formatSettingPromptDescription,
   formatSettingProvenance,
@@ -333,8 +334,9 @@ describe("dashboardMenuOptions", () => {
       "Doctor",
       "Migrate",
     ])
-    expect(options[0]?.description).toContain("session: work@example.com (plugin)")
-    expect(options[0]?.description).toContain("default: system (plugin)")
+    expect(options[0]?.description).toContain("session: work@example.com")
+    expect(options[0]?.description).toContain("default: system")
+    expect(options[0]?.description).not.toContain("(plugin)")
     expect(options[0]?.description).not.toContain("/tmp/work-home")
     expect(options[0]?.description).not.toContain("/real/home")
     expect(options[0]?.description).not.toContain("login")
@@ -375,8 +377,9 @@ describe("statusDescription", () => {
       login: { signedIn: true, message: "signed in" },
       bench: { kind: "verification_required", message: "waiting for identity verification", appealUrl: "https://example.com/appeal" },
     })
-    expect(result).toContain("session: work (plugin)")
-    expect(result).toContain("default: system (plugin)")
+    expect(result).toContain("session: work")
+    expect(result).toContain("default: system")
+    expect(result).not.toContain("(plugin)")
     expect(result).not.toContain("/tmp/work-home")
     expect(result).not.toContain("/real/home")
     expect(result).not.toContain("login")
@@ -390,8 +393,9 @@ describe("statusDescription", () => {
       defaultAccount: { id: UUID_A, home: "/tmp/a-home", builtin: false, ownership: "plugin", currentDefault: true },
       login: { signedIn: false, message: "not signed in" },
     })
-    expect(result).toContain("session: 550e8400 (plugin)")
-    expect(result).toContain("default: 550e8400 (plugin)")
+    expect(result).toContain("session: 550e8400")
+    expect(result).toContain("default: 550e8400")
+    expect(result).not.toContain("(plugin)")
     expect(result).not.toContain("/tmp/a-home")
     expect(result).not.toContain("login")
     expect(result).not.toContain("bench")
@@ -436,6 +440,14 @@ describe("formatDoctorReport", () => {
         },
         toolParts: { mode: "narration", narration: "summary" },
         expose: { enabled: false, allowlist: [], bridgeInjected: false, capabilities: [] },
+        mcp: {
+          transport: "native",
+          bridge: { active: false, surfaces: [], degraded: false, missingHostApis: [] },
+          ignoredHomeMirrorEntries: [],
+          customRootWarnings: [],
+          mirrorDiagnostics: [],
+          reloadFailures: [],
+        },
         staleSessionMappings: [],
         renameWarnings: [],
         incidents: [{ scope: "runtime", message: "spawn warning", appealUrl: "https://example.com/incident" }],
@@ -461,6 +473,7 @@ describe("formatDoctorReport", () => {
     expect(output).toContain("https://example.com/incident")
     expect(output).toContain("copy-only")
     expect(output).toContain("Tool exposure: disabled")
+    expect(output).toContain("MCP transport: native")
   })
 
   it("falls back to the short account ID when no active account email is attached", () => {
@@ -485,6 +498,14 @@ describe("formatDoctorReport", () => {
       compaction: { configured: "opencode-managed", bounds: { percentMin: 50, percentMax: 95, tokenFloor: 131072 } },
       toolParts: { mode: "narration", narration: "summary" },
       expose: { enabled: false, allowlist: [], bridgeInjected: false, capabilities: [] },
+      mcp: {
+        transport: "native",
+        bridge: { active: false, surfaces: [], degraded: false, missingHostApis: [] },
+        ignoredHomeMirrorEntries: [],
+        customRootWarnings: [],
+        mirrorDiagnostics: [],
+        reloadFailures: [],
+      },
       staleSessionMappings: [],
       renameWarnings: [],
       incidents: [],
@@ -519,6 +540,14 @@ describe("formatDoctorReport", () => {
       compaction: { configured: "85%", bounds: { percentMin: 50, percentMax: 95, tokenFloor: 131072 } },
       toolParts: { mode: "narration", narration: "summary" },
       expose: { enabled: false, allowlist: [], bridgeInjected: false, capabilities: [] },
+      mcp: {
+        transport: "native",
+        bridge: { active: false, surfaces: [], degraded: false, missingHostApis: [] },
+        ignoredHomeMirrorEntries: [],
+        customRootWarnings: [],
+        mirrorDiagnostics: [],
+        reloadFailures: [],
+      },
       staleSessionMappings: [],
       renameWarnings: [],
       incidents: [],
@@ -527,6 +556,255 @@ describe("formatDoctorReport", () => {
     expect(output).toContain("static until refreshed")
     expect(output).toContain("not reachable")
     expect(output).toContain("copy-only")
+  })
+
+  it("reports native MCP transport without bridge lines", () => {
+    const output = formatDoctorReport(
+      {
+        agy: { path: "/usr/bin/agy", reachable: true },
+        acp: { available: true, capabilities: [] },
+        activeProfile: undefined,
+        benches: [],
+        config: { usable: true, diagnostics: [], ignoredKeys: [], provenance: {} },
+        deid: {
+          integration: false,
+          mode: "partial",
+          active: false,
+          vaultDetected: false,
+          vaultReadable: false,
+          hooks: [],
+          diagnostics: [],
+          strict: {
+            denyRulesArmed: false,
+            mediaListSource: "off",
+            mediaExtensionCount: 0,
+            inboundScan: "off",
+          },
+        },
+        migrationBackups: [],
+        legacyArtifacts: [],
+        compaction: { configured: "opencode-managed", bounds: { percentMin: 50, percentMax: 95, tokenFloor: 131072 } },
+        toolParts: { mode: "narration", narration: "summary" },
+        expose: { enabled: false, allowlist: [], bridgeInjected: false, capabilities: [] },
+        mcp: {
+          transport: "native",
+          bridge: { active: false, surfaces: [], degraded: false, missingHostApis: [] },
+          ignoredHomeMirrorEntries: [],
+          customRootWarnings: [],
+          mirrorDiagnostics: [],
+          reloadFailures: [],
+        },
+        staleSessionMappings: [],
+        renameWarnings: [],
+        incidents: [],
+      },
+      now,
+    )
+    expect(output).toContain("MCP transport: native")
+    expect(output).not.toContain("active surfaces")
+    expect(output).not.toContain("Ignored home mirror entries")
+    expect(output).not.toContain("Custom root warning")
+    expect(output).not.toContain("Mirror diagnostic")
+  })
+
+  it("reports bridge with full MCP surfaces", () => {
+    const output = formatDoctorReport(
+      {
+        agy: { path: "/usr/bin/agy", reachable: true },
+        acp: { available: true, capabilities: [] },
+        activeProfile: undefined,
+        benches: [],
+        config: { usable: true, diagnostics: [], ignoredKeys: [], provenance: {} },
+        deid: {
+          integration: false,
+          mode: "partial",
+          active: false,
+          vaultDetected: false,
+          vaultReadable: false,
+          hooks: [],
+          diagnostics: [],
+          strict: {
+            denyRulesArmed: false,
+            mediaListSource: "off",
+            mediaExtensionCount: 0,
+            inboundScan: "off",
+          },
+        },
+        migrationBackups: [],
+        legacyArtifacts: [],
+        compaction: { configured: "opencode-managed", bounds: { percentMin: 50, percentMax: 95, tokenFloor: 131072 } },
+        toolParts: { mode: "narration", narration: "summary" },
+        expose: { enabled: false, allowlist: [], bridgeInjected: false, capabilities: [] },
+        mcp: {
+          transport: "bridge",
+          bridge: { active: true, surfaces: ["tools", "resources", "prompts"], degraded: false, missingHostApis: [] },
+          ignoredHomeMirrorEntries: [],
+          customRootWarnings: [],
+          mirrorDiagnostics: [],
+          reloadFailures: [],
+        },
+        staleSessionMappings: [],
+        renameWarnings: [],
+        incidents: [],
+      },
+      now,
+    )
+    expect(output).toContain("MCP transport: bridge")
+    expect(output).toContain("active surfaces: tools, resources, prompts")
+    expect(output).not.toContain("degraded")
+  })
+
+  it("reports degraded bridge with missing host API names", () => {
+    const output = formatDoctorReport(
+      {
+        agy: { path: "/usr/bin/agy", reachable: true },
+        acp: { available: true, capabilities: [] },
+        activeProfile: undefined,
+        benches: [],
+        config: { usable: true, diagnostics: [], ignoredKeys: [], provenance: {} },
+        deid: {
+          integration: false,
+          mode: "partial",
+          active: false,
+          vaultDetected: false,
+          vaultReadable: false,
+          hooks: [],
+          diagnostics: [],
+          strict: {
+            denyRulesArmed: false,
+            mediaListSource: "off",
+            mediaExtensionCount: 0,
+            inboundScan: "off",
+          },
+        },
+        migrationBackups: [],
+        legacyArtifacts: [],
+        compaction: { configured: "opencode-managed", bounds: { percentMin: 50, percentMax: 95, tokenFloor: 131072 } },
+        toolParts: { mode: "narration", narration: "summary" },
+        expose: { enabled: false, allowlist: [], bridgeInjected: false, capabilities: [] },
+        mcp: {
+          transport: "bridge",
+          bridge: {
+            active: true,
+            surfaces: ["tools"],
+            degraded: true,
+            missingHostApis: ["resources", "readResource", "prompts", "prompt"],
+          },
+          ignoredHomeMirrorEntries: [],
+          customRootWarnings: [],
+          mirrorDiagnostics: [],
+          reloadFailures: [],
+        },
+        staleSessionMappings: [],
+        renameWarnings: [],
+        incidents: [],
+      },
+      now,
+    )
+    expect(output).toContain("MCP transport: bridge")
+    expect(output).toContain("Bridge: degraded (tools-only; missing: resources, readResource, prompts, prompt)")
+  })
+
+  it("reports fail-closed bridge with the reason", () => {
+    const output = formatDoctorReport(
+      {
+        agy: { path: "/usr/bin/agy", reachable: true },
+        acp: { available: true, capabilities: [] },
+        activeProfile: undefined,
+        benches: [],
+        config: { usable: true, diagnostics: [], ignoredKeys: [], provenance: {} },
+        deid: {
+          integration: false,
+          mode: "partial",
+          active: false,
+          vaultDetected: false,
+          vaultReadable: false,
+          hooks: [],
+          diagnostics: [],
+          strict: {
+            denyRulesArmed: false,
+            mediaListSource: "off",
+            mediaExtensionCount: 0,
+            inboundScan: "off",
+          },
+        },
+        migrationBackups: [],
+        legacyArtifacts: [],
+        compaction: { configured: "opencode-managed", bounds: { percentMin: 50, percentMax: 95, tokenFloor: 131072 } },
+        toolParts: { mode: "narration", narration: "summary" },
+        expose: { enabled: false, allowlist: [], bridgeInjected: false, capabilities: [] },
+        mcp: {
+          transport: "bridge",
+          bridge: {
+            active: false,
+            surfaces: [],
+            degraded: false,
+            missingHostApis: [],
+            failClosedReason: "missing_session_tool",
+          },
+          ignoredHomeMirrorEntries: [],
+          customRootWarnings: [],
+          mirrorDiagnostics: [],
+          reloadFailures: [],
+        },
+        staleSessionMappings: [],
+        renameWarnings: [],
+        incidents: [],
+      },
+      now,
+    )
+    expect(output).toContain("MCP transport: bridge")
+    expect(output).toContain("Bridge: inactive (fail-closed: missing_session_tool)")
+  })
+
+  it("reports ignored mirror entries, custom root warnings, and mirror diagnostics", () => {
+    const output = formatDoctorReport(
+      {
+        agy: { path: "/usr/bin/agy", reachable: true },
+        acp: { available: true, capabilities: [] },
+        activeProfile: undefined,
+        benches: [],
+        config: { usable: true, diagnostics: [], ignoredKeys: [], provenance: {} },
+        deid: {
+          integration: false,
+          mode: "partial",
+          active: false,
+          vaultDetected: false,
+          vaultReadable: false,
+          hooks: [],
+          diagnostics: [],
+          strict: {
+            denyRulesArmed: false,
+            mediaListSource: "off",
+            mediaExtensionCount: 0,
+            inboundScan: "off",
+          },
+        },
+        migrationBackups: [],
+        legacyArtifacts: [],
+        compaction: { configured: "opencode-managed", bounds: { percentMin: 50, percentMax: 95, tokenFloor: 131072 } },
+        toolParts: { mode: "narration", narration: "summary" },
+        expose: { enabled: false, allowlist: [], bridgeInjected: false, capabilities: [] },
+        mcp: {
+          transport: "bridge",
+          bridge: { active: true, surfaces: ["tools"], degraded: false, missingHostApis: [] },
+          ignoredHomeMirrorEntries: ["config/mcp_config.json"],
+          customRootWarnings: [
+            "acp_mcp_transport is bridge but the effective config uses a user-owned or legacy Gemini root",
+          ],
+          mirrorDiagnostics: ['acp_home_mirror entry "config/mcp_config.json" is ignored while bridge transport is active'],
+          reloadFailures: [],
+        },
+        staleSessionMappings: [],
+        renameWarnings: [],
+        incidents: [],
+      },
+      now,
+    )
+    expect(output).toContain("Ignored home mirror entries: config/mcp_config.json")
+    expect(output).toContain("Custom root warning:")
+    expect(output).toContain("Mirror diagnostic:")
+    expect(output).not.toContain("Reload failure")
   })
 })
 
@@ -697,7 +975,11 @@ function makePanelHarness(overrides: {
         queueMicrotask(() => {
           mockKeyboardHandlers.length = 0
           const node = render()
-          dialogSnapshots.push(JSON.stringify(node))
+          dialogSnapshots.push(
+            JSON.stringify(node, (key, value: unknown) =>
+              key === "children" && typeof value === "function" ? (value as () => unknown)() : value,
+            ),
+          )
           const step = dialogSteps.shift() ?? { kind: "close" }
           const actions = step.kind === "sequence" ? step.actions : [step]
           for (const action of actions) {
@@ -1134,11 +1416,13 @@ describe("showAccounts (Accounts UI, no Create/Rename, zero-account empty state,
     expect(firstList.options.some((opt) => opt.title === "Add account...")).toBe(true)
     expect(firstList.options.some((opt) => opt.title.includes("Create profile"))).toBe(false)
     expect(firstList.actions?.some((a) => a.title.includes("Create profile"))).toBe(false)
+    const systemOption = firstList.options.find((opt) => opt.value === "system")
+    expect(systemOption?.description).toBe("verified")
+    expect(systemOption?.description).not.toContain("system")
     const workOption = firstList.options.find((opt) => opt.value === "work")
     expect(workOption?.title).toContain("benched")
     expect(workOption?.title).toContain("work@example.com")
-    expect(workOption?.description).toContain("[plugin]")
-    expect(workOption?.description).toContain("verification_required")
+    expect(workOption?.description).toBe("needs verification")
     expect(workOption?.description).not.toContain("/tmp/work-home")
 
     const actionMenu = ui.dialog.select.mock.calls[1]?.[0] as {
@@ -1150,11 +1434,66 @@ describe("showAccounts (Accounts UI, no Create/Rename, zero-account empty state,
       "Use for this session",
       "Set default",
       "Re-auth",
+      "Verify",
       "Retry after review",
       "Delete",
       "Back",
     ])
     expect(actionMenu.options.some((o) => o.value === "rename")).toBe(false)
+  })
+
+  it("omits UUID from account detail, hides Verify for non-verification benches, and runs Verify flow for verification_required", async () => {
+    const { ctx, rpc, ui, dialogSteps, dialogSnapshots, openUrl } = makePanelHarness({
+      currentSessionID: "sess-1",
+      rpc: {
+        accounts: vi.fn().mockResolvedValue({
+          accounts: [
+            makeAccount(UUID_A, { currentDefault: true, accountEmail: "ok@example.com" }),
+            makeAccount(UUID_B, {
+              accountEmail: "tos@example.com",
+              bench: { kind: "tos_disabled", message: "disabled" },
+            }),
+            makeAccount("verify-me", {
+              accountEmail: "check@example.com",
+              bench: {
+                kind: "verification_required",
+                message: "Please verify your account.",
+                appealUrl: "https://example.com/verify",
+              },
+            }),
+          ],
+        }),
+        accountRetryAfterReview: vi.fn().mockResolvedValue({ ok: true }),
+      },
+    })
+    ui.dialog.select
+      .mockResolvedValueOnce(UUID_B)
+      .mockResolvedValueOnce(undefined)
+      .mockResolvedValueOnce("verify-me")
+      .mockResolvedValueOnce("verify")
+      .mockResolvedValueOnce(undefined)
+    // Dismiss verification dialog, then confirm "Clear & retry".
+    dialogSteps.push({ kind: "close" }, { kind: "confirm" })
+
+    await showAccounts(ctx)
+
+    const listCall = ui.dialog.select.mock.calls[0]?.[0] as {
+      options: Array<{ value: string; description?: string }>
+    }
+    const okOpt = listCall.options.find((opt) => opt.value === UUID_A)
+    expect(okOpt?.description).toBe("verified")
+    expect(okOpt?.description).not.toContain(UUID_A.slice(0, 8))
+
+    const tosOpt = listCall.options.find((opt) => opt.value === UUID_B)
+    expect(tosOpt?.description).toBe("tos disabled")
+    const tosMenu = ui.dialog.select.mock.calls[1]?.[0] as {
+      options: Array<{ value: string }>
+    }
+    expect(tosMenu.options.some((opt) => opt.value === "verify")).toBe(false)
+
+    expect(openUrl).toHaveBeenCalledWith("https://example.com/verify")
+    expect(dialogSnapshots.some((snap) => snap.includes("Account verification required"))).toBe(true)
+    expect(rpc.accountRetryAfterReview).toHaveBeenCalledWith({ accountID: "verify-me" })
   })
 
   it("hides Retry after review when account is not benched", async () => {
@@ -1405,12 +1744,14 @@ describe("showStatus (view-only dialog, zero-account empty state, r/x/esc)", () 
 
     expect(ui.dialog.select).not.toHaveBeenCalled()
     expect(ui.dialog.set).toHaveBeenCalledWith({ size: "medium", centered: true })
-    expect(dialogSnapshots[0]).toContain("Global default: me@example.com (plugin)")
+    expect(dialogSnapshots[0]).toContain("Global default: me@example.com")
+    expect(dialogSnapshots[0]).not.toContain("(plugin)")
     expect(dialogSnapshots[0]).not.toContain("Login:")
     expect(dialogSnapshots[0]).not.toContain("login:")
     expect(dialogSnapshots[0]).toContain("refresh")
     expect(dialogSnapshots[0]).not.toContain("esc close")
-    expect(dialogSnapshots[1]).toContain("Global default: fresh@example.com (plugin)")
+    expect(dialogSnapshots[1]).toContain("Global default: fresh@example.com")
+    expect(dialogSnapshots[1]).not.toContain("(plugin)")
     expect(rpc.status).toHaveBeenNthCalledWith(1, { sessionID: "sess-1" })
     expect(rpc.status).toHaveBeenNthCalledWith(2, { sessionID: "sess-1", force: true })
   })
@@ -1554,6 +1895,80 @@ describe("showQuota (view-only dialog with r/s/esc)", () => {
     expect(rpc.quotaGet).toHaveBeenNthCalledWith(2, { accountID: "work", force: false })
   })
 
+  it("shows compact quota summaries in the switch account picker description and falls back on errors", async () => {
+    const { ctx, rpc, ui, dialogSteps } = makePanelHarness({
+      currentSessionID: "sess-1",
+      now: () => now,
+      rpc: {
+        status: vi.fn().mockResolvedValueOnce({
+          accountCount: 3,
+          defaultAccount: makeAccount("system", { currentDefault: true }),
+          login: { signedIn: true, message: "ok" },
+        }),
+        accounts: vi.fn().mockResolvedValueOnce({
+          accounts: [
+            makeAccount("system", { currentDefault: true }),
+            makeAccount("work", { accountEmail: "work@example.com" }),
+            makeAccount("broken", { accountEmail: "broken@example.com" }),
+          ],
+        }),
+        quotaGet: vi.fn().mockImplementation(async ({ accountID }: { accountID: string }) => {
+          if (accountID === "work") {
+            return {
+              ok: true,
+              accountID,
+              fetchedAt: now,
+              buckets: [
+                { label: "5h", group: "Gemini Models", window: "5h", remainingPercent: 50.2 },
+                { label: "1w", group: "Gemini Models", window: "weekly", remainingPercent: 40.4 },
+                { label: "5h", group: "Claude and GPT models", window: "5h", remainingPercent: 80 },
+                { label: "1w", group: "Claude and GPT models", window: "weekly", remainingPercent: 60 },
+              ],
+            }
+          }
+          if (accountID === "broken") {
+            return { ok: false, accountID, fetchedAt: now, buckets: [], error: "timeout" }
+          }
+          return { ok: true, accountID, fetchedAt: now, buckets: [] }
+        }),
+      },
+    })
+    dialogSteps.push({ kind: "key", key: "s" })
+    ui.dialog.select.mockResolvedValueOnce(undefined)
+
+    await showQuota(ctx)
+
+    const picker = ui.dialog.select.mock.calls[0]?.[0] as {
+      title: string
+      options: Array<{ value: string; description?: string }>
+    }
+    expect(picker.title).toBe("Switch account")
+    expect(picker.options.find((opt) => opt.value === "work")?.description).toBe(
+      "G • 5h: 50%, 1w: 40%; C • 5h: 80%, 1w: 60%",
+    )
+    expect(picker.options.find((opt) => opt.value === "broken")?.description).toBe("verified")
+    expect(rpc.quotaGet).toHaveBeenCalledWith({ accountID: "work", force: false })
+    expect(rpc.quotaGet).toHaveBeenCalledWith({ accountID: "broken", force: false })
+  })
+
+  it("formatQuotaSummary handles grouped, ungrouped, partial, and empty buckets", () => {
+    expect(formatQuotaSummary(undefined)).toBeUndefined()
+    expect(formatQuotaSummary([])).toBeUndefined()
+    expect(
+      formatQuotaSummary([
+        { label: "5h", group: "Gemini Models", window: "5h", remainingPercent: 50 },
+        { label: "1w", group: "Gemini Models", window: "weekly", remainingPercent: 40 },
+        { label: "5h", group: "Claude and GPT models", window: "5h", remainingPercent: 75 },
+      ]),
+    ).toBe("G • 5h: 50%, 1w: 40%; C • 5h: 75%")
+    expect(
+      formatQuotaSummary([
+        { label: "5h", window: "5h", remainingPercent: 90 },
+        { label: "1w", window: "7d", remainingPercent: 85 },
+      ]),
+    ).toBe("5h: 90%, 1w: 85%")
+  })
+
   it("emits onQuotaUpdated with accountID snapshots on ok responses and skips failures", async () => {
     const onQuotaUpdated = vi.fn()
     const { ctx, dialogSteps } = makePanelHarness({
@@ -1673,7 +2088,7 @@ describe("showQuickAccountPicker", () => {
 })
 
 describe("showSettings (nested ESC + typed editors + multiline prompts)", () => {
-  it("renders multiline free-text prompt descriptions without provenance", () => {
+  it("renders multiline free-text prompt descriptions with key, detail, and recommendation without provenance", () => {
     const numberLines = formatSettingPromptDescription(
       view({
         valueType: "number",
@@ -1683,10 +2098,12 @@ describe("showSettings (nested ESC + typed editors + multiline prompts)", () => 
         sourcePath: "/tmp/cfg/antigravity.json",
       }),
     ).split("\n")
-    expect(numberLines).toEqual([
-      "Default: 600000",
-      "Current: 120000",
-    ])
+    expect(numberLines[0]).toBe("Key: acp_idle_ms")
+    expect(numberLines[1]).toBe("Default: 600000")
+    expect(numberLines[2]).toBe("Current: 120000")
+    expect(numberLines.some((line) => line.startsWith("Recommended:"))).toBe(true)
+    expect(numberLines.join("\n")).not.toContain("provenance")
+    expect(numberLines.join("\n")).not.toContain("/tmp/cfg")
 
     const arrayLines = formatSettingPromptDescription(
       view({
@@ -1698,11 +2115,10 @@ describe("showSettings (nested ESC + typed editors + multiline prompts)", () => 
         sourcePath: "/tmp/cfg/antigravity.json",
       }),
     ).split("\n")
-    expect(arrayLines).toEqual([
-      "Default: []",
-      'Current: ["a"]',
-      'Enter a JSON array (e.g. ["a","b"]) or comma-separated values.',
-    ])
+    expect(arrayLines[0]).toBe("Key: acp_mcp_include")
+    expect(arrayLines[1]).toBe("Default: []")
+    expect(arrayLines[2]).toBe('Current: ["a"]')
+    expect(arrayLines).toContain('Enter a JSON array (e.g. ["a","b"]) or comma-separated values.')
   })
 
   it("supports boolean, enum, optional enum, and string-array settings", async () => {
@@ -1713,7 +2129,7 @@ describe("showSettings (nested ESC + typed editors + multiline prompts)", () => 
       defaultValue: false,
       applies: "turn",
     })
-    const { ctx, rpc, ui } = makePanelHarness({
+    const { ctx, rpc, ui, dialogSteps, dialogSnapshots } = makePanelHarness({
       rpc: {
         settingsList: vi.fn().mockResolvedValue({
           settings: [boolSetting],
@@ -1730,11 +2146,19 @@ describe("showSettings (nested ESC + typed editors + multiline prompts)", () => 
 
     ui.dialog.select
       .mockResolvedValueOnce(boolSetting.key)
-      .mockResolvedValueOnce("false")
       .mockResolvedValueOnce(undefined)
+    dialogSteps.push({ kind: "click", label: "false (recommended)" })
 
     await showSettings(ctx)
 
+    const listCall = ui.dialog.select.mock.calls[0]?.[0] as {
+      options: Array<{ title: string; value: string; description: string }>
+    }
+    expect(listCall.options[0]?.title).toBe("Sandbox Mode")
+    expect(listCall.options[0]?.description).toContain("restricted sandbox")
+    expect(dialogSnapshots[0]).toContain("Set Sandbox Mode")
+    expect(dialogSnapshots[0]).toContain("Key: acp_sandbox")
+    expect(dialogSnapshots[0]).toContain("Pass --sandbox to agy")
     expect(rpc.settingsSave).toHaveBeenCalledWith({
       updates: { [boolSetting.key]: false },
       confirmRisky: false,
@@ -1749,7 +2173,7 @@ describe("showSettings (nested ESC + typed editors + multiline prompts)", () => 
       defaultValue: false,
       applies: "turn",
     })
-    const { ctx, rpc, ui } = makePanelHarness({
+    const { ctx, rpc, ui, dialogSteps, dialogSnapshots } = makePanelHarness({
       rpc: {
         settingsList: vi.fn().mockResolvedValue({
           settings: [boolSetting],
@@ -1766,10 +2190,12 @@ describe("showSettings (nested ESC + typed editors + multiline prompts)", () => 
 
     ui.dialog.select
       .mockResolvedValueOnce(boolSetting.key)
-      .mockResolvedValueOnce(undefined)
       .mockResolvedValueOnce(boolSetting.key)
-      .mockResolvedValueOnce("false")
       .mockResolvedValueOnce(undefined)
+    dialogSteps.push(
+      { kind: "close" },
+      { kind: "click", label: "false (recommended)" },
+    )
 
     await showSettings(ctx)
 
@@ -1779,13 +2205,10 @@ describe("showSettings (nested ESC + typed editors + multiline prompts)", () => 
       actions?: Array<{ bind: string; title: string; selection?: string }>
     }
     expect(listCall.options.map((o) => o.value)).toEqual([boolSetting.key])
+    expect(listCall.options[0]?.title).toBe("Sandbox Mode")
     expect(listCall.actions ?? []).toEqual([])
-    const editorCall = ui.dialog.select.mock.calls[1]?.[0] as {
-      current?: string
-      options: Array<{ title: string; value: string }>
-    }
-    expect(editorCall.current).toBe("true")
-    expect(editorCall.options.map((o) => o.value)).toEqual(["true", "false"])
+    expect(dialogSnapshots[0]).toContain("true (current)")
+    expect(dialogSnapshots[0]).toContain("false (recommended)")
     expect(rpc.settingsSave).toHaveBeenCalledTimes(1)
   })
 
@@ -1799,7 +2222,7 @@ describe("showSettings (nested ESC + typed editors + multiline prompts)", () => 
       defaultValue: undefined,
       applies: "turn",
     })
-    const { ctx, rpc, ui } = makePanelHarness({
+    const { ctx, rpc, ui, dialogSteps, dialogSnapshots } = makePanelHarness({
       rpc: {
         settingsList: vi.fn().mockResolvedValue({
           settings: [optEnum],
@@ -1814,17 +2237,17 @@ describe("showSettings (nested ESC + typed editors + multiline prompts)", () => 
 
     ui.dialog.select
       .mockResolvedValueOnce("acp_thought_level")
-      .mockResolvedValueOnce("high")
       .mockResolvedValueOnce("acp_thought_level")
-      .mockResolvedValueOnce("__unset__")
       .mockResolvedValueOnce(undefined)
+    dialogSteps.push(
+      { kind: "click", label: "high" },
+      { kind: "click", label: "(unset) (recommended)" },
+    )
 
     await showSettings(ctx)
 
-    const editorCall = ui.dialog.select.mock.calls[1]?.[0] as {
-      options: Array<{ title: string; value: string }>
-    }
-    expect(editorCall.options.some((o) => o.title === "(unset)")).toBe(true)
+    expect(dialogSnapshots[0]).toContain("(unset) (recommended)")
+    expect(dialogSnapshots[0]).toContain("Deeper reasoning")
     expect(rpc.settingsSave).toHaveBeenNthCalledWith(1, {
       updates: { acp_thought_level: "high" },
       confirmRisky: false,
@@ -1910,19 +2333,23 @@ describe("showSettings (nested ESC + typed editors + multiline prompts)", () => 
     // First attempt: cancel confirmation -> writes nothing.
     ui.dialog.select
       .mockResolvedValueOnce("acp_auto_approve")
-      .mockResolvedValueOnce("true")
       // Second attempt: confirm -> saves with confirmRisky: true and shows spawn-pending alert.
       .mockResolvedValueOnce("acp_auto_approve")
-      .mockResolvedValueOnce("true")
       .mockResolvedValueOnce(undefined)
-    dialogSteps.push({ kind: "cancel" }, { kind: "confirm" })
+    dialogSteps.push(
+      { kind: "click", label: "true" },
+      { kind: "cancel" },
+      { kind: "click", label: "true" },
+      { kind: "confirm" },
+      { kind: "close" },
+    )
 
     await showSettings(ctx)
 
-    expect(dialogSnapshots[0]).toContain("Confirm risky change to acp_auto_approve")
-    expect(dialogSnapshots[0]).toContain("automatically approves every tool call")
-    expect(dialogSnapshots[2]).toContain("Spawn-time setting pending")
-    expect(dialogSnapshots[2]).toContain("stays pending")
+    expect(dialogSnapshots[1]).toContain("Confirm risky change to acp_auto_approve")
+    expect(dialogSnapshots[1]).toContain("automatically approves every tool call")
+    expect(dialogSnapshots[4]).toContain("Spawn-time setting pending")
+    expect(dialogSnapshots[4]).toContain("stays pending")
     expect(ui.dialog.confirm).not.toHaveBeenCalled()
     expect(ui.dialog.alert).not.toHaveBeenCalled()
     expect(rpc.settingsSave).toHaveBeenCalledTimes(1)
@@ -1980,7 +2407,7 @@ describe("showSettings (nested ESC + typed editors + multiline prompts)", () => 
       defaultValue: "summary",
       applies: "turn",
     })
-    const { ctx, rpc, ui } = makePanelHarness({
+    const { ctx, rpc, ui, dialogSteps } = makePanelHarness({
       rpc: {
         settingsList: vi.fn().mockResolvedValue({
           settings: [normalSetting, advancedSetting],
@@ -1998,9 +2425,9 @@ describe("showSettings (nested ESC + typed editors + multiline prompts)", () => 
     ui.dialog.select
       .mockResolvedValueOnce("__advanced_settings__")
       .mockResolvedValueOnce("acp_tool_narration")
-      .mockResolvedValueOnce("full")
       .mockResolvedValueOnce(undefined)
       .mockResolvedValueOnce(undefined)
+    dialogSteps.push({ kind: "click", label: "full" })
 
     await showSettings(ctx)
 
@@ -2051,6 +2478,62 @@ describe("showSettings (nested ESC + typed editors + multiline prompts)", () => 
     expect(ui.dialog.prompt).not.toHaveBeenCalled()
     expect(dialogSnapshots[0]).toContain("Enter an executable name in PATH (e.g. agy) or an absolute path.")
   })
+
+  it("locks bridge transport option and fork-only settings on upstream hosts", async () => {
+    const settingsSave = vi.fn()
+    const { ctx, ui, dialogSteps, dialogSnapshots } = makePanelHarness({
+      rpc: {
+        settingsList: vi.fn().mockResolvedValue({
+          settings: [
+            view({
+              key: "acp_mcp_transport",
+              valueType: "enum",
+              enumValues: ["native", "bridge"],
+              effective: "native",
+              defaultValue: "bridge",
+              lockedValues: ["bridge"],
+              lockedReason: "Requires OpenCode fork with ctx.session.tool.{execute,definitions}; use native on upstream OpenCode.",
+            }),
+            view({
+              key: "acp_native_shell_guard",
+              valueType: "boolean",
+              effective: true,
+              defaultValue: true,
+              editable: false,
+              locked: true,
+              lockedReason: "Requires OpenCode fork with ctx.session.tool for Mode A shell bridging.",
+            }),
+          ],
+          diagnostics: [],
+          ignoredKeys: [],
+        }),
+        settingsSave,
+      },
+    })
+
+    dialogSteps.push(
+      {
+        kind: "sequence",
+        actions: [
+          { kind: "click", label: "bridge (recommended, locked)" },
+          { kind: "close" },
+        ],
+      },
+      { kind: "close" },
+    )
+    ui.dialog.select
+      .mockResolvedValueOnce("acp_mcp_transport")
+      .mockResolvedValueOnce("acp_native_shell_guard")
+      .mockResolvedValueOnce(undefined)
+
+    await showSettings(ctx)
+
+    expect(dialogSnapshots[0]).toContain("Set MCP Transport")
+    expect(dialogSnapshots[0]).toContain("bridge (recommended, locked)")
+    expect(dialogSnapshots[0]).toContain("Requires OpenCode fork")
+    expect(settingsSave).not.toHaveBeenCalled()
+    expect(dialogSnapshots[1]).toContain("acp_native_shell_guard is locked")
+  })
 })
 
 describe("restored regression suites (panels)", () => {
@@ -2094,6 +2577,14 @@ describe("restored regression suites (panels)", () => {
         compaction: { configured: "85%", bounds: { percentMin: 50, percentMax: 95, tokenFloor: 131072 } },
         toolParts: { mode: "narration", narration: "summary" },
         expose: { enabled: true, allowlist: ["gamepad-list"], bridgeInjected: true, capabilities: ["gamepad-list"] },
+        mcp: {
+          transport: "native",
+          bridge: { active: false, surfaces: [], degraded: false, missingHostApis: [] },
+          ignoredHomeMirrorEntries: [],
+          customRootWarnings: [],
+          mirrorDiagnostics: [],
+          reloadFailures: [],
+        },
         staleSessionMappings: [],
         renameWarnings: [],
         incidents: [],
@@ -2103,6 +2594,7 @@ describe("restored regression suites (panels)", () => {
     expect(output).toContain("Tool exposure: enabled (bridge injected)")
     expect(output).toContain("capabilities: gamepad-list")
     expect(output).toContain("Allowlist: gamepad-list")
+    expect(output).toContain("MCP transport: native")
   })
 
   it("showReauth aborts on cancel when account is already signed in", async () => {
@@ -2172,6 +2664,14 @@ describe("restored regression suites (panels)", () => {
       compaction: { configured: "85%", bounds: { percentMin: 50, percentMax: 95, tokenFloor: 131072 } },
       toolParts: { mode: "narration", narration: "summary" },
       expose: { enabled: false, allowlist: [], bridgeInjected: false, capabilities: [] },
+      mcp: {
+        transport: "native",
+        bridge: { active: false, surfaces: [], degraded: false, missingHostApis: [] },
+        ignoredHomeMirrorEntries: [],
+        customRootWarnings: [],
+        mirrorDiagnostics: [],
+        reloadFailures: [],
+      },
       staleSessionMappings: [],
       renameWarnings: [],
       incidents: [],

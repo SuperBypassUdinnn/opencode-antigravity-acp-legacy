@@ -16,8 +16,11 @@ import type {
 import {
   createBridgedCallTracker,
   detectSessionToolAPI,
+  normalizeMcpToolNamespace,
+  selectMcpToolDefinitions,
   startLocalToolBridgeServer,
 } from "./host-server"
+import type { BridgeMcpHostAPI } from "./mcp-host"
 
 const mockGamepadExecute = vi.fn<(input: Record<string, unknown>) => Promise<{ text: string }>>()
 
@@ -708,5 +711,780 @@ describe("LocalToolBridgeServer routing and shutdown", () => {
     await expect(
       fetch(`${handle.url}/tools/list`, { headers: { Authorization: `Bearer ${handle.token}` } }),
     ).rejects.toThrow()
+  })
+})
+
+function makeMcpHost(overrides: Partial<BridgeMcpHostAPI> = {}): BridgeMcpHostAPI {
+  return {
+    resources: vi.fn(
+      overrides.resources ??
+        (async () => ({
+          resources: [],
+          templates: [],
+        })),
+    ),
+    readResource: vi.fn(overrides.readResource ?? (async () => undefined)),
+    prompts: vi.fn(overrides.prompts ?? (async () => [])),
+    prompt: vi.fn(overrides.prompt ?? (async () => undefined)),
+  }
+}
+
+describe("MCP tool helpers and tools/list + tools/call integration", () => {
+  it("normalizes MCP server names and selects non-denylisted matching tool definitions", () => {
+    expect(normalizeMcpToolNamespace("my.mcp/server@1")).toBe("my_mcp_server_1")
+    const defs: readonly SessionToolDefinition[] = [
+      { id: "my_mcp_echo", name: "echo", namespace: "my_mcp", description: "Echo", inputSchema: { type: "object" } },
+      { id: "my_mcp_read", name: "read", namespace: "my_mcp", description: "Hard denied", inputSchema: { type: "object" } },
+      { id: "other_echo", name: "echo", namespace: "other", description: "Other", inputSchema: { type: "object" } },
+      { id: "bare", name: "bare", description: "No namespace", inputSchema: { type: "object" } },
+    ]
+    expect(selectMcpToolDefinitions(defs, ["my.mcp"]).map((t) => t.id)).toEqual(["my_mcp_echo"])
+    expect(selectMcpToolDefinitions(defs, [])).toEqual([])
+  })
+
+  it("exposes selected MCP tools in /tools/list independent of allowlist, excludes hard denylist, and allows /tools/call", async () => {
+    const defs: readonly SessionToolDefinition[] = [
+      ...BASE_DEFS,
+      {
+        id: "my_mcp_server_echo",
+        name: "echo",
+        namespace: "my_mcp_server",
+        description: "Echo from MCP",
+        inputSchema: { type: "object", properties: { text: { type: "string" } } },
+      },
+      {
+        id: "my_mcp_server_read",
+        name: "read",
+        namespace: "my_mcp_server",
+        description: "Denied MCP read",
+        inputSchema: { type: "object" },
+      },
+      {
+        id: "unselected_ping",
+        name: "ping",
+        namespace: "unselected",
+        description: "Unselected server tool",
+        inputSchema: { type: "object" },
+      },
+    ]
+    const { api, executeSpy } = makeSessionTool({ definitions: async () => defs })
+    const handle = await startServer({
+      sessionTool: api,
+      allowlist: ["gamepad-list"],
+      resolveSessionContext: () => ({ openCodeSessionID: "ses_1", isAux: false }),
+      mcp: {
+        listServers: async () => ["my.mcp/server"],
+        surfaces: ["tools"],
+      },
+    })
+
+    const listRes = await fetch(`${handle.url}/tools/list`, {
+      headers: { Authorization: `Bearer ${handle.token}` },
+    })
+    expect(listRes.status).toBe(200)
+    const listBody = (await listRes.json()) as { tools: Array<{ name: string }> }
+    // Built-in allowlist is empty, MCP tools come first, local CAPABILITIES last.
+    expect(listBody.tools.map((t) => t.name)).toEqual(["my_mcp_server_echo", "gamepad-list"])
+
+    const headers = {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${handle.token}`,
+    }
+    const callAllowed = await fetch(`${handle.url}/tools/call`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        name: "my_mcp_server_echo",
+        arguments: { text: "hi" },
+        meta: { "antigravity.google/conversation_id": "conv_1" },
+      }),
+    })
+    expect(callAllowed.status).toBe(200)
+    expect(await callAllowed.json()).toEqual({ content: [{ type: "text", text: "ok:my_mcp_server_echo" }], isError: false })
+    expect(executeSpy).toHaveBeenCalledWith({
+      sessionID: "ses_1",
+      tool: "my_mcp_server_echo",
+      input: { text: "hi" },
+    })
+
+    for (const deniedTool of ["my_mcp_server_read", "unselected_ping"]) {
+      const deniedRes = await fetch(`${handle.url}/tools/call`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          name: deniedTool,
+          arguments: {},
+          meta: { "antigravity.google/conversation_id": "conv_1" },
+        }),
+      })
+      expect(deniedRes.status).toBe(403)
+    }
+  })
+
+  it("keeps non-MCP tools and warns when mcp.listServers rejects in /tools/list", async () => {
+    const diagnostics: Array<{ level: string; message: string; fields?: Record<string, unknown> }> = []
+    const { api } = makeSessionTool()
+    const handle = await startServer({
+      sessionTool: api,
+      allowlist: ["skill"],
+      resolveSessionContext: () => ({ openCodeSessionID: "ses_1", isAux: false }),
+      mcp: {
+        listServers: async () => {
+          throw new Error("list-boom")
+        },
+        surfaces: ["tools"],
+      },
+      onDiagnostic: (level, message, fields) => diagnostics.push({ level, message, fields }),
+    })
+
+    const res = await fetch(`${handle.url}/tools/list`, {
+      headers: { Authorization: `Bearer ${handle.token}` },
+    })
+    expect(res.status).toBe(200)
+    const body = (await res.json()) as { tools: Array<{ name: string }> }
+    expect(body.tools.map((t) => t.name)).toEqual(["skill"])
+    expect(diagnostics.some((d) => d.level === "warn")).toBe(true)
+  })
+})
+
+describe("LocalToolBridgeServer MCP resources and prompts routes", () => {
+  const routes = [
+    "/resources/list",
+    "/resources/templates/list",
+    "/resources/read",
+    "/prompts/list",
+    "/prompts/get",
+  ] as const
+
+  it("enforces POST-only (405), bearer auth (401), JSON validity (400), and meta/session/aux checks (403)", async () => {
+    const { api } = makeSessionTool()
+    const host = makeMcpHost()
+    const handle = await startServer({
+      sessionTool: api,
+      allowlist: [],
+      resolveSessionContext: (conv) => {
+        if (conv === "conv_aux") return { openCodeSessionID: "ses_aux", isAux: true }
+        if (conv === "conv_ok") return { openCodeSessionID: "ses_ok", isAux: false }
+        return undefined
+      },
+      mcp: {
+        listServers: async () => ["alpha"],
+        host,
+        surfaces: ["tools", "resources", "prompts"],
+      },
+    })
+    const headers = {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${handle.token}`,
+    }
+
+    for (const route of routes) {
+      const resGet = await fetch(`${handle.url}${route}`, { method: "GET", headers })
+      expect(resGet.status).toBe(405)
+
+      const resUnauth = await fetch(`${handle.url}${route}`, { method: "POST", body: "{}" })
+      expect(resUnauth.status).toBe(401)
+
+      const resBadJson = await fetch(`${handle.url}${route}`, { method: "POST", headers, body: "{nope" })
+      expect(resBadJson.status).toBe(400)
+
+      const resMissingMeta = await fetch(`${handle.url}${route}`, { method: "POST", headers, body: JSON.stringify({}) })
+      expect(resMissingMeta.status).toBe(403)
+      expect(await resMissingMeta.json()).toEqual({ error: "forbidden", reason: "missing_conversation_id" })
+
+      const resUnknown = await fetch(`${handle.url}${route}`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ meta: { "antigravity.google/conversation_id": "conv_missing" } }),
+      })
+      expect(resUnknown.status).toBe(403)
+      expect(await resUnknown.json()).toEqual({ error: "forbidden", reason: "unknown_session" })
+
+      const resAux = await fetch(`${handle.url}${route}`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ meta: { "antigravity.google/conversation_id": "conv_aux" } }),
+      })
+      expect(resAux.status).toBe(403)
+      expect(await resAux.json()).toEqual({ error: "forbidden", reason: "auxiliary_session" })
+    }
+    expect(host.resources).not.toHaveBeenCalled()
+    expect(host.prompts).not.toHaveBeenCalled()
+  })
+
+  it("returns 501 when surface or host API is unavailable without invoking host methods", async () => {
+    const { api } = makeSessionTool()
+    const handleNoHost = await startServer({
+      sessionTool: api,
+      allowlist: [],
+      resolveSessionContext: () => ({ openCodeSessionID: "ses_ok", isAux: false }),
+      mcp: {
+        listServers: async () => ["alpha"],
+        surfaces: ["tools", "resources"],
+      },
+    })
+    const headers = {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${handleNoHost.token}`,
+    }
+    const meta = { "antigravity.google/conversation_id": "conv_ok" }
+    const resRes = await fetch(`${handleNoHost.url}/resources/list`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ meta }),
+    })
+    expect(resRes.status).toBe(501)
+    expect(await resRes.json()).toEqual({ error: "mcp_surface_unavailable", surface: "resources" })
+
+    const resPrompt = await fetch(`${handleNoHost.url}/prompts/list`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ meta }),
+    })
+    expect(resPrompt.status).toBe(501)
+    expect(await resPrompt.json()).toEqual({ error: "mcp_surface_unavailable", surface: "prompts" })
+  })
+
+  it("filters and maps resources, templates, and prompts to standard MCP shapes without server field", async () => {
+    const { api } = makeSessionTool()
+    const host = makeMcpHost({
+      resources: async () => ({
+        resources: [
+          { server: "alpha", name: "a", uri: "file:///a", description: "desc-a", mimeType: "text/plain" },
+          { server: "hidden", name: "h", uri: "file:///h" },
+        ],
+        templates: [
+          { server: "alpha", name: "ta", uriTemplate: "file:///{path}", description: "tmpl-a" },
+          { server: "hidden", name: "th", uriTemplate: "hidden:///{id}" },
+        ],
+      }),
+      prompts: async () => [
+        {
+          server: "alpha",
+          name: "p1",
+          title: "Prompt 1",
+          description: "desc",
+          arguments: [{ name: "x", description: "arg x", required: true }, { name: "y" }],
+        },
+        { server: "hidden", name: "ph" },
+      ],
+    })
+    const handle = await startServer({
+      sessionTool: api,
+      allowlist: [],
+      resolveSessionContext: () => ({ openCodeSessionID: "ses_ok", isAux: false }),
+      mcp: {
+        listServers: async () => ["alpha"],
+        host,
+        surfaces: ["tools", "resources", "prompts"],
+      },
+    })
+    const headers = {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${handle.token}`,
+    }
+    const meta = { "antigravity.google/conversation_id": "conv_ok" }
+
+    const resList = await fetch(`${handle.url}/resources/list`, { method: "POST", headers, body: JSON.stringify({ meta }) })
+    expect(resList.status).toBe(200)
+    expect(await resList.json()).toEqual({
+      resources: [{ uri: "file:///a", name: "a", description: "desc-a", mimeType: "text/plain" }],
+    })
+
+    const resTmpl = await fetch(`${handle.url}/resources/templates/list`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ meta }),
+    })
+    expect(resTmpl.status).toBe(200)
+    expect(await resTmpl.json()).toEqual({
+      resourceTemplates: [{ uriTemplate: "file:///{path}", name: "ta", description: "tmpl-a" }],
+    })
+
+    const resPrompts = await fetch(`${handle.url}/prompts/list`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ meta }),
+    })
+    expect(resPrompts.status).toBe(200)
+    expect(await resPrompts.json()).toEqual({
+      prompts: [
+        {
+          name: "p1",
+          title: "Prompt 1",
+          description: "desc",
+          arguments: [{ name: "x", description: "arg x", required: true }, { name: "y" }],
+        },
+      ],
+    })
+  })
+
+  it("resolves resources/read server via explicit, exact, template, sole-server fallback, 409 ambiguous, 403 unselected, and 404 unresolved", async () => {
+    let selected = ["alpha", "beta"]
+    const host = makeMcpHost({
+      resources: async () => ({
+        resources: [
+          { server: "alpha", name: "only-alpha", uri: "mem://alpha" },
+          { server: "alpha", name: "dup", uri: "mem://dup" },
+          { server: "beta", name: "dup", uri: "mem://dup" },
+        ],
+        templates: [
+          { server: "beta", name: "items", uriTemplate: "item://{id}" },
+          { server: "alpha", name: "shared-t", uriTemplate: "shared://{x}" },
+          { server: "beta", name: "shared-t", uriTemplate: "shared://{x}" },
+        ],
+      }),
+      readResource: async ({ server, uri }) => {
+        if (uri === "mem://missing") return undefined
+        return { server, uri, contents: [{ type: "text", uri, text: `${server}:${uri}` }] }
+      },
+    })
+    const { api } = makeSessionTool()
+    const handle = await startServer({
+      sessionTool: api,
+      allowlist: [],
+      resolveSessionContext: () => ({ openCodeSessionID: "ses_ok", isAux: false }),
+      mcp: {
+        listServers: async () => selected,
+        host,
+        surfaces: ["tools", "resources", "prompts"],
+      },
+    })
+    const headers = { "Content-Type": "application/json", Authorization: `Bearer ${handle.token}` }
+    const meta = { "antigravity.google/conversation_id": "conv_ok" }
+
+    // Invalid URI
+    const badUri = await fetch(`${handle.url}/resources/read`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ meta, uri: " " }),
+    })
+    expect(badUri.status).toBe(400)
+
+    // Unselected explicit server
+    const unselected = await fetch(`${handle.url}/resources/read`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ meta, uri: "mem://alpha", server: "gamma" }),
+    })
+    expect(unselected.status).toBe(403)
+    expect(await unselected.json()).toEqual({ error: "forbidden", reason: "server_not_selected" })
+
+    // Explicit selected server
+    const explicit = await fetch(`${handle.url}/resources/read`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ meta, uri: "mem://dup", server: "beta" }),
+    })
+    expect(explicit.status).toBe(200)
+    expect(await explicit.json()).toEqual({ contents: [{ type: "text", uri: "mem://dup", text: "beta:mem://dup" }] })
+
+    // Exact match
+    const exact = await fetch(`${handle.url}/resources/read`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ meta, uri: "mem://alpha" }),
+    })
+    expect(exact.status).toBe(200)
+    expect(await exact.json()).toEqual({ contents: [{ type: "text", uri: "mem://alpha", text: "alpha:mem://alpha" }] })
+
+    // Ambiguous exact match
+    const ambExact = await fetch(`${handle.url}/resources/read`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ meta, uri: "mem://dup" }),
+    })
+    expect(ambExact.status).toBe(409)
+    expect(await ambExact.json()).toEqual({ error: "ambiguous_resource_server" })
+
+    // Template match
+    const tmpl = await fetch(`${handle.url}/resources/read`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ meta, uri: "item://42" }),
+    })
+    expect(tmpl.status).toBe(200)
+    expect(await tmpl.json()).toEqual({ contents: [{ type: "text", uri: "item://42", text: "beta:item://42" }] })
+
+    // Ambiguous template match
+    const ambTmpl = await fetch(`${handle.url}/resources/read`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ meta, uri: "shared://1" }),
+    })
+    expect(ambTmpl.status).toBe(409)
+
+    // Unresolved across multiple servers
+    const unresolved = await fetch(`${handle.url}/resources/read`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ meta, uri: "unknown://1" }),
+    })
+    expect(unresolved.status).toBe(404)
+    expect(await unresolved.json()).toEqual({ error: "resource_server_unresolved" })
+
+    // Sole-server fallback + not found
+    selected = ["alpha"]
+    const sole = await fetch(`${handle.url}/resources/read`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ meta, uri: "unknown://1" }),
+    })
+    expect(sole.status).toBe(200)
+    expect(await sole.json()).toEqual({ contents: [{ type: "text", uri: "unknown://1", text: "alpha:unknown://1" }] })
+
+    const notFound = await fetch(`${handle.url}/resources/read`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ meta, uri: "mem://missing" }),
+    })
+    expect(notFound.status).toBe(404)
+    expect(await notFound.json()).toEqual({ error: "resource_not_found" })
+  })
+
+  it("handles prompts/get validation, resolution, errors, and invalid host responses without leaking secrets", async () => {
+    let selected = ["alpha", "beta"]
+    const diagnostics: Array<{ level: string; message: string; fields?: Record<string, unknown> }> = []
+    const host = makeMcpHost({
+      prompts: async () => [
+        { server: "alpha", name: "only-alpha" },
+        { server: "alpha", name: "dup" },
+        { server: "beta", name: "dup" },
+      ],
+      prompt: async ({ server, name, args }) => {
+        if (name === "missing") return undefined
+        if (name === "throw") throw new Error("secret-prompt-error")
+        if (name === "invalid") return { messages: "bad" } as unknown as undefined
+        return {
+          description: `${server}:${name}`,
+          messages: [{ role: "user", content: args ? JSON.stringify(args) : "empty" }],
+          _meta: { ok: true },
+        }
+      },
+    })
+    const { api } = makeSessionTool()
+    const handle = await startServer({
+      sessionTool: api,
+      allowlist: [],
+      resolveSessionContext: () => ({ openCodeSessionID: "ses_ok", isAux: false }),
+      mcp: {
+        listServers: async () => selected,
+        host,
+        surfaces: ["tools", "resources", "prompts"],
+      },
+      onDiagnostic: (level, message, fields) => diagnostics.push({ level, message, fields }),
+    })
+    const headers = { "Content-Type": "application/json", Authorization: `Bearer ${handle.token}` }
+    const meta = { "antigravity.google/conversation_id": "conv_ok" }
+
+    // Validation errors
+    expect((await fetch(`${handle.url}/prompts/get`, { method: "POST", headers, body: JSON.stringify({ meta, name: "" }) })).status).toBe(400)
+    expect((await fetch(`${handle.url}/prompts/get`, { method: "POST", headers, body: JSON.stringify({ meta, name: "p", arguments: { n: 1 } }) })).status).toBe(400)
+    expect((await fetch(`${handle.url}/prompts/get`, { method: "POST", headers, body: JSON.stringify({ meta, name: "p", server: "gamma" }) })).status).toBe(403)
+
+    // Ambiguous / unresolved
+    expect((await fetch(`${handle.url}/prompts/get`, { method: "POST", headers, body: JSON.stringify({ meta, name: "dup" }) })).status).toBe(409)
+    expect((await fetch(`${handle.url}/prompts/get`, { method: "POST", headers, body: JSON.stringify({ meta, name: "unknown" }) })).status).toBe(404)
+
+    // Exact match with string args
+    const ok = await fetch(`${handle.url}/prompts/get`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ meta, name: "only-alpha", arguments: { text: "secret-arg" } }),
+    })
+    expect(ok.status).toBe(200)
+    expect(await ok.json()).toEqual({
+      description: "alpha:only-alpha",
+      messages: [{ role: "user", content: JSON.stringify({ text: "secret-arg" }) }],
+      _meta: { ok: true },
+    })
+
+    // Sole server fallback, undefined, throw, invalid shape
+    selected = ["alpha"]
+    expect((await fetch(`${handle.url}/prompts/get`, { method: "POST", headers, body: JSON.stringify({ meta, name: "missing" }) })).status).toBe(404)
+    const thrown = await fetch(`${handle.url}/prompts/get`, { method: "POST", headers, body: JSON.stringify({ meta, name: "throw" }) })
+    expect(thrown.status).toBe(500)
+    expect(await thrown.json()).toEqual({ error: "mcp_host_failed" })
+    const invalid = await fetch(`${handle.url}/prompts/get`, { method: "POST", headers, body: JSON.stringify({ meta, name: "invalid" }) })
+    expect(invalid.status).toBe(500)
+    expect(await invalid.json()).toEqual({ error: "mcp_host_invalid" })
+
+    const diagText = JSON.stringify(diagnostics)
+    expect(diagText).not.toContain("secret-prompt-error")
+    expect(diagText).not.toContain("secret-arg")
+    expect(diagText).not.toContain(handle.token)
+  })
+
+  it("returns 500 server_list_failed when listServers throws on MCP routes", async () => {
+    const { api } = makeSessionTool()
+    const host = makeMcpHost()
+    const handle = await startServer({
+      sessionTool: api,
+      allowlist: [],
+      resolveSessionContext: () => ({ openCodeSessionID: "ses_ok", isAux: false }),
+      mcp: {
+        listServers: async () => {
+          throw new Error("boom")
+        },
+        host,
+        surfaces: ["tools", "resources", "prompts"],
+      },
+    })
+    const res = await fetch(`${handle.url}/resources/list`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${handle.token}` },
+      body: JSON.stringify({ meta: { "antigravity.google/conversation_id": "conv_ok" } }),
+    })
+    expect(res.status).toBe(500)
+    expect(await res.json()).toEqual({ error: "server_list_failed" })
+    expect(host.resources).not.toHaveBeenCalled()
+  })
+})
+
+describe("LocalToolBridgeServer per-session bridge tokens and compaction guard", () => {
+  it("mints reusable per-session tokens, accepts them on GET /tools/list, and revokes cleanly", async () => {
+    const { api } = makeSessionTool()
+    const handle = await startServer({
+      sessionTool: api,
+      allowlist: ["skill"],
+      resolveSessionContext: () => undefined,
+    })
+
+    const tokA1 = handle.mintSessionToken("ses_a")
+    const tokA2 = handle.mintSessionToken("ses_a")
+    const tokB = handle.mintSessionToken("ses_b")
+    expect(tokA1).toMatch(/^[0-9a-f]{64}$/)
+    expect(tokA2).toBe(tokA1)
+    expect(tokB).not.toBe(tokA1)
+    expect(tokA1).not.toBe(handle.token)
+    expect(() => handle.mintSessionToken("   ")).toThrow()
+
+    const listGlobal = await fetch(`${handle.url}/tools/list`, {
+      headers: { Authorization: `Bearer ${handle.token}` },
+    })
+    const listSession = await fetch(`${handle.url}/tools/list`, {
+      headers: { Authorization: `Bearer ${tokA1}` },
+    })
+    expect(listGlobal.status).toBe(200)
+    expect(listSession.status).toBe(200)
+    expect(await listSession.json()).toEqual(await listGlobal.json())
+
+    handle.revokeSessionToken("ses_a")
+    const listRevoked = await fetch(`${handle.url}/tools/list`, {
+      headers: { Authorization: `Bearer ${tokA1}` },
+    })
+    expect(listRevoked.status).toBe(401)
+    // Reminting after revoke issues a fresh token.
+    const tokA3 = handle.mintSessionToken("ses_a")
+    expect(tokA3).not.toBe(tokA1)
+  })
+
+  it("allows missing _meta fallback only for per-session tokens on resources/* and prompts/*, while keeping tools/call and global token strict", async () => {
+    const diagnostics: Array<{ level: string; message: string; fields?: Record<string, unknown> }> = []
+    const { api, executeSpy } = makeSessionTool()
+    const host = makeMcpHost({
+      resources: async ({ sessionID }) => ({
+        resources: [{ server: "alpha", name: "doc", uri: `mem://${sessionID}` }],
+        templates: [{ server: "alpha", name: "tmpl", uriTemplate: "item://{id}" }],
+      }),
+      readResource: async ({ sessionID, server, uri }) => ({
+        server,
+        uri,
+        contents: [{ type: "text", uri, text: `read:${sessionID}` }],
+      }),
+      prompts: async ({ sessionID }) => [{ server: "alpha", name: `p_${sessionID}` }],
+      prompt: async ({ sessionID, name }) => ({
+        messages: [{ role: "user", content: `${sessionID}:${name}` }],
+      }),
+    })
+    const handle = await startServer({
+      sessionTool: api,
+      allowlist: ["skill"],
+      resolveSessionContext: (conv) => {
+        if (conv === "conv_a_main") return { openCodeSessionID: "ses_a", isAux: false }
+        if (conv === "conv_a_fork") return { openCodeSessionID: "ses_a", isAux: false }
+        if (conv === "conv_b") return { openCodeSessionID: "ses_b", isAux: false }
+        if (conv === "conv_aux") return { openCodeSessionID: "ses_a", isAux: true }
+        return undefined
+      },
+      mcp: {
+        listServers: async () => ["alpha"],
+        host,
+        surfaces: ["tools", "resources", "prompts"],
+      },
+      onDiagnostic: (level, message, fields) => diagnostics.push({ level, message, fields }),
+    })
+
+    const tokA = handle.mintSessionToken("ses_a")
+    const sessionHeaders = { "Content-Type": "application/json", Authorization: `Bearer ${tokA}` }
+    const globalHeaders = { "Content-Type": "application/json", Authorization: `Bearer ${handle.token}` }
+
+    // Global token still fails closed without _meta on resources/prompts.
+    const globalNoMeta = await fetch(`${handle.url}/resources/list`, {
+      method: "POST",
+      headers: globalHeaders,
+      body: JSON.stringify({}),
+    })
+    expect(globalNoMeta.status).toBe(403)
+    expect(await globalNoMeta.json()).toEqual({ error: "forbidden", reason: "missing_conversation_id" })
+
+    // Per-session token still requires _meta on /tools/call.
+    const toolNoMeta = await fetch(`${handle.url}/tools/call`, {
+      method: "POST",
+      headers: sessionHeaders,
+      body: JSON.stringify({ name: "skill", arguments: {} }),
+    })
+    expect(toolNoMeta.status).toBe(403)
+    expect(await toolNoMeta.json()).toEqual({ error: "forbidden", reason: "missing_conversation_id" })
+    expect(executeSpy).not.toHaveBeenCalled()
+
+    // All 5 resources/prompts routes succeed without _meta using bound sessionID.
+    const resList = await fetch(`${handle.url}/resources/list`, {
+      method: "POST",
+      headers: sessionHeaders,
+      body: JSON.stringify({}),
+    })
+    expect(resList.status).toBe(200)
+    expect(await resList.json()).toEqual({
+      resources: [{ uri: "mem://ses_a", name: "doc" }],
+    })
+
+    const tmplList = await fetch(`${handle.url}/resources/templates/list`, {
+      method: "POST",
+      headers: sessionHeaders,
+      body: JSON.stringify({}),
+    })
+    expect(tmplList.status).toBe(200)
+    expect(await tmplList.json()).toEqual({
+      resourceTemplates: [{ uriTemplate: "item://{id}", name: "tmpl" }],
+    })
+
+    const resRead = await fetch(`${handle.url}/resources/read`, {
+      method: "POST",
+      headers: sessionHeaders,
+      body: JSON.stringify({ uri: "mem://ses_a" }),
+    })
+    expect(resRead.status).toBe(200)
+    expect(await resRead.json()).toEqual({
+      contents: [{ type: "text", uri: "mem://ses_a", text: "read:ses_a" }],
+    })
+
+    const promptsList = await fetch(`${handle.url}/prompts/list`, {
+      method: "POST",
+      headers: sessionHeaders,
+      body: JSON.stringify({}),
+    })
+    expect(promptsList.status).toBe(200)
+    expect(await promptsList.json()).toEqual({
+      prompts: [{ name: "p_ses_a" }],
+    })
+
+    const promptGet = await fetch(`${handle.url}/prompts/get`, {
+      method: "POST",
+      headers: sessionHeaders,
+      body: JSON.stringify({ name: "p_ses_a" }),
+    })
+    expect(promptGet.status).toBe(200)
+    expect(await promptGet.json()).toEqual({
+      messages: [{ role: "user", content: "ses_a:p_ses_a" }],
+    })
+
+    // Forked conversation belonging to the SAME openCodeSessionID is allowed.
+    const forkCall = await fetch(`${handle.url}/tools/call`, {
+      method: "POST",
+      headers: sessionHeaders,
+      body: JSON.stringify({
+        name: "skill",
+        arguments: {},
+        meta: { "antigravity.google/conversation_id": "conv_a_fork" },
+      }),
+    })
+    expect(forkCall.status).toBe(200)
+
+    // Cross-session _meta and aux _meta are rejected with 403.
+    const mismatchTool = await fetch(`${handle.url}/tools/call`, {
+      method: "POST",
+      headers: sessionHeaders,
+      body: JSON.stringify({
+        name: "skill",
+        arguments: {},
+        meta: { "antigravity.google/conversation_id": "conv_b" },
+      }),
+    })
+    expect(mismatchTool.status).toBe(403)
+    expect(await mismatchTool.json()).toEqual({ error: "forbidden", reason: "session_token_mismatch" })
+
+    const mismatchRes = await fetch(`${handle.url}/resources/list`, {
+      method: "POST",
+      headers: sessionHeaders,
+      body: JSON.stringify({ meta: { "antigravity.google/conversation_id": "conv_b" } }),
+    })
+    expect(mismatchRes.status).toBe(403)
+    expect(await mismatchRes.json()).toEqual({ error: "forbidden", reason: "session_token_mismatch" })
+
+    const auxRes = await fetch(`${handle.url}/resources/list`, {
+      method: "POST",
+      headers: sessionHeaders,
+      body: JSON.stringify({ meta: { "antigravity.google/conversation_id": "conv_aux" } }),
+    })
+    expect(auxRes.status).toBe(403)
+    expect(await auxRes.json()).toEqual({ error: "forbidden", reason: "auxiliary_session" })
+
+    // Diagnostics record debug fallback and warn rejections without token values.
+    expect(diagnostics.some((d) => d.level === "debug" && d.fields?.reason === "session_token_fallback")).toBe(true)
+    expect(diagnostics.some((d) => d.level === "warn" && d.fields?.reason === "session_token_mismatch")).toBe(true)
+    const serialized = JSON.stringify(diagnostics)
+    expect(serialized).not.toContain(tokA)
+    expect(serialized).not.toContain(handle.token)
+  })
+
+  it("rejects tools/call and resources/prompts with 403 compaction_in_progress while session compacts", async () => {
+    let compacting = true
+    const { api, executeSpy } = makeSessionTool()
+    const host = makeMcpHost()
+    const handle = await startServer({
+      sessionTool: api,
+      allowlist: ["skill"],
+      resolveSessionContext: () => ({ openCodeSessionID: "ses_a", isAux: false }),
+      isSessionCompacting: (sessionID) => compacting && sessionID === "ses_a",
+      mcp: {
+        listServers: async () => ["alpha"],
+        host,
+        surfaces: ["tools", "resources", "prompts"],
+      },
+    })
+
+    const tokA = handle.mintSessionToken("ses_a")
+    const headers = { "Content-Type": "application/json", Authorization: `Bearer ${tokA}` }
+
+    const toolRes = await fetch(`${handle.url}/tools/call`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        name: "skill",
+        arguments: {},
+        meta: { "antigravity.google/conversation_id": "conv_a" },
+      }),
+    })
+    expect(toolRes.status).toBe(403)
+    expect(await toolRes.json()).toEqual({ error: "forbidden", reason: "compaction_in_progress" })
+
+    const resList = await fetch(`${handle.url}/resources/list`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({}),
+    })
+    expect(resList.status).toBe(403)
+    expect(await resList.json()).toEqual({ error: "forbidden", reason: "compaction_in_progress" })
+    expect(executeSpy).not.toHaveBeenCalled()
+    expect(host.resources).not.toHaveBeenCalled()
+
+    compacting = false
+    const resAfter = await fetch(`${handle.url}/resources/list`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({}),
+    })
+    expect(resAfter.status).toBe(200)
   })
 })

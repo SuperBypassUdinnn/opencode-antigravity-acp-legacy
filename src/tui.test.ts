@@ -116,6 +116,14 @@ function fullDoctorReport(): unknown {
     compaction: { configured: "85%", bounds: { percentMin: 50, percentMax: 95, tokenFloor: 131072 } },
     toolParts: { mode: "narration", narration: "summary" },
     expose: { enabled: false, allowlist: [], bridgeInjected: false, capabilities: [] },
+    mcp: {
+      transport: "native",
+      bridge: { active: false, surfaces: [], degraded: false, missingHostApis: [] },
+      ignoredHomeMirrorEntries: [],
+      customRootWarnings: [],
+      mirrorDiagnostics: [],
+      reloadFailures: [],
+    },
     staleSessionMappings: [],
     renameWarnings: [],
     incidents: [],
@@ -1242,6 +1250,28 @@ describe("dashboard loop, session resolution (C-17), and slash commands", () => 
     expect(switcher?.palette).toBe(true)
   })
 
+  it("registers /ag-quota with alias /antigravity-quota and opens quota dialog", async () => {
+    const quotaGet = vi.fn().mockResolvedValue({
+      ok: true,
+      accountID: "system",
+      buckets: [],
+      fetchedAt: Date.now(),
+    })
+    const h = host({
+      rpc: {
+        status: vi.fn().mockResolvedValue({ accountCount: 1, defaultAccount: account("system"), login: { signedIn: true, message: "ok" } }),
+        quotaGet,
+      },
+    })
+    const quotaCmd = h.commands.find((c) => c.id === "antigravity.quota")
+    expect(quotaCmd?.slash).toEqual({ name: "ag-quota", aliases: ["antigravity-quota"] })
+    expect(quotaCmd?.title).toBe("Antigravity quota")
+    expect(quotaCmd?.group).toBe("Antigravity")
+    expect(quotaCmd?.palette).toBe(true)
+    await quotaCmd!.run!()
+    expect(quotaGet).toHaveBeenCalledWith({ accountID: "system", force: false })
+  })
+
   it("loops back to the menu after an area completes, exits on cancel, and refetches status", async () => {
     const { ctx, ui, rpc } = makeContext({
       rpc: {
@@ -1541,15 +1571,19 @@ describe("showSettings, showQuota, showDoctor, showMigrate, and showReauth error
     })
     risky.ui.dialog.select
       .mockResolvedValueOnce("acp_auto_approve")
-      .mockResolvedValueOnce("true")
       .mockResolvedValueOnce("acp_auto_approve")
-      .mockResolvedValueOnce("true")
       .mockResolvedValueOnce(undefined)
-    risky.ui.dialogSteps.push({ kind: "cancel" }, { kind: "confirm" })
+    risky.ui.dialogSteps.push(
+      { kind: "click", label: "true" },
+      { kind: "cancel" },
+      { kind: "click", label: "true" },
+      { kind: "confirm" },
+      { kind: "close" },
+    )
     await showSettings(risky.ctx)
     expect(risky.ui.dialog.confirm).not.toHaveBeenCalled()
-    expect(risky.ui.dialogSnapshots[0]).toContain("Confirm risky change to acp_auto_approve")
-    expect(risky.ui.dialogSnapshots[2]).toContain("Spawn-time setting pending")
+    expect(risky.ui.dialogSnapshots[1]).toContain("Confirm risky change to acp_auto_approve")
+    expect(risky.ui.dialogSnapshots[4]).toContain("Spawn-time setting pending")
     expect(risky.rpc.settingsSave).toHaveBeenCalledTimes(1)
     expect(risky.rpc.settingsSave).toHaveBeenCalledWith({ updates: { acp_auto_approve: true }, confirmRisky: true })
   })
@@ -1876,11 +1910,13 @@ describe("renderProfileBadge click targets, quota dedupe, live settings, and non
       h.ui.dialog.select
         .mockResolvedValueOnce("settings")
         .mockResolvedValueOnce("acp_footer_show_email")
-        .mockResolvedValueOnce("false")
         .mockResolvedValueOnce("acp_footer_show_quota")
-        .mockResolvedValueOnce("false")
         .mockResolvedValueOnce(undefined)
         .mockResolvedValueOnce(undefined)
+      h.ui.dialogSteps.push(
+        { kind: "click", label: "false" },
+        { kind: "click", label: "false" },
+      )
       await h.command.run!("")
       await vi.waitFor(() => {
         expect(promptClaim!.render({ sessionID: "sess-live", mode: "normal", showDetails: false })).toBeFalsy()

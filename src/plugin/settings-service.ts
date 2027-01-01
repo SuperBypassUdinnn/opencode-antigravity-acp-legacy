@@ -31,6 +31,34 @@ const PROFILE_LIFECYCLE_KEYS: readonly SettingKey[] = [
   "default_account",
 ]
 
+const FORK_ONLY_BRIDGE_KEYS: readonly SettingKey[] = [
+  "acp_native_subagent_guard",
+  "acp_native_subagent_allowlist",
+  "acp_native_shell_guard",
+  "acp_native_shell_allowlist",
+]
+
+const UPSTREAM_BRIDGE_LOCK_REASON =
+  "Requires OpenCode fork with ctx.session.tool.{execute,definitions}; use native on upstream OpenCode."
+const UPSTREAM_MODE_A_LOCK_REASON =
+  "Requires OpenCode fork with ctx.session.tool for Mode A tool bridging."
+const UPSTREAM_TOOL_EXPOSE_NOTE =
+  "Generic OpenCode tool bridging requires OpenCode fork ctx.session.tool; only local capabilities (e.g. gamepad-list) work on upstream OpenCode."
+const DEGRADED_BRIDGE_MCP_NOTE =
+  "Resources and prompts require OpenCode fork ctx.mcp APIs; bridge runs tools-only on this host."
+
+export interface HostCapabilities {
+  sessionTool: boolean
+  mcpHost?: boolean
+  toolPart?: boolean
+}
+
+const DEFAULT_HOST_CAPABILITIES: Required<HostCapabilities> = {
+  sessionTool: true,
+  mcpHost: true,
+  toolPart: true,
+}
+
 export interface SettingView {
   key: SettingKey
   effective: unknown
@@ -49,6 +77,10 @@ export interface SettingView {
   restartPending: boolean
   description: string
   reason?: string
+  locked?: boolean
+  lockedReason?: string
+  lockedValues?: readonly string[]
+  hostNote?: string
   projectOverride?: { value: unknown; path: string }
 }
 
@@ -114,6 +146,8 @@ export interface SettingsServiceDeps {
   markRestartPending?: (keys: SettingKey[]) => void
   /** Optional resolver preserving the legacy builtin account during v2-to-v3 migration. */
   resolveBuiltinHome?: (legacyBuiltinName: string) => { home: string; include: boolean }
+  /** Detected OpenCode host capabilities; omitted defaults to full fork capabilities. */
+  hostCapabilities?: HostCapabilities
 }
 
 interface SaveOk {
@@ -146,6 +180,7 @@ export class SettingsService {
   private readonly env: NodeJS.ProcessEnv | undefined
   private readonly markRestartPending: (keys: SettingKey[]) => void
   private readonly resolveBuiltinHome: SettingsServiceDeps["resolveBuiltinHome"]
+  private readonly hostCapabilities: Required<HostCapabilities>
 
   constructor(deps: SettingsServiceDeps) {
     this.directory = deps.directory
@@ -153,6 +188,11 @@ export class SettingsService {
     this.env = deps.env
     this.markRestartPending = deps.markRestartPending ?? (() => undefined)
     this.resolveBuiltinHome = deps.resolveBuiltinHome
+    this.hostCapabilities = {
+      sessionTool: deps.hostCapabilities?.sessionTool ?? DEFAULT_HOST_CAPABILITIES.sessionTool,
+      mcpHost: deps.hostCapabilities?.mcpHost ?? DEFAULT_HOST_CAPABILITIES.mcpHost,
+      toolPart: deps.hostCapabilities?.toolPart ?? DEFAULT_HOST_CAPABILITIES.toolPart,
+    }
   }
 
   async list(): Promise<{
@@ -168,7 +208,8 @@ export class SettingsService {
       const configRecord = loaded.config as Record<string, unknown>
       const effective = configRecord[key]
       const provenance = loaded.provenance[key] ?? "default"
-      const editable = this.isEditable(key) && provenance !== "project"
+      const hostConstraint = this.describeHostConstraint(key)
+      const editable = this.isEditable(key) && provenance !== "project" && hostConstraint.locked !== true
       const invalid = loaded.diagnostics.find(
         (diagnostic) => diagnostic.key === key && diagnostic.code === "invalid-value",
       )
@@ -199,6 +240,10 @@ export class SettingsService {
         restartPending: false,
         description: def.description,
         reason: def.reason,
+        ...(hostConstraint.locked === true ? { locked: true } : {}),
+        ...(hostConstraint.lockedReason !== undefined ? { lockedReason: hostConstraint.lockedReason } : {}),
+        ...(hostConstraint.lockedValues !== undefined ? { lockedValues: hostConstraint.lockedValues } : {}),
+        ...(hostConstraint.hostNote !== undefined ? { hostNote: hostConstraint.hostNote } : {}),
         ...(projectOverride === undefined ? {} : { projectOverride }),
       })
     }
@@ -219,6 +264,7 @@ export class SettingsService {
     const configRecord = loaded.config as Record<string, unknown>
 
     const notEditableKeys: string[] = []
+    const lockMessages: string[] = []
     const validationErrors: string[] = []
     const riskyKeys: string[] = []
     const changedSpawnKeys: SettingKey[] = []
@@ -235,6 +281,25 @@ export class SettingsService {
         continue
       }
       const nextValue = value === null || value === undefined ? def.defaultValue : value
+      const hostConstraint = this.describeHostConstraint(settingKey)
+      if (hostConstraint.locked === true) {
+        notEditableKeys.push(key)
+        if (hostConstraint.lockedReason !== undefined) {
+          lockMessages.push(`${key}: ${hostConstraint.lockedReason}`)
+        }
+        continue
+      }
+      if (
+        typeof nextValue === "string" &&
+        hostConstraint.lockedValues !== undefined &&
+        hostConstraint.lockedValues.includes(nextValue)
+      ) {
+        notEditableKeys.push(key)
+        lockMessages.push(
+          `${key}=${nextValue}: ${hostConstraint.lockedReason ?? "value unavailable on this OpenCode host"}`,
+        )
+        continue
+      }
       if (configRecord[settingKey] !== nextValue && def.applies === "spawn") {
         changedSpawnKeys.push(settingKey)
       }
@@ -248,10 +313,11 @@ export class SettingsService {
 
     // Never mutate state on validation failure.
     if (notEditableKeys.length > 0) {
+      const suffix = lockMessages.length > 0 ? ` (${lockMessages.join("; ")})` : ""
       return {
         ok: false,
         code: "not-editable",
-        message: `setting(s) not editable through the dashboard: ${notEditableKeys.join(", ")}`,
+        message: `setting(s) not editable through the dashboard: ${notEditableKeys.join(", ")}${suffix}`,
         keys: notEditableKeys,
       }
     }
@@ -376,5 +442,37 @@ export class SettingsService {
 
   private isEditable(key: SettingKey): boolean {
     return !PROFILE_LIFECYCLE_KEYS.includes(key)
+  }
+
+  private describeHostConstraint(key: SettingKey): {
+    locked?: boolean
+    lockedReason?: string
+    lockedValues?: readonly string[]
+    hostNote?: string
+  } {
+    if (key === "acp_mcp_transport") {
+      if (!this.hostCapabilities.sessionTool) {
+        return {
+          lockedValues: ["bridge"],
+          lockedReason: UPSTREAM_BRIDGE_LOCK_REASON,
+        }
+      }
+      if (!this.hostCapabilities.mcpHost) {
+        return { hostNote: DEGRADED_BRIDGE_MCP_NOTE }
+      }
+      return {}
+    }
+    if (!this.hostCapabilities.sessionTool) {
+      if (FORK_ONLY_BRIDGE_KEYS.includes(key)) {
+        return {
+          locked: true,
+          lockedReason: UPSTREAM_MODE_A_LOCK_REASON,
+        }
+      }
+      if (key === "acp_tool_expose" || key === "acp_tool_expose_allowlist") {
+        return { hostNote: UPSTREAM_TOOL_EXPOSE_NOTE }
+      }
+    }
+    return {}
   }
 }

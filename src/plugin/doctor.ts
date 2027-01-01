@@ -33,12 +33,19 @@ import { DEFAULT_STRICT_MEDIA_EXTENSIONS, buildStrictPosture, type StrictMediaSo
 import { normalizeAllowlist } from "./expose/aggregator"
 import { ALLOWLIST_PRESETS, expandAllowlistTokens, HARD_DENYLIST } from "./expose/allowlist"
 import { detectSessionToolAPI } from "./expose/host-server"
+import { detectMcpHostAPI } from "./expose/mcp-host"
+import type { McpBridgeRuntimeStatus } from "./expose/bridge-plan"
 import { detectToolPartAPI } from "./acp/host/opencode-tool-part-gateway"
 import type { SessionProfileStore } from "./profiles/store"
 import type { ProfileHealthStore, BenchRecord } from "./profiles/health"
 import type { LegacyAccountsResult } from "./migration/legacy-accounts"
 import { builtinProfileHome, inspectProfileOwnership } from "./profiles/home"
 import { usesBuiltinDerivedRoot } from "./profiles/service"
+import {
+  DEFAULT_HOME_MIRROR_ENTRIES,
+  isMcpConfigMirrorEntry,
+  validateMirrorEntry,
+} from "./profiles/home-mirror"
 
 const COMPACTION_PERCENT_MIN = 50
 const COMPACTION_PERCENT_MAX = 95
@@ -115,6 +122,20 @@ export interface DoctorReport {
     presets?: string[]
     diagnostic?: string
   }
+  mcp: {
+    transport: "native" | "bridge"
+    bridge: {
+      active: boolean
+      surfaces: string[]
+      degraded: boolean
+      missingHostApis: string[]
+      failClosedReason?: string
+    }
+    ignoredHomeMirrorEntries: string[]
+    customRootWarnings: string[]
+    mirrorDiagnostics: string[]
+    reloadFailures: string[]
+  }
   staleSessionMappings: Array<{ sessionID: string; profileID: string }>
   renameWarnings: string[]
   incidents: DoctorIncident[]
@@ -137,6 +158,8 @@ export interface CollectDoctorReportInput {
     error?: string
   }>
   legacyAccountsStatus?: LegacyAccountsResult
+  mcpHost?: unknown
+  mcpBridgeStatus?: McpBridgeRuntimeStatus
   now?: Date
 }
 
@@ -415,6 +438,80 @@ function collectExpose(loaded: LoadedConfig, host: unknown): DoctorReport["expos
 }
 
 /**
+ * Collect the MCP section of the Doctor report. Read-only: config values are
+ * reflected as-is and feature detection probes the host without spawning
+ * anything. When `status` is provided (v2 runtime truth) it wins; otherwise a
+ * deterministic fallback detects `ctx.session.tool` and `ctx.mcp` host APIs.
+ * No bearer tokens, MCP credentials, or secret values are included.
+ */
+function collectMcp(
+  loaded: LoadedConfig,
+  status: McpBridgeRuntimeStatus | undefined,
+  host: unknown,
+  mcpHost: unknown,
+): DoctorReport["mcp"] {
+  const transport = loaded.config.acp_mcp_transport
+
+  const ignoredHomeMirrorEntries: string[] = []
+  if (transport === "bridge") {
+    for (const entry of loaded.config.acp_home_mirror ?? DEFAULT_HOME_MIRROR_ENTRIES) {
+      if (isMcpConfigMirrorEntry(entry)) {
+        const validation = validateMirrorEntry(entry)
+        if (validation.ok) ignoredHomeMirrorEntries.push(validation.normalized)
+      }
+    }
+  }
+
+  const customRootWarnings: string[] = []
+  if (transport === "bridge" && !usesBuiltinDerivedRoot(loaded.config)) {
+    customRootWarnings.push(
+      "acp_mcp_transport is bridge but the effective config uses a user-owned or legacy Gemini root; native MCP configuration there may still load while bridge remains active, and user files are never modified",
+    )
+  }
+
+  let bridge: DoctorReport["mcp"]["bridge"]
+  if (status !== undefined) {
+    bridge = {
+      active: status.active,
+      surfaces: [...status.surfaces],
+      degraded: status.degraded,
+      missingHostApis: [...status.missingHostApis],
+      ...(status.failClosedReason !== undefined ? { failClosedReason: status.failClosedReason } : {}),
+    }
+  } else if (transport === "native") {
+    bridge = { active: false, surfaces: [], degraded: false, missingHostApis: [] }
+  } else {
+    // Bridge fallback: feature-detect host APIs when the v2 runtime status is
+    // not available. Missing ctx.session.tool fails closed; missing MCP APIs
+    // degrade to tools-only without native fallback.
+    const sessionTool = detectSessionToolAPI(host)
+    const mcpApi = detectMcpHostAPI(mcpHost)
+    if (!sessionTool) {
+      bridge = {
+        active: false,
+        surfaces: [],
+        degraded: false,
+        missingHostApis: [...mcpApi.missing],
+        failClosedReason: "missing_session_tool",
+      }
+    } else if (!mcpApi.available) {
+      bridge = { active: true, surfaces: ["tools"], degraded: true, missingHostApis: [...mcpApi.missing] }
+    } else {
+      bridge = { active: true, surfaces: ["tools", "resources", "prompts"], degraded: false, missingHostApis: [] }
+    }
+  }
+
+  return {
+    transport,
+    bridge,
+    ignoredHomeMirrorEntries,
+    customRootWarnings,
+    mirrorDiagnostics: [...(status?.mirrorDiagnostics ?? [])],
+    reloadFailures: [...(status?.reloadFailures ?? [])],
+  }
+}
+
+/**
  * Collect the full Doctor report. All sources are read-only: config is loaded
  * through `loadConfigState`, `probeAgy` is called exactly once, the tool-part
  * API is feature-detected from the host, and legacy/backup state is listed
@@ -504,6 +601,7 @@ export async function collectDoctorReport(input: CollectDoctorReportInput): Prom
       narration: narrationMode,
     },
     expose: collectExpose(loaded, host),
+    mcp: collectMcp(loaded, input.mcpBridgeStatus, host, input.mcpHost),
     staleSessionMappings: stale,
     renameWarnings: [],
     incidents,

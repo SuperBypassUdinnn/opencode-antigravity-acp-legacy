@@ -83,6 +83,7 @@ function assertNoNegativeMargins(root: unknown): void {
 function textOf(node: MockNode): string {
   const children = node.props.children
   if (typeof children === "string") return children
+  if (typeof children === "function") return String((children as () => unknown)())
   if (Array.isArray(children)) return children.filter((c) => typeof c === "string").join("")
   return ""
 }
@@ -353,14 +354,57 @@ describe("renderPromptView", () => {
     const input = collectNodes(node, (n) => n.type === "input")[0]
     expect(input).toBeDefined()
     expect(input?.props.focused).toBe(true)
+    expect(input?.props.flexGrow).toBe(1)
     expect(input?.props.value).toBe("/usr/bin/agy")
     expect(input?.props.placeholder).toBe("agy")
+    expect(input?.props.textColor).toBe(THEME.textBase)
+    expect(input?.props.focusedTextColor).toBe(THEME.textBase)
+    expect(input?.props.cursorColor).toBe(THEME.textBase)
+    expect(input?.props.backgroundColor).toBe("transparent")
+    expect(input?.props.focusedBackgroundColor).toBe("transparent")
+
+    const inputWrap = collectNodes(
+      node,
+      (n) => n.type === "box" && n.props.backgroundColor === THEME.footerBg && n.props.height === 1,
+    )[0]
+    expect(inputWrap?.props.flexDirection).toBe("row")
+    expect(inputWrap?.props.paddingLeft).toBe(1)
+    expect(inputWrap?.props.paddingRight).toBe(1)
+
+    vi.useFakeTimers()
+    try {
+      const focusSpy = vi.fn()
+      const gotoLineEndSpy = vi.fn()
+      const setScrollMarginSpy = vi.fn()
+      ;(input?.props.ref as (el: {
+        isDestroyed?: boolean
+        editorView?: { setScrollMargin?(margin: number): void }
+        focus(): void
+        gotoLineEnd?(): void
+      }) => void)({
+        isDestroyed: false,
+        editorView: { setScrollMargin: setScrollMarginSpy },
+        focus: focusSpy,
+        gotoLineEnd: gotoLineEndSpy,
+      })
+      expect(setScrollMarginSpy).toHaveBeenCalledWith(0)
+      vi.advanceTimersByTime(10)
+      expect(setScrollMarginSpy).toHaveBeenCalledTimes(2)
+      expect(focusSpy).toHaveBeenCalledTimes(1)
+      expect(gotoLineEndSpy).toHaveBeenCalledTimes(1)
+    } finally {
+      vi.useRealTimers()
+    }
 
     ;(input?.props.onInput as (v: string) => void)("/opt/agy")
     const enterKey = makeKey({ name: "return" })
     ;(input?.props.onKeyDown as KeyHandler)(enterKey)
     expect(onSubmit).toHaveBeenCalledWith("/opt/agy")
     expect(enterKey.preventDefault).toHaveBeenCalledTimes(1)
+
+    ;(input?.props.onInput as (v: string) => void)("")
+    ;(input?.props.onKeyDown as KeyHandler)(makeKey({ name: "return" }))
+    expect(onSubmit).toHaveBeenCalledWith("")
 
     const fallbackEsc = makeKey({ name: "escape" })
     keyboardHandlers[0]!(fallbackEsc)
@@ -395,6 +439,32 @@ describe("renderLoginCodeView", () => {
     const input = collectNodes(node, (n) => n.type === "input")[0]
     expect(input?.props.id).toBe("antigravity-login-code")
     expect(input?.props.focused).toBe(true)
+    expect(input?.props.flexGrow).toBe(1)
+    expect(input?.props.textColor).toBe(THEME.textBase)
+    expect(input?.props.focusedTextColor).toBe(THEME.textBase)
+    expect(input?.props.cursorColor).toBe(THEME.textBase)
+    expect(input?.props.backgroundColor).toBe("transparent")
+    expect(input?.props.focusedBackgroundColor).toBe("transparent")
+    expect(input?.props.value).toBeUndefined()
+
+    const inputWrap = collectNodes(
+      node,
+      (n) => n.type === "box" && n.props.backgroundColor === THEME.footerBg && n.props.height === 1,
+    )[0]
+    expect(inputWrap?.props.flexDirection).toBe("row")
+
+    const focusSpy = vi.fn()
+    const setScrollMarginSpy = vi.fn()
+    ;(input?.props.ref as (el: {
+      isDestroyed?: boolean
+      editorView?: { setScrollMargin?(margin: number): void }
+      focus(): void
+    }) => void)({
+      isDestroyed: false,
+      editorView: { setScrollMargin: setScrollMarginSpy },
+      focus: focusSpy,
+    })
+    expect(setScrollMarginSpy).toHaveBeenCalledWith(0)
 
     const inputKeyDown = input?.props.onKeyDown as KeyHandler
     const altC = makeKey({ name: "c", option: true })
@@ -437,5 +507,53 @@ describe("renderLoginCodeView", () => {
     expect(onCopyUrl).toHaveBeenCalledTimes(3)
     ;(footerActions[1]?.props.onMouseUp as () => void)()
     expect(onSubmit).toHaveBeenCalledTimes(2)
+  })
+
+  it("exposes reactive copy feedback label and status when onCopyUrl returns true or false", async () => {
+    vi.useFakeTimers()
+    try {
+      const onCopyUrl = vi.fn().mockReturnValueOnce(true).mockReturnValueOnce(false)
+      const node = renderLoginCodeView({
+        title: "Add account",
+        intro: "Open:",
+        url: "https://example.com/auth",
+        statusMessage: "Initial status.",
+        theme: THEME,
+        onCopyUrl,
+        onSubmit: vi.fn(),
+        onCancel: vi.fn(),
+      }) as unknown as MockNode
+
+      const input = collectNodes(node, (n) => n.type === "input")[0]
+      const focusSpy = vi.fn()
+      ;(input?.props.ref as (el: { isDestroyed?: boolean; focus(): void }) => void)({
+        isDestroyed: false,
+        focus: focusSpy,
+      })
+      vi.advanceTimersByTime(10)
+      expect(focusSpy).toHaveBeenCalledTimes(1)
+
+      const [, footerBox] = node.props.children as MockNode[]
+      const footerActions = collectNodes(footerBox?.props.children, (n) => n.type === "box")
+      const copyTitle = () => {
+        const textNode = collectNodes(footerActions[0], (n) => n.type === "text")[0]
+        return textNode ? textOf(textNode) : ""
+      }
+      const statusTexts = collectNodes(node, (n) => n.type === "text")
+      const statusNode = statusTexts.find((t) => textOf(t) === "Initial status.")
+      expect(statusNode).toBeDefined()
+      expect(copyTitle()).toBe("copy url")
+      ;(footerActions[0]?.props.onMouseUp as () => void)()
+      expect(copyTitle()).toBe("copied!")
+      expect(statusNode ? textOf(statusNode) : "").toBe("Copied URL to clipboard.")
+      vi.advanceTimersByTime(2_000)
+      expect(copyTitle()).toBe("copy url")
+
+      ;(footerActions[0]?.props.onMouseUp as () => void)()
+      expect(copyTitle()).toBe("copy failed")
+      expect(statusNode ? textOf(statusNode) : "").toBe("Clipboard unavailable; copy the URL manually.")
+    } finally {
+      vi.useRealTimers()
+    }
   })
 })

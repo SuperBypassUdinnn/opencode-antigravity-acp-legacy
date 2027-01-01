@@ -243,13 +243,17 @@ export interface AcpRuntimeOptions {
   // server is appended to every resolved MCP list. When bridgeUrl and
   // bridgeToken are also non-empty, both are forwarded into buildBridgeEntry
   // and primary allowlisted opencode-tools hops auto-select allow_once for
-  // single-gate OpenCode permission evaluation.
+  // single-gate OpenCode permission evaluation. When `mcpSurfaces` is present
+  // (bridge MCP mode), the bridge is appended even when `enabled` is false and
+  // `ACP_MCP_SURFACES` is forwarded into the bridge entry.
   toolExposure?: {
     enabled: boolean
     allowlist: string[]
     bridgeUrl?: string
     bridgeToken?: string
+    resolveBridgeToken?: (openCodeSessionID: string) => string | undefined
     isToolPermitted?: (toolName: string) => boolean
+    mcpSurfaces?: ReadonlyArray<"tools" | "resources" | "prompts">
   }
 }
 
@@ -427,6 +431,14 @@ export class AcpRuntime {
   // Last applied MCP server signature per connection and agy session id, used
   // to detect drift on already-loaded primary sessions and trigger reload.
   private readonly appliedMcpSignature = new WeakMap<AcpConnection, Map<string, string>>()
+  // Monotonic generation bumped by `requestMcpRefresh()`. A session whose
+  // applied generation differs from the current generation is treated as MCP
+  // drifted even when the signature is unchanged, forcing the next primary
+  // turn to reload descriptors via session/load.
+  private mcpRefreshGeneration = 0
+  // Applied generation per connection and agy session id, recorded alongside
+  // the applied signature on session/new, session/load, and session/fork.
+  private readonly appliedMcpGeneration = new WeakMap<AcpConnection, Map<string, number>>()
   private readonly systemPromptAppendCache = new Map<
     AcpConnection,
     { supported: boolean; shape: "session-new-param" | "prompt-param" | "unsupported" } | null
@@ -480,7 +492,9 @@ export class AcpRuntime {
     allowlist: string[]
     bridgeUrl?: string
     bridgeToken?: string
+    resolveBridgeToken?: (openCodeSessionID: string) => string | undefined
     isToolPermitted?: (toolName: string) => boolean
+    mcpSurfaces?: ReadonlyArray<"tools" | "resources" | "prompts">
   }
   // Permission requests currently awaiting a gateway decision, keyed by agy
   // session id and then by JSON-RPC request id so concurrent requests from
@@ -589,6 +603,17 @@ export class AcpRuntime {
 
   getFlags(): { tosDisabled: boolean; verificationRequired: boolean; licenseRequired: boolean } {
     return { ...this.flags }
+  }
+
+  /**
+   * Bump the MCP refresh generation so the next primary turn on an already
+   * loaded session reloads its MCP descriptors via session/load (best-effort,
+   * never throws; no work while disposed). The reload happens lazily on the
+   * next turn and records the new generation alongside the applied signature.
+   */
+  requestMcpRefresh(): void {
+    if (this.disposed) return
+    this.mcpRefreshGeneration += 1
   }
 
   /**
@@ -1237,7 +1262,7 @@ export class AcpRuntime {
     // take effect without restarting agy. Auxiliary turns always receive []
     // and never call mcp.list() or inject opencode-tools.
     const primary = isPrimaryKey(input.key)
-    const mcpServers = primary ? await this.resolveLiveMcpServers() : []
+    const mcpServers = primary ? await this.resolveLiveMcpServers(input.key.openCodeSessionID) : []
     const liveMcpSig = mcpSignature(mcpServers)
     attempt.mcpCount = mcpServers.length
 
@@ -1389,7 +1414,9 @@ export class AcpRuntime {
           try {
             const alreadyLoaded = this.loadedSet(conn).has(cp.agySessionID)
             const appliedSig = this.appliedMcpSignature.get(conn)?.get(cp.agySessionID)
-            const mcpDrifted = primary && alreadyLoaded && appliedSig !== liveMcpSig
+            const appliedGen = this.appliedMcpGeneration.get(conn)?.get(cp.agySessionID)
+            const mcpDrifted =
+              primary && alreadyLoaded && (appliedSig !== liveMcpSig || appliedGen !== this.mcpRefreshGeneration)
             let availableModels: AcpSessionInfo["models"]["availableModels"] | undefined
             if (!alreadyLoaded || mcpDrifted) {
               const info = await conn.loadSession(
@@ -1410,6 +1437,7 @@ export class AcpRuntime {
               )
               this.markSessionLoaded(conn, info.sessionId)
               this.recordAppliedMcpSignature(conn, info.sessionId, liveMcpSig)
+              this.recordAppliedMcpGeneration(conn, info.sessionId, this.mcpRefreshGeneration)
               this.emitAvailableModels(info.models.availableModels)
               newDeltaModelId = info.models.currentModelId
               availableModels = info.models.availableModels
@@ -1437,6 +1465,7 @@ export class AcpRuntime {
                 keepCheckpoint = true
                 this.markSessionLoaded(conn, branchId)
                 this.recordAppliedMcpSignature(conn, branchId, liveMcpSig)
+                this.recordAppliedMcpGeneration(conn, branchId, this.mcpRefreshGeneration)
                 this.emitAvailableModels(forked.models.availableModels)
                 newDeltaModelId = forked.models.currentModelId || newDeltaModelId
                 availableModels = forked.models.availableModels ?? availableModels
@@ -1514,7 +1543,9 @@ export class AcpRuntime {
         const mapped = this.sessionMap.get(key)
         const alreadyLoaded = mapped !== undefined && this.loadedSet(conn).has(mapped.agySessionId)
         const appliedSig = mapped ? this.appliedMcpSignature.get(conn)?.get(mapped.agySessionId) : undefined
-        const mcpDrifted = primary && alreadyLoaded && appliedSig !== liveMcpSig
+        const appliedGen = mapped ? this.appliedMcpGeneration.get(conn)?.get(mapped.agySessionId) : undefined
+        const mcpDrifted =
+          primary && alreadyLoaded && (appliedSig !== liveMcpSig || appliedGen !== this.mcpRefreshGeneration)
         if (mapped && alreadyLoaded && !mcpDrifted) {
           sessionId = mapped.agySessionId
           if (input.modelId !== mapped.modelId) {
@@ -1635,6 +1666,7 @@ export class AcpRuntime {
             sessionId = loadedInfo.sessionId
             this.markSessionLoaded(conn, sessionId)
             this.recordAppliedMcpSignature(conn, sessionId, liveMcpSig)
+            this.recordAppliedMcpGeneration(conn, sessionId, this.mcpRefreshGeneration)
             this.emitAvailableModels(loadedInfo.models.availableModels)
             await conn.setModel(sessionId, input.modelId, loadedInfo.models.availableModels)
             await this.applyTurnConfig(conn, sessionId, input)
@@ -1755,6 +1787,7 @@ export class AcpRuntime {
             this.primaryForkCount += 1
             this.markSessionLoaded(conn, snapshot.sessionId)
             this.recordAppliedMcpSignature(conn, snapshot.sessionId, liveMcpSig)
+            this.recordAppliedMcpGeneration(conn, snapshot.sessionId, this.mcpRefreshGeneration)
             this.emitAvailableModels(snapshot.models.availableModels)
             // The frozen snapshot already contains the assistant reply from
             // the previous turn, which OpenCode only echoes back in this delta's
@@ -2151,6 +2184,18 @@ export class AcpRuntime {
     return { openCodeSessionID, isAux: this.auxAgySessionIds.has(agySessionId) }
   }
 
+  /**
+   * True when the given OpenCode session currently has an active in-place
+   * compaction turn on this runtime. Used by the loopback bridge to reject
+   * bridge calls with 403 `compaction_in_progress`.
+   */
+  isCompactionActive(openCodeSessionID: string): boolean {
+    for (const agySessionID of this.activeCompactionAgySessionIds) {
+      if (this.agyToOpenCodeSession.get(agySessionID) === openCodeSessionID) return true
+    }
+    return false
+  }
+
   forgetSession(
     openCodeSessionID: string,
     scope: "all" | AcpRequestKind = "all",
@@ -2365,7 +2410,7 @@ export class AcpRuntime {
     }
 
     const sessionCwd = input.cwd !== undefined && input.cwd.length > 0 ? input.cwd : this.cwd
-    const mcpServers = await this.resolveLiveMcpServers()
+    const mcpServers = await this.resolveLiveMcpServers(openCodeSessionID)
     let activePending = pending
     if (!isNudge) {
       if (typeof conn.forkSession !== "function") {
@@ -2541,7 +2586,7 @@ export class AcpRuntime {
       )
       return
     }
-    const mcpServers = opts?.mcpServers ?? await this.resolveLiveMcpServers()
+    const mcpServers = opts?.mcpServers ?? await this.resolveLiveMcpServers(openCodeSessionID)
     const liveMcpSig = mcpSignature(mcpServers)
     const sessionCwd = opts?.cwd ?? this.cwd
     try {
@@ -2564,6 +2609,7 @@ export class AcpRuntime {
       const restoredSessionId = info.sessionId
       this.markSessionLoaded(conn, restoredSessionId)
       this.recordAppliedMcpSignature(conn, restoredSessionId, liveMcpSig)
+      this.recordAppliedMcpGeneration(conn, restoredSessionId, this.mcpRefreshGeneration)
       this.emitAvailableModels(info.models.availableModels)
       this.recordConversationMapping(restoredSessionId, openCodeSessionID)
       this.unmarkSessionLoaded(conn, pending.agySessionID)
@@ -2658,7 +2704,7 @@ export class AcpRuntime {
    * failure logs a warning and falls back to an empty catalog list so the turn
    * proceeds without catalog servers.
    */
-  private async resolveLiveMcpServers(): Promise<AcpMcpServer[]> {
+  private async resolveLiveMcpServers(openCodeSessionID?: string): Promise<AcpMcpServer[]> {
     const start = Date.now()
     let servers: AcpMcpServer[]
     try {
@@ -2672,23 +2718,27 @@ export class AcpRuntime {
       })
       servers = []
     }
-    return this.maybeAppendBridge(servers)
+    return this.maybeAppendBridge(servers, openCodeSessionID)
   }
 
   /**
-   * True when tool exposure is enabled with both non-empty loopback bridge
-   * credentials and a non-null resolved opencode-tools bridge entry.
+   * True when both non-empty loopback bridge credentials are configured and a
+   * non-null opencode-tools bridge entry resolves, and exposure is active
+   * either through `enabled` or through `mcpSurfaces` (bridge MCP mode without
+   * `acp_tool_expose`).
    */
   private isBridgedBridgeActive(): boolean {
     const exposure = this.toolExposure
-    if (!exposure?.enabled) return false
+    if (!exposure) return false
     if (nonEmptyString(exposure.bridgeUrl) === undefined) return false
     if (nonEmptyString(exposure.bridgeToken) === undefined) return false
+    if (!exposure.enabled && exposure.mcpSurfaces === undefined) return false
     return (
       buildBridgeEntry({
         allowlist: exposure.allowlist,
         bridgeUrl: exposure.bridgeUrl,
         bridgeToken: exposure.bridgeToken,
+        mcpSurfaces: exposure.mcpSurfaces,
       }) !== null
     )
   }
@@ -2730,6 +2780,10 @@ export class AcpRuntime {
       }
       return innerToolName
     }
+    // MCP-only mode (enabled false, mcpSurfaces present) without the permit
+    // hook does not auto-allow: fall through to the permission gateway. The
+    // allowlist fallback only applies when exposure is enabled.
+    if (!exposure.enabled) return undefined
     return isToolAllowlisted({ id: innerToolName, name: innerToolName }, exposure.allowlist)
       ? innerToolName
       : undefined
@@ -2737,31 +2791,61 @@ export class AcpRuntime {
 
   /**
    * Append the opencode-tools bridge to the resolved MCP list when tool
-   * exposure is enabled with a non-empty allowlist, before the result is
-   * cached. A null bridge (empty allowlist after normalization) appends
-   * nothing and emits no diagnostic (I3 silence). The bridge is appended after
-   * whatever the catalog returned, so catalog servers are preserved. Never logs
-   * bridge credentials, URLs, or allowlist entries beyond counts.
+   * exposure is active (enabled, or `mcpSurfaces` present for bridge MCP mode)
+   * and a non-null bridge entry resolves. A null bridge appends nothing and
+   * emits no diagnostic (I3 silence). The bridge is appended after whatever
+   * the catalog returned, so catalog servers are preserved. Never logs bridge
+   * credentials, URLs, or allowlist entries beyond counts.
    */
-  private maybeAppendBridge(servers: AcpMcpServer[]): AcpMcpServer[] {
-    if (!this.toolExposure?.enabled) return servers
+  private maybeAppendBridge(servers: AcpMcpServer[], openCodeSessionID?: string): AcpMcpServer[] {
+    const exposure = this.toolExposure
+    if (!exposure || (!exposure.enabled && exposure.mcpSurfaces === undefined)) return servers
+    let bridgeToken = exposure.bridgeToken
+    if (exposure.mcpSurfaces !== undefined && exposure.resolveBridgeToken !== undefined) {
+      if (nonEmptyString(openCodeSessionID) === undefined) {
+        this.onDiagnostic("warn", "ACP: bridge session token requested without session id; omitting opencode-tools")
+        return servers
+      }
+      try {
+        const minted = nonEmptyString(exposure.resolveBridgeToken(openCodeSessionID!))
+        if (minted === undefined) {
+          this.onDiagnostic("warn", "ACP: failed to mint per-session bridge token; omitting opencode-tools", {
+            openCodeSessionID,
+          })
+          return servers
+        }
+        bridgeToken = minted
+      } catch (error) {
+        this.onDiagnostic("warn", "ACP: per-session bridge token resolver threw; omitting opencode-tools", {
+          openCodeSessionID,
+          errorType: error instanceof Error ? error.name : typeof error,
+        })
+        return servers
+      }
+    }
     const bridge = buildBridgeEntry({
-      allowlist: this.toolExposure.allowlist,
-      bridgeUrl: this.toolExposure.bridgeUrl,
-      bridgeToken: this.toolExposure.bridgeToken,
+      allowlist: exposure.allowlist,
+      bridgeUrl: exposure.bridgeUrl,
+      bridgeToken,
+      mcpSurfaces: exposure.mcpSurfaces,
     })
     if (bridge === null) return servers
     const bridgeActive =
-      nonEmptyString(this.toolExposure.bridgeUrl) !== undefined &&
-      nonEmptyString(this.toolExposure.bridgeToken) !== undefined
+      nonEmptyString(exposure.bridgeUrl) !== undefined &&
+      nonEmptyString(bridgeToken) !== undefined
     const capabilityCount = bridgeActive
-      ? expandAllowlistTokens(this.toolExposure.allowlist).filter((token) => !HARD_DENYLIST.has(token)).length
-      : normalizeAllowlist(this.toolExposure.allowlist).length
-    this.onDiagnostic("debug", "ACP: tool exposure bridge injected into resolved MCP servers", {
-      allowlistSize: this.toolExposure.allowlist.length,
+      ? expandAllowlistTokens(exposure.allowlist).filter((token) => !HARD_DENYLIST.has(token)).length
+      : normalizeAllowlist(exposure.allowlist).length
+    const fields: Record<string, unknown> = {
+      allowlistSize: exposure.allowlist.length,
       capabilityCount,
       bridgeActive,
-    })
+    }
+    if (exposure.mcpSurfaces !== undefined) {
+      fields.mcpSurfaces = [...exposure.mcpSurfaces].join(",")
+      fields.mcpSurfaceCount = exposure.mcpSurfaces.length
+    }
+    this.onDiagnostic("debug", "ACP: tool exposure bridge injected into resolved MCP servers", fields)
     return [...servers, bridge]
   }
 
@@ -3320,6 +3404,7 @@ export class AcpRuntime {
     this.loadedSessions.get(conn)?.delete(sessionId)
     this.appliedConfig.get(conn)?.delete(sessionId)
     this.appliedMcpSignature.get(conn)?.delete(sessionId)
+    this.appliedMcpGeneration.get(conn)?.delete(sessionId)
   }
 
   private mcpSignatureMap(conn: AcpConnection): Map<string, string> {
@@ -3333,6 +3418,19 @@ export class AcpRuntime {
 
   private recordAppliedMcpSignature(conn: AcpConnection, sessionId: string, signature: string): void {
     this.mcpSignatureMap(conn).set(sessionId, signature)
+  }
+
+  private mcpGenerationMap(conn: AcpConnection): Map<string, number> {
+    let map = this.appliedMcpGeneration.get(conn)
+    if (!map) {
+      map = new Map()
+      this.appliedMcpGeneration.set(conn, map)
+    }
+    return map
+  }
+
+  private recordAppliedMcpGeneration(conn: AcpConnection, sessionId: string, generation: number): void {
+    this.mcpGenerationMap(conn).set(sessionId, generation)
   }
 
   private unmarkSessionLoadedEverywhere(sessionId: string): void {
@@ -3354,6 +3452,7 @@ export class AcpRuntime {
     this.loadedSessions.delete(conn)
     this.appliedConfig.delete(conn)
     this.appliedMcpSignature.delete(conn)
+    this.appliedMcpGeneration.delete(conn)
   }
 
   /**
@@ -3437,6 +3536,7 @@ export class AcpRuntime {
       const info = await conn.newSession(cwd, meta, mcpServers)
       this.markSessionLoaded(conn, info.sessionId)
       this.recordAppliedMcpSignature(conn, info.sessionId, mcpSignature(mcpServers))
+      this.recordAppliedMcpGeneration(conn, info.sessionId, this.mcpRefreshGeneration)
       this.emitAvailableModels(info.models.availableModels)
       return info
     } catch (err) {
@@ -3448,6 +3548,7 @@ export class AcpRuntime {
         const info = await conn.newSession(cwd, undefined, mcpServers)
         this.markSessionLoaded(conn, info.sessionId)
         this.recordAppliedMcpSignature(conn, info.sessionId, mcpSignature(mcpServers))
+        this.recordAppliedMcpGeneration(conn, info.sessionId, this.mcpRefreshGeneration)
         this.emitAvailableModels(info.models.availableModels)
         return info
       }

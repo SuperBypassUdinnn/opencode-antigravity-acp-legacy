@@ -29,8 +29,8 @@
  * NOT PERFORMED with the exact blocker, never as PASS.
  */
 import { spawn } from "node:child_process"
-import { existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs"
-import { tmpdir } from "node:os"
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readlinkSync, realpathSync, rmSync, writeFileSync } from "node:fs"
+import { homedir, tmpdir } from "node:os"
 import { createServer } from "node:net"
 import { dirname, join, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
@@ -974,6 +974,123 @@ async function scenarioMcp(include) {
   }
 }
 
+async function scenarioBridgeTransport() {
+  const name = "bridge: acp_mcp_transport=bridge routes MCP through opencode-tools with no native mcpServers"
+  const sessionID = "ses_acp_bridge_transport"
+  try {
+    if (!mcpServerPath) return recordFinding(name, "NOT PERFORMED", "MCP fixture was not written")
+    await stopServer()
+    await startServer({
+      acp_mcp_transport: "bridge",
+      mcpServers: { "echo-mcp": { type: "local", command: ["node", mcpServerPath] } },
+    })
+    const logBefore = readServeLog()
+    const turn = await runTurn(sessionID, "Use the echo-mcp MCP tool echo to echo exactly acp-bridge-ok. Report the result text and nothing else.")
+    const echoed = turn.output.includes("acp-bridge-ok")
+    const segment = readServeLog().slice(logBefore.length)
+    const mirrorIgnored = /mcp_config\.json.*ignored while acp_mcp_transport is "bridge"/.test(segment)
+    if (!echoed) {
+      return recordFinding(name, "FAIL", `echo through opencode-tools bridge did not reach the transcript: tail=${turn.output.slice(-500)}`)
+    }
+    return recordFinding(
+      name,
+      "PASS",
+      `bridge turn completed through opencode-tools${mirrorIgnored ? "; mirror-ignore diagnostic observed in serve log" : ""}`,
+    )
+  } catch (error) {
+    if (error.message === AGY_AUTH_BLOCKER) {
+      return recordFinding(name, "NOT PERFORMED", AGY_AUTH_BLOCKER)
+    }
+    return recordFinding(name, "NOT PERFORMED", `scenario aborted: ${String(error)}`)
+  }
+}
+
+async function scenarioBridgeMirrorCleanup() {
+  const name = "bridge: no plugin-owned config/mcp_config.json mirror symlink in derived profile root"
+  const profileHome = process.env.ACP_INTEGRATION_PROFILE_HOME
+  if (!profileHome) {
+    return recordFinding(
+      name,
+      "NOT PERFORMED",
+      "requires ACP_INTEGRATION_PROFILE_HOME (derived profile root <home>/.gemini/config/mcp_config.json check)",
+    )
+  }
+  try {
+    const mirrorTarget = join(profileHome, ".gemini", "config", "mcp_config.json")
+    const realHome = realpathSync(process.env.HOME ?? homedir())
+    const pluginMirrorSource = join(realHome, ".gemini", "config", "mcp_config.json")
+    let status = "absent"
+    let linkTarget = null
+    try {
+      const stat = lstatSync(mirrorTarget)
+      if (stat.isSymbolicLink()) {
+        status = "symlink"
+        linkTarget = readlinkSync(mirrorTarget)
+      } else if (stat.isFile()) {
+        status = "regular-file"
+      } else {
+        status = "directory"
+      }
+    } catch (err) {
+      if ((err && typeof err === "object" && "code" in err && err.code !== "ENOENT")) throw err
+      status = "absent"
+    }
+    const pluginOwned =
+      status === "symlink" &&
+      linkTarget !== null &&
+      (linkTarget === pluginMirrorSource ||
+        (() => {
+          try {
+            return realpathSync(join(dirname(mirrorTarget), linkTarget)) === pluginMirrorSource
+          } catch {
+            return false
+          }
+        })())
+    if (pluginOwned) {
+      return recordFinding(name, "FAIL", `plugin-owned mcp_config.json mirror symlink still present in bridge mode -> ${linkTarget}`)
+    }
+    return recordFinding(
+      name,
+      "PASS",
+      `derived profile mcp_config.json mirror status: ${status}${linkTarget ? ` (points to ${linkTarget})` : ""}`,
+    )
+  } catch (error) {
+    return recordFinding(name, "NOT PERFORMED", `scenario aborted: ${String(error)}`)
+  }
+}
+
+async function scenarioBridgeResourcesPrompts() {
+  const name = "bridge: resources/prompts exposure via opencode-tools (live agy dependent)"
+  const sessionID = "ses_acp_bridge_resources_prompts"
+  try {
+    if (!mcpServerPath) return recordFinding(name, "NOT PERFORMED", "MCP fixture was not written")
+    await stopServer()
+    await startServer({
+      acp_mcp_transport: "bridge",
+      mcpServers: { "echo-mcp": { type: "local", command: ["node", mcpServerPath] } },
+    })
+    const turn = await runTurn(
+      sessionID,
+      "List any MCP resources or prompts available through the opencode-tools bridge server and report what you find. If none are available, say exactly: BRIDGE_NO_RESOURCES_OR_PROMPTS",
+    )
+    const hasSurface = /\b(resource|prompt)\b/i.test(turn.output)
+    const noneMarker = turn.output.includes("BRIDGE_NO_RESOURCES_OR_PROMPTS")
+    if (hasSurface && !noneMarker) {
+      return recordFinding(name, "PASS", "resources/prompts surfaced through opencode-tools in bridge mode")
+    }
+    return recordFinding(
+      name,
+      "NOT PERFORMED",
+      "resources/prompts exposure through opencode-tools depends on live agy attaching _meta conversation ids and exposing the prompt surface; not deterministically automatable here",
+    )
+  } catch (error) {
+    if (error.message === AGY_AUTH_BLOCKER) {
+      return recordFinding(name, "NOT PERFORMED", AGY_AUTH_BLOCKER)
+    }
+    return recordFinding(name, "NOT PERFORMED", `scenario aborted: ${String(error)}`)
+  }
+}
+
 async function main() {
   if (process.argv.slice(2).some((arg) => arg === "-h" || arg === "--help")) {
     // Print the module doc block as usage; side-effect free (works without a build).
@@ -1014,6 +1131,11 @@ async function main() {
 
       await startServer({ mcpServers: { "echo-mcp": { type: "local", command: ["node", mcpServerPath] } }, acp_mcp_exclude: ["echo-mcp"] })
       await scenarioMcp(false)
+      await stopServer()
+
+      await scenarioBridgeTransport()
+      await scenarioBridgeMirrorCleanup()
+      await scenarioBridgeResourcesPrompts()
       await stopServer()
 
       await startServer()

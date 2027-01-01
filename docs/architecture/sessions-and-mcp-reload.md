@@ -28,6 +28,17 @@ On a cold-start `session/load` error, `AcpRuntime` classifies the failure: accou
 
 > Probe note (`agy` 1.6.4, isolated `--gemini-dir`, unbilled): in-process `session/load` initializes newly added MCP servers without restarting `agy`. Billed model `tools/call` against newly added servers and whether removing a server detaches it from the active tool list remain unverified.
 
+## Bridge MCP catalog signature tracking and debounced reload (bridge mode only)
+
+In bridge mode (`acp_mcp_transport: "bridge"`), `src/v2.ts` creates a `McpCatalogRefreshController` (debounce 250 ms, no interval timers, coalesced triggers) after the manager and bridge runtime status exist. The signature is a sha256 digest over selected MCP server names, exposed tool ids (OpenCode tools plus selected MCP tools plus allowlisted capabilities), and the resources/templates/prompts surfaces filtered to selected servers (`computeBridgeCatalogSignature` in `src/plugin/expose/catalog-signature.ts`; order-independent, no secrets or argument values).
+
+Refresh triggers (best-effort, diagnostics only):
+- `ctx.tool.transform` rebuilds in bridge mode (registered once per setup; failures logged as warnings, never crash a turn).
+- Host-emitted `mcp.resources.changed` and `mcp.prompts.changed` events observed through `ctx.event.subscribe` (older hosts may never emit these; read structurally).
+- Session observed: `lastObservedSessionID` is required to compute host resources/prompts metadata, so signature computation defers until a session has been observed.
+
+On a signature change (first successful signature establishes the baseline without reloading), `refreshMcpCatalog()` on `ProfileRuntimeManager` calls `runtime.requestMcpRefresh()` on every stack, bumping a monotonic per-runtime `mcpRefreshGeneration`. A primary turn whose applied generation differs forces `session/load` on the next turn even when the signature is unchanged, so `agy` re-probes MCP descriptors through the `opencode-tools` bridge; reload failures are recorded as diagnostics (`reloadFailures`) and never fail a turn.
+
 ## Auxiliary session isolation and connection setup cap
 
 `title` and `generate` requests remain strictly isolated in tool-free auxiliary agy ACP sessions per function, persist separate ACP sessions, execute no tools (enforced by `AuxiliaryToolGuard` under S7), and fail locally without provider or profile fallback when `acp_aux_requests` is `skip`.

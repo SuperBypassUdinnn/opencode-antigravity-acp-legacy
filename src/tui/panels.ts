@@ -23,7 +23,8 @@ import type { BackupInfo } from "../plugin/config/writer"
 import type { SettingView } from "../plugin/settings-service"
 import { pickCompatibleFallbackModel } from "../plugin/profiles/model-catalog"
 import { copyTextToClipboard, openUrlInBrowser } from "./desktop-helpers"
-import type { DialogCardTheme, DialogFooterActionItem } from "./view"
+import { formatSettingLabel, formatSettingListDescription, getSettingMetadata } from "./setting-metadata"
+import type { DialogCardTheme, DialogFooterActionItem, SettingChoiceOption } from "./view"
 
 export type DashboardArea = "status" | "accounts" | "quota" | "settings" | "doctor" | "migrate"
 
@@ -206,8 +207,13 @@ export function formatSettingProvenance(view: SettingView): string {
   if (view.restartPending) {
     parts.push("restart pending: applies on the next agy spawn")
   }
-  if (!view.editable) {
+  if (view.locked === true) {
+    parts.push(`locked: ${view.lockedReason ?? "unavailable on this OpenCode host"}`)
+  } else if (!view.editable) {
     parts.push("not editable through the dashboard")
+  }
+  if (view.hostNote !== undefined && view.locked !== true) {
+    parts.push(view.hostNote)
   }
   if (view.risk === "risky") {
     parts.push(`risk: ${view.reason ?? view.key}`)
@@ -237,10 +243,22 @@ function formatSettingValue(value: unknown): string {
 }
 
 export function formatSettingPromptDescription(view: SettingView): string {
+  const meta = getSettingMetadata(view.key)
   const lines: string[] = [
+    `Key: ${view.key}`,
     `Default: ${formatSettingValue(view.defaultValue)}`,
     `Current: ${formatSettingValue(view.effective)}`,
+    meta.detail,
   ]
+  if (meta.recommendation !== undefined) {
+    lines.push(`Recommended: ${meta.recommendation}`)
+  }
+  if (view.hostNote !== undefined) {
+    lines.push(`Host note: ${view.hostNote}`)
+  }
+  if (view.lockedValues !== undefined && view.lockedValues.length > 0 && view.lockedReason !== undefined) {
+    lines.push(`Locked option(s) (${view.lockedValues.join(", ")}): ${view.lockedReason}`)
+  }
   if (view.key === "agy_path") {
     lines.push("Enter an executable name in PATH (e.g. agy) or an absolute path.")
   }
@@ -256,16 +274,69 @@ export function formatSettingPromptDescription(view: SettingView): string {
   return lines.join("\n")
 }
 
+function formatAccountVerificationStatus(account: AccountEntry): string {
+  if (account.bench === undefined) return "verified"
+  switch (account.bench.kind) {
+    case "verification_required":
+      return "needs verification"
+    case "tos_disabled":
+      return "tos disabled"
+    case "license_required":
+      return "needs license"
+    default:
+      return account.bench.kind
+  }
+}
+
 function formatAccountDescription(account: AccountEntry): string {
-  const parts: string[] = [`[${account.ownership}]`]
-  const shortID = formatAccountShortID(account.id)
-  if (account.accountEmail !== undefined && account.accountEmail !== "") {
-    parts.push(shortID)
+  return formatAccountVerificationStatus(account)
+}
+
+/** Compact one-line quota summary for switch-account picker descriptions, e.g.
+ * `G • 5h: 50%, 1w: 40%; C • 5h: 80%, 1w: 60%`. */
+export function formatQuotaSummary(
+  buckets:
+    | ReadonlyArray<{ label: string; group?: string; window?: string; remainingPercent?: number }>
+    | undefined,
+): string | undefined {
+  if (buckets === undefined || buckets.length === 0) return undefined
+
+  const formatTiers = (
+    groupBuckets: ReadonlyArray<{ window?: string; remainingPercent?: number }>,
+  ): string | undefined => {
+    const fiveHour = groupBuckets.find(
+      (b) => b.window === "5h" && typeof b.remainingPercent === "number" && Number.isFinite(b.remainingPercent),
+    )
+    const weekly = groupBuckets.find(
+      (b) =>
+        (b.window === "weekly" || b.window === "7d") &&
+        typeof b.remainingPercent === "number" &&
+        Number.isFinite(b.remainingPercent),
+    )
+    const parts: string[] = []
+    if (fiveHour?.remainingPercent !== undefined) {
+      parts.push(`5h: ${Math.round(fiveHour.remainingPercent)}%`)
+    }
+    if (weekly?.remainingPercent !== undefined) {
+      parts.push(`1w: ${Math.round(weekly.remainingPercent)}%`)
+    }
+    return parts.length > 0 ? parts.join(", ") : undefined
   }
-  if (account.bench !== undefined) {
-    parts.push(`benched: ${account.bench.kind}`)
-  }
-  return parts.join(" · ")
+
+  const geminiBuckets = buckets.filter((b) => (b.group ?? "").toLowerCase().includes("gemini"))
+  const claudeBuckets = buckets.filter((b) => {
+    const group = (b.group ?? "").toLowerCase()
+    return group.includes("claude") || group.includes("gpt")
+  })
+  const segments: string[] = []
+  const geminiText = formatTiers(geminiBuckets)
+  if (geminiText !== undefined) segments.push(`G • ${geminiText}`)
+  const claudeText = formatTiers(claudeBuckets)
+  if (claudeText !== undefined) segments.push(`C • ${claudeText}`)
+  if (segments.length > 0) return segments.join("; ")
+
+  const ungrouped = buckets.filter((b) => b.group === undefined || b.group === "")
+  return formatTiers(ungrouped)
 }
 
 function formatBenchRefusal(label: string, bench: NonNullable<AccountEntry["bench"]>): string {
@@ -657,8 +728,8 @@ export function statusDescription(status: DashboardStatus): string {
   const sessionLabel = formatAccountDisplayLabel(session)
   const defaultLabel = formatAccountDisplayLabel(status.defaultAccount)
   const parts: string[] = [
-    `session: ${sessionLabel} (${session.ownership})`,
-    `default: ${defaultLabel} (${status.defaultAccount.ownership})`,
+    `session: ${sessionLabel}`,
+    `default: ${defaultLabel}`,
   ]
   if (status.bench !== undefined && status.activeAccount !== undefined) {
     parts.push(`bench: ${status.bench.kind}: ${status.bench.message}`)
@@ -740,9 +811,9 @@ export async function showStatus(ctx: DashboardContext): Promise<void> {
       lines.push(NO_ACCOUNT_EMPTY_MESSAGE)
       lines.push("Runtime: ACP via agy (opencode-antigravity-acp)")
     } else {
-      lines.push(`Global default: ${formatAccountDisplayLabel(result.defaultAccount)} (${result.defaultAccount.ownership})`)
+      lines.push(`Global default: ${formatAccountDisplayLabel(result.defaultAccount)}`)
       if (result.activeAccount !== undefined) {
-        lines.push(`Session account: ${formatAccountDisplayLabel(result.activeAccount)} (${result.activeAccount.ownership})${result.activeAccount.currentDefault ? " (default)" : ""}`)
+        lines.push(`Session account: ${formatAccountDisplayLabel(result.activeAccount)}${result.activeAccount.currentDefault ? " (default)" : ""}`)
       } else if (currentSessionID === undefined) {
         const pendingID = ctx.pendingProfile?.get()
         if (pendingID !== undefined) {
@@ -1199,6 +1270,9 @@ export async function showAccounts(ctx: DashboardContext): Promise<void> {
         { title: "Set default", value: "set-default" },
         { title: "Re-auth", value: "reauth" },
       ]
+      if (account.bench?.kind === "verification_required") {
+        actionOptions.push({ title: "Verify", value: "verify" })
+      }
       if (account.bench !== undefined) {
         actionOptions.push({ title: "Retry after review", value: "retry" })
       }
@@ -1234,6 +1308,47 @@ export async function showAccounts(ctx: DashboardContext): Promise<void> {
         case "reauth":
           await showReauth(ctx, account.id, label)
           break
+        case "verify": {
+          const bench = account.bench
+          if (bench?.kind !== "verification_required") break
+          if (bench.appealUrl !== undefined && bench.appealUrl !== "") {
+            await showVerificationDialog(ctx, {
+              title: verificationDialogTitle(bench.kind),
+              message: bench.message,
+              url: bench.appealUrl,
+            })
+            const done = await confirmAction(
+              ctx,
+              "Verification complete?",
+              `Clear the verification bench for ${label} and retry now?`,
+              { confirm: "Clear & retry", cancel: "Not yet" },
+            )
+            if (done) {
+              try {
+                await rpc.accountRetryAfterReview({ accountID: account.id })
+                ctx.onStateChanged?.()
+                await ui.toast.show({
+                  title: "Account verified",
+                  message: `Cleared verification bench for account ${label}.`,
+                  variant: "success",
+                })
+              } catch (error) {
+                await alertFailure(ctx, "Retry after review failed", error)
+              }
+            }
+          } else {
+            const runReauth = await confirmAction(
+              ctx,
+              "Verify account",
+              `No verification URL is stored for ${label}. Run Re-auth to trigger verification?`,
+              { confirm: "Re-auth", cancel: "Cancel" },
+            )
+            if (runReauth) {
+              await showReauth(ctx, account.id, label)
+            }
+          }
+          break
+        }
         case "retry": {
           try {
             await rpc.accountRetryAfterReview({ accountID: account.id })
@@ -1474,18 +1589,28 @@ export async function showQuota(ctx: DashboardContext): Promise<void> {
   }
 
   let force = false
+  type QuotaResult = Awaited<ReturnType<DashboardContext["rpc"]["quotaGet"]>>
+  const quotaCache = new Map<string, QuotaResult>()
   while (true) {
-    await ui.toast.show({
-      title: "Quota",
-      message: force ? "Fetching fresh quota..." : "Reading cached quota...",
-      variant: "info",
-    })
-    let result
-    try {
-      result = await rpc.quotaGet({ accountID, force })
-    } catch (error) {
-      await alertFailure(ctx, "Quota failed", error)
-      return
+    const cached = !force ? quotaCache.get(accountID) : undefined
+    let result: QuotaResult
+    if (cached !== undefined && (now ? now() : Date.now()) - cached.fetchedAt < QUOTA_CACHE_TTL_MS) {
+      result = cached
+    } else {
+      await ui.toast.show({
+        title: "Quota",
+        message: force ? "Fetching fresh quota..." : "Reading cached quota...",
+        variant: "info",
+      })
+      try {
+        result = await rpc.quotaGet({ accountID, force })
+      } catch (error) {
+        await alertFailure(ctx, "Quota failed", error)
+        return
+      }
+      if (result.ok) {
+        quotaCache.set(accountID, result)
+      }
     }
     force = false
 
@@ -1524,7 +1649,7 @@ export async function showQuota(ctx: DashboardContext): Promise<void> {
       continue
     }
     if (action === "switch") {
-      const outcome = await switchAccountForQuota(ctx, accountID)
+      const outcome = await switchAccountForQuota(ctx, accountID, quotaCache)
       if (outcome.kind === "switched") {
         accountID = outcome.accountID
         accountLabel = outcome.label
@@ -1563,6 +1688,7 @@ type QuotaSwitchOutcome =
 async function switchAccountForQuota(
   ctx: DashboardContext,
   currentAccountID: string,
+  quotaCache?: Map<string, Awaited<ReturnType<DashboardContext["rpc"]["quotaGet"]>>>,
 ): Promise<QuotaSwitchOutcome> {
   const { rpc, ui } = ctx
   let accounts: AccountEntry[]
@@ -1574,13 +1700,46 @@ async function switchAccountForQuota(
   }
   const otherAccounts = accounts.filter((account) => account.id !== currentAccountID)
   if (otherAccounts.length === 0) return { kind: "no-other-accounts" }
+
+  const summaries = new Map<string, string>()
+  const settled = await Promise.allSettled(
+    otherAccounts.map(async (account) => {
+      const res = await rpc.quotaGet({ accountID: account.id, force: false })
+      return { accountID: account.id, res }
+    }),
+  )
+  for (const item of settled) {
+    if (item.status !== "fulfilled") continue
+    const { accountID, res } = item.value
+    if (!res.ok) continue
+    quotaCache?.set(accountID, res)
+    ctx.onQuotaUpdated?.({
+      accountID,
+      buckets: res.buckets,
+      fetchedAt: res.fetchedAt,
+    })
+    const summary = formatQuotaSummary(res.buckets)
+    if (summary !== undefined) {
+      summaries.set(accountID, summary)
+    }
+  }
+
   const choice = await openSelectDialog(ui.dialog, {
     title: "Switch account",
-    options: otherAccounts.map((account) => ({
-      title: formatAccountDisplayLabel(account),
-      value: account.id,
-      description: formatAccountDescription(account),
-    })),
+    options: otherAccounts.map((account) => {
+      const summary = summaries.get(account.id)
+      const description =
+        summary !== undefined
+          ? account.bench !== undefined
+            ? `${formatAccountVerificationStatus(account)} · ${summary}`
+            : summary
+          : formatAccountDescription(account)
+      return {
+        title: formatAccountDisplayLabel(account),
+        value: account.id,
+        description,
+      }
+    }),
   })
   if (choice === undefined) return { kind: "cancelled" }
   const picked = otherAccounts.find((account) => account.id === choice)
@@ -1596,38 +1755,115 @@ type SettingEditInput =
   | { kind: "invalid" }
   | { kind: "value"; value: unknown }
 
-async function promptSettingValue(ctx: DashboardContext, view: SettingView): Promise<SettingEditInput> {
+async function showSettingChoiceDialog(
+  ctx: DashboardContext,
+  opts: {
+    readonly title: string
+    readonly description: string
+    readonly options: readonly SettingChoiceOption[]
+    readonly initialValue?: string
+  },
+): Promise<string | undefined> {
   const { ui } = ctx
-  const title = `Set ${view.key}`
+  if (!hasCustomDialog(ui)) {
+    return openSelectDialog(ui.dialog, {
+      title: opts.title,
+      current: opts.initialValue,
+      options: opts.options.map((option) => {
+        const descParts: string[] = []
+        if (option.current === true) descParts.push("current")
+        if (option.recommended === true) descParts.push("recommended")
+        if (option.locked === true) descParts.push(`locked - ${option.lockedReason ?? "unavailable on this OpenCode host"}`)
+        if (option.description !== undefined && option.description !== "") descParts.push(option.description)
+        return {
+          title: option.label,
+          value: option.value,
+          description: descParts.length > 0 ? descParts.join("; ") : undefined,
+          ...(option.locked === true ? { disabled: true } : {}),
+        }
+      }),
+    })
+  }
+  const { renderSettingChoiceView } = await import("./view")
+  return showCustomDialog<string | undefined>(
+    ui.dialog,
+    (finish) =>
+      renderSettingChoiceView({
+        title: opts.title,
+        description: opts.description,
+        options: opts.options,
+        initialValue: opts.initialValue,
+        theme: ctx.dialogTheme,
+        onSelect: (value) => finish(value),
+        onCancel: () => finish(undefined),
+      }),
+    undefined,
+    { size: "medium", centered: true },
+  )
+}
+
+async function promptSettingValue(ctx: DashboardContext, view: SettingView): Promise<SettingEditInput> {
+  const meta = getSettingMetadata(view.key)
+  const label = formatSettingLabel(view.key)
+  const title = `Set ${label}`
   const promptDescription = formatSettingPromptDescription(view)
+  const lockedValues = new Set(view.lockedValues ?? [])
 
   if (view.valueType === "boolean") {
-    const selected = await openSelectDialog(ui.dialog, {
+    const choiceOptions: SettingChoiceOption[] = ["true", "false"].map((value) => {
+      const isLocked = lockedValues.has(value)
+      return {
+        value,
+        label: value,
+        description: isLocked
+          ? (view.lockedReason ?? meta.options?.[value])
+          : meta.options?.[value],
+        current: view.effective === (value === "true"),
+        recommended: meta.recommendedValue === value,
+        locked: isLocked,
+        ...(isLocked && view.lockedReason !== undefined ? { lockedReason: view.lockedReason } : {}),
+      }
+    })
+    const selected = await showSettingChoiceDialog(ctx, {
       title,
-      current: view.effective === true ? "true" : "false",
-      options: [
-        { title: "true", value: "true", description: view.effective === true ? "current" : undefined },
-        { title: "false", value: "false", description: view.effective === false ? "current" : undefined },
-      ],
+      description: promptDescription,
+      options: choiceOptions,
+      initialValue: view.effective === true ? "true" : "false",
     })
     if (selected === undefined) return { kind: "cancel" }
+    if (lockedValues.has(selected)) {
+      await showCardAlert(ctx, {
+        title: `${selected} is unavailable`,
+        message: view.lockedReason ?? `${view.key}=${selected} is locked on this OpenCode host.`,
+      })
+      return { kind: "invalid" }
+    }
     return { kind: "value", value: selected === "true" }
   }
 
   if (view.valueType === "enum") {
-    const options: Array<{ title: string; value: string; description?: string }> = []
+    const options: SettingChoiceOption[] = []
     if (view.optional === true) {
       options.push({
-        title: "(unset)",
         value: UNSET_SENTINEL,
-        description: view.effective === undefined ? "current" : "Clear value and use default behavior",
+        label: "(unset)",
+        description: meta.options?.[UNSET_SENTINEL] ?? "Clear value and use default behavior.",
+        current: view.effective === undefined,
+        recommended: meta.recommendedValue === UNSET_SENTINEL,
       })
     }
     for (const option of view.enumValues ?? []) {
+      const isLocked = lockedValues.has(option)
       options.push({
-        title: option,
         value: option,
-        description: view.effective === option ? "current" : undefined,
+        label: option,
+        description: isLocked
+          ? (view.lockedReason ?? meta.options?.[option])
+          : meta.options?.[option],
+        current: view.effective === option,
+        recommended: meta.recommendedValue === option,
+        locked: isLocked,
+        ...(isLocked && view.lockedReason !== undefined ? { lockedReason: view.lockedReason } : {}),
       })
     }
     const current = view.effective === undefined && view.optional === true
@@ -1635,8 +1871,20 @@ async function promptSettingValue(ctx: DashboardContext, view: SettingView): Pro
       : typeof view.effective === "string"
         ? view.effective
         : undefined
-    const selected = await openSelectDialog(ui.dialog, { title, current, options })
+    const selected = await showSettingChoiceDialog(ctx, {
+      title,
+      description: promptDescription,
+      options,
+      initialValue: current,
+    })
     if (selected === undefined) return { kind: "cancel" }
+    if (lockedValues.has(selected)) {
+      await showCardAlert(ctx, {
+        title: `${selected} is unavailable`,
+        message: view.lockedReason ?? `${view.key}=${selected} is locked on this OpenCode host.`,
+      })
+      return { kind: "invalid" }
+    }
     return { kind: "value", value: selected === UNSET_SENTINEL ? null : selected }
   }
 
@@ -1703,6 +1951,13 @@ async function loadSettingsList(ctx: DashboardContext): Promise<LoadedSettingsLi
 
 async function editAndSaveSetting(ctx: DashboardContext, view: SettingView): Promise<void> {
   const { rpc, ui } = ctx
+  if (view.locked === true) {
+    await showCardAlert(ctx, {
+      title: `${view.key} is locked`,
+      message: view.lockedReason ?? `${view.key} is unavailable on this OpenCode host.`,
+    })
+    return
+  }
   const edit = await promptSettingValue(ctx, view)
   if (edit.kind !== "value") return
   const parsed = edit.value
@@ -1759,16 +2014,16 @@ async function showAdvancedSettings(ctx: DashboardContext): Promise<void> {
     const loaded = await loadSettingsList(ctx)
     if (loaded === undefined) return
     const advancedEditable = loaded.settings.filter(
-      (view) => view.editable && ADVANCED_SETTING_KEYS.has(view.key),
+      (view) => (view.editable || view.locked === true) && ADVANCED_SETTING_KEYS.has(view.key),
     )
     if (advancedEditable.length === 0) return
 
     const choice = await openSelectDialog(ctx.ui.dialog, {
       title: "Advanced settings",
       options: advancedEditable.map((view) => ({
-        title: view.key,
+        title: formatSettingLabel(view.key),
         value: view.key,
-        description: formatSettingProvenance(view),
+        description: formatSettingListDescription(view),
       })),
     })
     if (choice === undefined) return
@@ -1788,7 +2043,7 @@ export async function showSettings(ctx: DashboardContext): Promise<void> {
     if (loaded === undefined) return
     const { settings, diagnostics, ignoredKeys } = loaded
 
-    const editable = settings.filter((view) => view.editable)
+    const editable = settings.filter((view) => view.editable || view.locked === true)
     if (editable.length === 0) {
       const lines: string[] = ["No settings are editable through the dashboard."]
       for (const diagnostic of diagnostics) {
@@ -1804,9 +2059,9 @@ export async function showSettings(ctx: DashboardContext): Promise<void> {
     const mainEditable = editable.filter((view) => !ADVANCED_SETTING_KEYS.has(view.key))
     const advancedEditable = editable.filter((view) => ADVANCED_SETTING_KEYS.has(view.key))
     const options: Array<{ title: string; value: string; description: string }> = mainEditable.map((view) => ({
-      title: view.key,
+      title: formatSettingLabel(view.key),
       value: view.key,
-      description: formatSettingProvenance(view),
+      description: formatSettingListDescription(view),
     }))
     if (advancedEditable.length > 0) {
       options.push({
@@ -1873,6 +2128,30 @@ export function formatDoctorReport(report: DoctorReport, collectedAt?: number): 
   lines.push(`Tool exposure: ${expose.enabled ? "enabled" : "disabled"}${expose.bridgeInjected ? " (bridge injected)" : ""}${expose.capabilities.length > 0 ? ` capabilities: ${expose.capabilities.join(", ")}` : ""}`)
   if (expose.allowlist.length > 0) {
     lines.push(`Allowlist: ${expose.allowlist.join(", ")}`)
+  }
+  const mcp = report.mcp
+  lines.push(`MCP transport: ${mcp.transport}`)
+  if (mcp.transport === "bridge") {
+    const bridge = mcp.bridge
+    if (bridge.failClosedReason !== undefined) {
+      lines.push(`Bridge: inactive (fail-closed: ${bridge.failClosedReason})`)
+    } else if (bridge.degraded) {
+      lines.push(`Bridge: degraded (tools-only; missing: ${bridge.missingHostApis.join(", ")})`)
+    } else {
+      lines.push(`active surfaces: ${bridge.surfaces.join(", ")}`)
+    }
+  }
+  if (mcp.ignoredHomeMirrorEntries.length > 0) {
+    lines.push(`Ignored home mirror entries: ${mcp.ignoredHomeMirrorEntries.join(", ")}`)
+  }
+  for (const warning of mcp.customRootWarnings) {
+    lines.push(`Custom root warning: ${warning}`)
+  }
+  for (const diagnostic of mcp.mirrorDiagnostics) {
+    lines.push(`Mirror diagnostic: ${diagnostic}`)
+  }
+  for (const failure of mcp.reloadFailures) {
+    lines.push(`Reload failure: ${failure}`)
   }
   lines.push("")
   lines.push("All commands above are copy-only: run them manually. Doctor never repairs state silently.")

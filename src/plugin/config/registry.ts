@@ -70,6 +70,7 @@ const acpIdleMsSchema = z.number().int().min(1).default(600000);
 const acpPermissionFallbackSchema = z.enum(["deny", "allow"]).default("deny");
 const acpAutoApproveSchema = z.boolean().default(false);
 const acpMcpScopeSchema = z.enum(["managed", "isolated", "inherit", "custom"]).default("managed");
+const acpMcpTransportSchema = z.enum(["native", "bridge"]).default("bridge");
 const acpGeminiDirSchema = z.string().default("");
 const acpHomeMirrorSchema = z.array(z.string()).default(["config/skills.json", "config/mcp_config.json"]);
 const acpMcpIncludeSchema = z.array(z.string()).default([]);
@@ -112,6 +113,7 @@ export const AntigravityConfigSchema = z.object({
   acp_permission_fallback: acpPermissionFallbackSchema,
   acp_auto_approve: acpAutoApproveSchema,
   acp_mcp_scope: acpMcpScopeSchema,
+  acp_mcp_transport: acpMcpTransportSchema,
   acp_gemini_dir: acpGeminiDirSchema,
   acp_home_mirror: acpHomeMirrorSchema,
   acp_mcp_include: acpMcpIncludeSchema,
@@ -296,6 +298,17 @@ export const SETTINGS: readonly SettingDefinition[] = [
     since: "1.6.0",
     scope: "both",
     description: "Scope of the agy child's Gemini root: managed (persistent shared directory), isolated (temporary per connection), inherit (the user's own root), or custom (acp_gemini_dir).",
+  },
+  {
+    key: "acp_mcp_transport",
+    schema: acpMcpTransportSchema,
+    defaultValue: "bridge",
+    channel: "acp-config",
+    applies: "spawn",
+    status: "verified",
+    since: "1.6.5",
+    scope: "both",
+    description: "Single explicit MCP transport switch. bridge (default) routes OpenCode MCP tools, resources, and prompts only through the opencode-tools loopback bridge, ignores the config/mcp_config.json entry in acp_home_mirror, and suppresses ACP native mcpServers; native keeps the legacy home mirror and ACP mcpServers behavior as an escape hatch.",
   },
   {
     key: "acp_gemini_dir",

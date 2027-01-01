@@ -27,6 +27,135 @@ export const DEFAULT_HOME_MIRROR_ENTRIES = [
   "config/mcp_config.json",
 ] as const
 
+/** The acp_home_mirror entry that names the user's global Gemini MCP config file. */
+export const MCP_CONFIG_MIRROR_ENTRY = "config/mcp_config.json"
+
+/**
+ * Returns true when `entry` is a valid mirror entry that normalizes exactly to
+ * the plugin-owned `config/mcp_config.json` mirror entry. Invalid entries are
+ * not mirror entries.
+ */
+export function isMcpConfigMirrorEntry(entry: string): boolean {
+  const validation = validateMirrorEntry(entry)
+  if (!validation.ok) return false
+  return validation.normalized === MCP_CONFIG_MIRROR_ENTRY
+}
+
+/**
+ * Result of `cleanupBridgeMcpMirrorLink`. `removed` only for plugin-owned
+ * symlinks that were unlinked; `missing` when nothing was there;
+ * `foreign-symlink`/`regular-file` for user-owned targets left untouched with
+ * a warning; `error` on filesystem failure.
+ */
+type McpBridgeMirrorCleanupStatus = "removed" | "missing" | "foreign-symlink" | "regular-file" | "error"
+
+export interface McpBridgeMirrorCleanupResult {
+  entry: string
+  status: McpBridgeMirrorCleanupStatus
+  target: string
+  reason?: string
+}
+
+/**
+ * Best-effort cleanup of the plugin-owned `config/mcp_config.json` mirror link
+ * in a derived profile gemini root when bridge transport is active. Never
+ * deletes or modifies regular files or foreign symlinks, and never writes into
+ * user Gemini roots.
+ */
+export function cleanupBridgeMcpMirrorLink(input: {
+  geminiRoot: string
+  userGeminiRoot: string
+  onDiagnostic?: DiagnosticFn
+}): McpBridgeMirrorCleanupResult {
+  const { geminiRoot, userGeminiRoot, onDiagnostic } = input
+  const entry = MCP_CONFIG_MIRROR_ENTRY
+  const source = join(userGeminiRoot, entry)
+  const target = join(geminiRoot, entry)
+
+  let targetStat: Stats | undefined
+  try {
+    targetStat = lstatOrUndefined(target)
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err)
+    emitDiagnostic(
+      onDiagnostic,
+      "warn",
+      `Failed to inspect acp_home_mirror mirror target; leaving it untouched`,
+      { entry, target, error: message },
+    )
+    return { entry, status: "error", target, reason: message }
+  }
+
+  if (targetStat === undefined) {
+    emitDiagnostic(onDiagnostic, "debug", "acp_home_mirror mirror target absent; nothing to remove", {
+      entry,
+      target,
+    })
+    return { entry, status: "missing", target }
+  }
+
+  if (targetStat.isSymbolicLink()) {
+    let currentLink: string
+    try {
+      currentLink = readlinkSync(target)
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err)
+      emitDiagnostic(
+        onDiagnostic,
+        "warn",
+        `Failed to read acp_home_mirror mirror symlink target; leaving it untouched`,
+        { entry, target, error: message },
+      )
+      return { entry, status: "error", target, reason: message }
+    }
+    if (symlinkPointsToSource(target, currentLink, source)) {
+      try {
+        unlinkSync(target)
+        emitDiagnostic(onDiagnostic, "debug", "Removed plugin-owned acp_home_mirror mirror symlink", {
+          entry,
+          target,
+          source,
+        })
+        return { entry, status: "removed", target }
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err)
+        emitDiagnostic(
+          onDiagnostic,
+          "warn",
+          `Failed to remove acp_home_mirror mirror symlink; leaving it untouched`,
+          { entry, target, error: message },
+        )
+        return { entry, status: "error", target, reason: message }
+      }
+    }
+    emitDiagnostic(
+      onDiagnostic,
+      "warn",
+      "Existing mirror target is a foreign symlink; leaving it untouched",
+      { entry, target, currentLink, expected: source },
+    )
+    return { entry, status: "foreign-symlink", target, reason: `points to ${currentLink}` }
+  }
+
+  if (targetStat.isFile() && targetStat.size === 0) {
+    emitDiagnostic(
+      onDiagnostic,
+      "debug",
+      "Existing mirror target is an empty regular file; leaving it untouched",
+      { entry, target },
+    )
+    return { entry, status: "regular-file", target, reason: "empty file left untouched" }
+  }
+
+  emitDiagnostic(
+    onDiagnostic,
+    "warn",
+    "Existing mirror target is a regular file or directory; leaving it untouched",
+    { entry, target },
+  )
+  return { entry, status: "regular-file", target, reason: "left untouched" }
+}
+
 const EXACT_OR_PREFIX_DENY = [
   "antigravity-cli",
   "google_accounts.json",
@@ -70,12 +199,15 @@ function emitDiagnostic(
   message: string,
   fields?: Record<string, unknown>,
 ): void {
+  if (onDiagnostic !== undefined) {
+    onDiagnostic(level, message, fields)
+    return
+  }
   if (level === "warn") {
     log.warn(message, fields)
   } else {
     log.debug(message, fields)
   }
-  onDiagnostic?.(level, message, fields)
 }
 
 function symlinkPointsToSource(target: string, currentLink: string, source: string): boolean {
